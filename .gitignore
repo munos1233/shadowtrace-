@@ -41,6 +41,8 @@ frontend/playwright-report/
 # Local / temp
 tmp/
 .worktrees/
+# Contest deliverables kept only on this machine
+本地存档/
 artifacts/sangfor-first-contact/
 *.local
 .env.local
