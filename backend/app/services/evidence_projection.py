@@ -22,6 +22,7 @@ from app.db import models as orm
 from app.models.enums import ConnectorStatus, SourceDisposition, SourceObjectKind
 from app.models.source import SourceReference
 from app.models.tool_meta import ToolResult, ToolResultStatus
+from app.services import parameter_view
 
 ProjectionSource = Literal[
     "account_login",
@@ -91,6 +92,7 @@ class EvidenceQueryScope(BaseModel):
     source_tenant_id: str = Field(min_length=1)
     connector_ids: frozenset[str] = Field(min_length=1)
     source_object_id: str | None = None
+    source_product: str | None = None
 
 
 @dataclass(slots=True)
@@ -580,6 +582,7 @@ class EvidenceProjection:
                     reference = SourceReference.model_validate(event.creation_source_ref)
                 except (TypeError, ValueError):
                     continue
+                parameter = parameter_view.is_parameter(event.raw_alert_snapshot)
                 event_time = _as_utc(event.occurred_at or event.created_at)
                 rows.append(
                     _ProjectionRow(
@@ -587,12 +590,12 @@ class EvidenceProjection:
                         channel="history_cases",
                         record={
                             "case_id": event.event_id,
-                            "title": event.title,
-                            "description": event.description,
+                            "title": parameter_view.TITLE if parameter else event.title,
+                            "description": parameter_view.DESCRIPTION if parameter else event.description,
                             "event_type": event.event_type,
                             "severity": event.severity,
                             "final_verdict": event.final_verdict,
-                            "entities": event.entities,
+                            "entities": {} if parameter else event.entities,
                             "occurred_at": event_time.isoformat(),
                         },
                         source_reference=reference,
@@ -861,7 +864,7 @@ def _row_from_orm(
     connector: orm.SourceConnector | None,
     checkpoint: orm.SourceCheckpoint | None,
 ) -> _ProjectionRow:
-    payload = {**(row.raw_payload or {}), **(row.normalized or {})}
+    payload = parameter_view.safe_fields({**(row.raw_payload or {}), **(row.normalized or {})})
     channel = str(
         payload.get("channel")
         or row.source_object_type

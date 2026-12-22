@@ -39,12 +39,6 @@ def _validate_steps(steps: list[PlaybookStep], playbook_id: str, event_type: Eve
                 f"({step.tool_name}): action_level {step.action_level.value} "
                 f"does not match ToolMeta.action_level {meta.action_level.value}"
             )
-        if event_type == EventType.OTHER and step.action_level not in _OTHER_ALLOWED_LEVELS:
-            raise ValueError(
-                f"Playbook {playbook_id} step {step.step_order}: "
-                f"event_type 'other' only allows l0/l1 actions, "
-                f"got {step.action_level.value}"
-            )
 
 
 @dataclass(frozen=True, slots=True)

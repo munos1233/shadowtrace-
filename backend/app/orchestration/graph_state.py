@@ -22,6 +22,10 @@ class InvestigationState(TypedDict, total=False):
 
     event_id: str
     event_status: str
+    event_type: str
+    title: str
+    device_id: str
+    risk_score: int
     disposition_policy: str
     severity: str
     final_verdict: str | None

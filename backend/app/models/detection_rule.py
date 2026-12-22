@@ -135,6 +135,8 @@ class CandidateDetectionProvenance(BaseModel):
     max_step_gap_seconds: int | None = Field(default=None, ge=1)
     ordered_observation_ids: list[str] = Field(default_factory=list, max_length=256)
     sequence_step_matches: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    missing_steps: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    subject_strength: str | None = Field(default=None, max_length=64)
     match_explanation: str | None = Field(default=None, max_length=512)
 
 

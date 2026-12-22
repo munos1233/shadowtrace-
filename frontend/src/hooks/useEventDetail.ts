@@ -197,7 +197,11 @@ export function useEventDetail(eventId: string | undefined) {
         setEvidenceDetail(null);
       }
 
-      if (isAll || resource === "event") {
+      const newProbe = nextEvent?.event.status === "new" &&
+        ["ohos_edr_probe", "ohos_probe"].includes(nextEvent.event.creation_source_ref?.source_product ?? "");
+      if (isAll && newProbe && !nextEvent?.event.event_context_snapshot?.report) {
+        setReport(null);
+      } else if (isAll || resource === "event") {
         try {
           const reportResult = await getReport(eventId);
           if (mountedRef.current) {
@@ -267,8 +271,11 @@ export function useEventDetail(eventId: string | undefined) {
 
   useEffect(() => {
     mountedRef.current = true;
-    void refresh("all");
+    // A discarded StrictMode mount must not launch a second request batch.
+    let active = true;
+    queueMicrotask(() => { if (active) void refresh("all"); });
     return () => {
+      active = false;
       mountedRef.current = false;
     };
   }, [refresh]);

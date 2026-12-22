@@ -17,11 +17,14 @@ import {
   Checkbox,
   Col,
   Form,
+  List,
   Modal,
+  Pagination,
   Radio,
   Row,
   Select,
   Space,
+  Tag,
   Typography,
   Button as AntButton,
   App,
@@ -46,6 +49,9 @@ import {
 import { socketClient } from "../services/socketClient";
 import { ApiError } from "../services/apiClient";
 import EventTable from "../components/event/EventTable";
+import AlertGroupList from "../components/event/AlertGroupList";
+import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
+import { listRawSources, type GroupCategory, type RawSourceRecord } from "../services/alertGroupApi";
 import {
   SEVERITY_FILTER_OPTIONS,
   STATUS_FILTER_OPTIONS,
@@ -53,11 +59,12 @@ import {
 } from "../components/event/constants";
 
 const DEFAULT_PAGE_SIZE = 20;
+type BoardView = GroupCategory | "all";
 
 /** Parse a numeric query param. */
 function parseNum(v: string | null, fallback: number): number {
   const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
 /** Read filter+page params from URL search params. */
@@ -74,8 +81,8 @@ function paramsFromURL(sp: URLSearchParams): ResolvedParams {
   const severity = sp.get("severity");
   const event_type = sp.get("event_type");
   return {
-    page: parseNum(sp.get("page"), 1),
-    page_size: parseNum(sp.get("page_size"), DEFAULT_PAGE_SIZE),
+    page: Math.min(parseNum(sp.get("page"), 1), 10_000_000),
+    page_size: Math.min(parseNum(sp.get("page_size"), DEFAULT_PAGE_SIZE), 100),
     status: status ? (status as EventStatus) : undefined,
     severity: severity ? (severity as Severity) : undefined,
     event_type: event_type ? (event_type as EventType) : undefined,
@@ -88,8 +95,18 @@ export default function EventListPage() {
   const { message } = App.useApp();
 
   const filters = useMemo(() => paramsFromURL(searchParams), [searchParams]);
+  const scoped = import.meta.env.VITE_PROBE_SCOPED === "true";
+  const requested = searchParams.get("view");
+  const view: BoardView = requested === "all" || requested === "alerts" || requested === "telemetry"
+    ? requested
+    : scoped ? "alerts" : "all";
+  const daysParam = searchParams.get("days");
+  const days = daysParam && ["0", "7", "30"].includes(daysParam) ? Number(daysParam) : 1;
+  const [groupRefresh, setGroupRefresh] = useState(0);
 
   const [items, setItems] = useState<EventListItem[]>([]);
+  const [openSourceId, setOpenSourceId] = useState<string | null>(null);
+  const [rawItems, setRawItems] = useState<RawSourceRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
@@ -137,34 +154,83 @@ export default function EventListPage() {
   itemsRef.current = items;
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
-  const pollIntervalRef = useRef<number | undefined>(undefined);
+  const requestRef = useRef(0);
 
   // ---- Data loading ----------------------------------------------------
   const loadEvents = useCallback(
     async (params: EventListParams) => {
+      const request = ++requestRef.current;
       setLoading(true);
       try {
         const res = await listEvents(params);
+        if (request !== requestRef.current) return;
         setItems(res.data.items);
         setTotal(res.data.total);
       } catch {
-        // apiClient interceptor already toasts the error.
+        if (request === requestRef.current) {
+          setItems([]);
+          setTotal(0);
+        }
       } finally {
-        setLoading(false);
+        if (request === requestRef.current) setLoading(false);
       }
     },
     [],
   );
 
+  const loadRaw = useCallback(async (params: ResolvedParams) => {
+    const request = ++requestRef.current;
+    setLoading(true);
+    try {
+      const res = await listRawSources(params);
+      if (request !== requestRef.current) return;
+      setRawItems(res.data.items);
+      setTotal(res.data.total);
+    } catch {
+      if (request === requestRef.current) {
+        setRawItems([]);
+        setTotal(0);
+      }
+    } finally {
+      if (request === requestRef.current) setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    loadEvents(filters);
-  }, [filters, loadEvents]);
+    setOpenSourceId(null);
+    if (view === "all" && scoped) void loadRaw(filters);
+    else if (view === "all") void loadEvents(filters);
+    else {
+      requestRef.current++;
+      setItems([]);
+      setRawItems([]);
+      setTotal(0);
+    }
+  }, [filters, loadEvents, loadRaw, scoped, view]);
+
+  const refreshBoard = useCallback(() => {
+    if (view === "all" && scoped) void loadRaw(filtersRef.current);
+    else if (view === "all") void loadEvents(filtersRef.current);
+    else setGroupRefresh((n) => n + 1);
+  }, [loadRaw, scoped, view, loadEvents]);
 
   // ---- Socket subscription (global) ------------------------------------
   useEffect(() => {
     // Re-join global if a prior detail-page subscribe left it (ISSUE-085).
     socketClient.ensureGlobalRoom();
+    let refreshTimer: number | undefined;
     const unsub = socketClient.onEvent((evt) => {
+      // A socket envelope cannot establish device visibility or group membership.
+      // Coalesce bursts into a single scoped server refresh.
+      if (view !== "all" || scoped) {
+        if ((evt.type === "event_created" || evt.type === "state_change") && refreshTimer === undefined) {
+          refreshTimer = window.setTimeout(() => {
+            refreshTimer = undefined;
+            refreshBoard();
+          }, 2000);
+        }
+        return;
+      }
       const current = itemsRef.current;
       if (evt.type === "event_created") {
         // Insert a new row at top — only if not already present.
@@ -172,7 +238,7 @@ export default function EventListPage() {
         if (current.some((it) => it.event_id === newId)) return;
         const newItem: EventListItem = {
           event_id: newId,
-          event_type: (evt.payload.event_type as EventType) ?? "other",
+          event_type: (evt.payload.event_type as EventType) ?? "A1_PROCESS",
           title: "（新建事件）",
           status: "new",
           severity: (evt.payload.severity as Severity) ?? "low",
@@ -212,29 +278,21 @@ export default function EventListPage() {
       }
     });
 
-    // Poll fallback: if socket isn't connected after 5s, start polling.
-    const pollCheck = window.setTimeout(() => {
-      if (!socketClient.isConnected) {
-        pollIntervalRef.current = window.setInterval(() => {
-          loadEvents(filtersRef.current);
-        }, 10_000);
-      }
-    }, 5_000);
+    // Scoped deployments may suppress global broadcasts even while connected.
+    const poll = window.setInterval(() => {
+      if (scoped || !socketClient.isConnected) refreshBoard();
+    }, scoped ? 30_000 : 10_000);
 
     return () => {
       unsub();
-      window.clearTimeout(pollCheck);
-      if (pollIntervalRef.current !== undefined) {
-        window.clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = undefined;
-      }
+      window.clearTimeout(refreshTimer);
+      window.clearInterval(poll);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [view, scoped, refreshBoard, message]);
 
   // ---- Filter & pagination handlers -----------------------------------
   const updateParams = useCallback(
-    (patch: Partial<EventListParams>) => {
+    (patch: Partial<EventListParams> & { view?: BoardView; days?: number }) => {
       const next = new URLSearchParams(searchParams);
       // Reset page on filter change unless page explicitly provided.
       if (!("page" in patch)) next.set("page", "1");
@@ -259,10 +317,11 @@ export default function EventListPage() {
 
   const handleResetFilters = useCallback(() => {
     const next = new URLSearchParams();
+    next.set("view", view);
     next.set("page", "1");
     next.set("page_size", String(DEFAULT_PAGE_SIZE));
     setSearchParams(next, { replace: false });
-  }, [setSearchParams]);
+  }, [setSearchParams, view]);
 
   // ---- Trigger investigation -----------------------------------------
   useEffect(() => {
@@ -338,6 +397,7 @@ export default function EventListPage() {
         });
         const data = res.data;
         const newStatus = (data?.status as EventStatus) ?? "triaging";
+        setGroupRefresh((n) => n + 1);
         setItems((prev) =>
           prev.map((it) =>
             it.event_id === eventId ? { ...it, status: newStatus } : it,
@@ -427,13 +487,13 @@ export default function EventListPage() {
 
   const handleRowClick = useCallback(
     (eventId: string) => {
-      navigate(`/events/${eventId}`);
+      navigate(`/events/${encodeURIComponent(eventId)}`);
     },
     [navigate],
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <Typography.Title level={3} style={{ margin: 0 }}>
           事件看板
@@ -441,8 +501,8 @@ export default function EventListPage() {
         <Space>
           <AntButton
             icon={<ReloadOutlined />}
-            onClick={() => loadEvents(filters)}
-            loading={loading}
+            onClick={refreshBoard}
+            loading={view === "all" && loading}
           >
             刷新
           </AntButton>
@@ -450,8 +510,41 @@ export default function EventListPage() {
       </div>
 
       <Card size="small" variant="outlined">
+        <Radio.Group
+          aria-label="事件视图"
+          value={view}
+          onChange={(e) => updateParams({ view: e.target.value })}
+          buttonStyle="solid"
+          style={{ display: "flex", flexWrap: "wrap", marginBottom: 12 }}
+        >
+          <Radio.Button value="alerts">安全告警</Radio.Button>
+          <Radio.Button value="telemetry">普通遥测</Radio.Button>
+          <Radio.Button value="all">全部原始事件</Radio.Button>
+        </Radio.Group>
+        {view !== "all" && (
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+            高危、紧急、IOC、行为链或明确告警进入安全告警。FORK/EXIT、低危文件进程网络、审计记录、系统基线和采集缺口进入普通遥测，没有案件状态。
+          </Typography.Paragraph>
+        )}
         <Form layout="inline" size="small">
           <Row gutter={[12, 12]} style={{ width: "100%" }}>
+            {view !== "all" && (
+              <Col>
+                <Form.Item label="时间" style={{ marginBottom: 0 }}>
+                  <Select
+                    style={{ minWidth: 120 }}
+                    value={days}
+                    onChange={(v) => updateParams({ days: v })}
+                    options={[
+                      { value: 1, label: "近 24 小时" },
+                      { value: 7, label: "近 7 天" },
+                      { value: 30, label: "近 30 天" },
+                      { value: 0, label: "全部时间" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+            )}
             <Col>
               <Form.Item label="状态" style={{ marginBottom: 0 }}>
                 <Select
@@ -506,20 +599,79 @@ export default function EventListPage() {
         </Form>
       </Card>
 
-      <Card variant="outlined" styles={{ body: { padding: 0 } }}>
-        <EventTable
-          items={items}
-          loading={loading}
-          total={total}
-          page={filters.page}
-          pageSize={filters.page_size}
+      {view === "all" && scoped ? (
+        <Card variant="outlined">
+          <Typography.Paragraph type="secondary">
+            按来源检索。没有安全事件的记录是遥测，不显示为待处置。
+          </Typography.Paragraph>
+          <List
+            dataSource={rawItems}
+            loading={loading}
+            locale={{ emptyText: "当前筛选范围内没有来源记录" }}
+            renderItem={(row) => (
+              <List.Item>
+                <List.Item.Meta
+                  title={row.security_event_id ? (
+                    <Typography.Link onClick={() => handleRowClick(row.security_event_id!)}>
+                      {row.event_name}
+                    </Typography.Link>
+                  ) : row.event_name}
+                  description={`${row.source_object_id} · ${row.device_id} · ${new Date(row.seen_at).toLocaleString("zh-CN", { hour12: false })} · ${row.occurrence_count} 次`}
+                />
+                <Space wrap>
+                  {row.security_event_id ? <Tag>已关联安全事件</Tag> : <Tag>遥测，无案件状态</Tag>}
+                  {row.source_record_id && (
+                    <AntButton size="small" onClick={() => setOpenSourceId(row.source_record_id)}>
+                      查看来源时间线
+                    </AntButton>
+                  )}
+                </Space>
+              </List.Item>
+            )}
+          />
+          {openSourceId && rawItems.some(row => row.source_record_id === openSourceId) && (
+            <Modal open footer={null} width="min(1150px, 95vw)" onCancel={() => setOpenSourceId(null)}
+              title="来源记录">
+              <ProbeTimelinePanel key={openSourceId} sourceRecordId={openSourceId} />
+            </Modal>
+          )}
+          <Pagination
+            current={filters.page}
+            pageSize={filters.page_size}
+            total={total}
+            onChange={handlePageChange}
+            showSizeChanger={false}
+            hideOnSinglePage
+          />
+        </Card>
+      ) : view === "all" ? (
+        <Card variant="outlined" styles={{ body: { padding: 0 } }}>
+          <EventTable
+            items={items}
+            loading={loading}
+            total={total}
+            page={filters.page}
+            pageSize={filters.page_size}
+            onPageChange={handlePageChange}
+            onTriggerInvestigation={handleTrigger}
+            triggeringIds={triggeringIds}
+            celeryTracksByEventId={tracksByEventId}
+            onRowClick={handleRowClick}
+          />
+        </Card>
+      ) : (
+        <AlertGroupList
+          key={searchParams.toString()}
+          category={view}
+          params={filters}
+          days={days}
+          refresh={groupRefresh}
           onPageChange={handlePageChange}
-          onTriggerInvestigation={handleTrigger}
+          onInvestigate={handleTrigger}
           triggeringIds={triggeringIds}
-          celeryTracksByEventId={tracksByEventId}
-          onRowClick={handleRowClick}
+          onDetail={handleRowClick}
         />
-      </Card>
+      )}
 
       <Modal
         title="选择调查模式"

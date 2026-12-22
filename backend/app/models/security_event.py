@@ -42,6 +42,7 @@ class SecurityEvent(BaseModel):
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     final_verdict: FinalVerdict = FinalVerdict.NONE
     entities: EntitySet = Field(default_factory=EntitySet)
+    attributes: dict[str, Any] = Field(default_factory=dict)
 
     # Immutable first snapshot; append-only snapshot list (existing elems unchanged).
     creation_source_ref: SourceReference

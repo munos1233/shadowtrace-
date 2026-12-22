@@ -33,24 +33,40 @@ _CONTAINS_ALIASES: tuple[tuple[str, str], ...] = (
     ("变更窗口", "change window"),
     ("改密", "change window"),
     ("新注册", "registered domain"),
-    ("data_exfiltration", "exfiltration"),
-    ("insider_threat", "insider"),
-    ("account_anomaly", "valid accounts"),
-    ("suspicious_domain", "phishing"),
-    ("lateral_movement", "lateral movement"),
-    ("host_compromise", "credential dumping"),
-    ("host_compromise", "scripting"),
-    ("malicious_process", "scripting"),
+    ("a1_process", "scripting"),
+    ("a2_file", "archive"),
+    ("a3_network", "exfiltration"),
+    ("a4_mem_inject", "credential dumping"),
+    ("a4_mem_inject", "scripting"),
+    ("a5_persistence", "scheduled task"),
+    ("a7_baseline", "valid accounts"),
+    ("a8_hap_perm", "insider"),
+    ("a9_sys_log", "valid accounts"),
+    ("b1_dsoftbus", "lateral movement"),
+    ("proc_exec", "scripting"),
+    ("file_close_write", "archive"),
+    ("file_create", "archive"),
+    ("chain_tmp_exec", "scripting"),
+    ("chain_exec_connect", "exfiltration"),
+    ("临时目录执行", "scripting"),
+    ("落地再执行", "scripting"),
+    ("执行后外联", "exfiltration"),
 )
 
 _EVENT_TYPE_FTS: dict[str, str] = {
-    "data_exfiltration": "exfiltration",
-    "insider_threat": "insider",
-    "account_anomaly": "valid accounts",
-    "suspicious_domain": "phishing",
-    "lateral_movement": "lateral movement",
-    "host_compromise": "credential dumping",
-    "malicious_process": "scripting",
+    "a1_process": "scripting",
+    "a2_file": "archive",
+    "a3_network": "exfiltration",
+    "a4_mem_inject": "credential dumping",
+    "a5_persistence": "scheduled task",
+    "a7_baseline": "valid accounts",
+    "a8_hap_perm": "insider",
+    "a9_sys_log": "valid accounts",
+    "b1_dsoftbus": "lateral movement",
+    "proc_exec": "scripting",
+    "file_close_write": "archive",
+    "chain_tmp_exec": "scripting",
+    "chain_exec_connect": "exfiltration",
 }
 
 _HOST_COMPROMISE_QUERIES: tuple[str, ...] = ("credential dumping", "scripting")
@@ -143,7 +159,7 @@ def keyword_queries_for_kb(kb_name: str, query: str, *, limit: int = 2) -> list[
 
     if kb_name == "attack_kb":
         ordered: list[str] = []
-        if "host_compromise" in stripped.lower():
+        if "a4_mem_inject" in stripped.lower() or "a1_process" in stripped.lower():
             ordered.extend(_HOST_COMPROMISE_QUERIES)
         elif event_fts:
             ordered.append(event_fts)

@@ -19,6 +19,9 @@
 !.env.example
 .github_token
 *.local
+data/ohos_probe_state*
+data/probe-state/
+data/*.lock
 
 # --- Frontend: separate build context (infra/docker-compose.yml → ../frontend) ---
 frontend/

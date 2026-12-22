@@ -1,0 +1,12 @@
+# 与 docker-compose.production.yml 叠加。签名密钥只进入后端，不交给前端或 worker。
+services:
+  backend:
+    environment:
+      SOC_TRUSTED_AUDIT_FILE: /run/audit/issuers.json
+    volumes:
+      - type: bind
+        source: ${SOC_AUDIT_DIRECTORY:?Set SOC_AUDIT_DIRECTORY}
+        target: /run/audit
+        read_only: true
+        bind:
+          create_host_path: false

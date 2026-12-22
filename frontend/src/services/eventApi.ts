@@ -178,7 +178,7 @@ export function listActions(
 
 export function approveAction(
   actionId: string,
-  body?: { comment?: string; decision_id?: string },
+  body?: { comment?: string; decision_id?: string; approval_id?: string },
 ) {
   return apiClient.post<ActionOperationResponse>(
     `/actions/${actionId}/approve`,
@@ -190,7 +190,7 @@ export function approveAction(
 
 export function rejectAction(
   actionId: string,
-  body: { comment?: string; decision_id?: string },
+  body: { comment?: string; decision_id?: string; approval_id?: string },
 ) {
   return apiClient.post<ActionOperationResponse>(
     `/actions/${actionId}/reject`,

@@ -27,6 +27,7 @@ from app.models.enums import (
     WritebackReadiness,
 )
 from app.models.security_event import EventSummary, SecurityEvent
+from app.services import parameter_view
 from app.services.classification_source import derive_classification_source
 from app.services.writeback_event_projection import (
     load_writeback_rows,
@@ -178,7 +179,7 @@ def event_summary_from_security_event(row: orm.SecurityEvent) -> EventSummary:
     return EventSummary(
         event_id=row.event_id,
         event_type=EventType(row.event_type),
-        title=row.title,
+        title=parameter_view.TITLE if parameter_view.is_parameter(getattr(row, "raw_alert_snapshot", None)) else row.title,
         status=EventStatus(row.status),
         severity=Severity(row.severity),
         risk_score=row.risk_score,
@@ -270,7 +271,7 @@ def _assemble_event_context(raw: dict[str, Any]) -> EventContext:
     dict persisted by the journal/Redis/snapshot paths validates directly."""
     payload = {k: v for k, v in raw.items() if k in CONTEXT_FIELD_NAMES}
     base = _default_context_dict()
-    base.update(payload)
+    base.update(parameter_view.safe_context(payload))
     return EventContext.model_validate(base)
 
 
@@ -376,7 +377,8 @@ class EventContextStore:
                 if db_version is None or redis_version != db_version:
                     ctx = await self.rebuild_context(event_id)
                     return getattr(ctx, key)
-                return RedisClient.loads(raw)
+                value = RedisClient.loads(raw)
+                return parameter_view.safe_snapshot(value) if key == "source_snapshot" else value
             ctx = await self.rebuild_context(event_id)
             return getattr(ctx, key)
 
@@ -420,7 +422,7 @@ class EventContextStore:
         # Keep degraded memory view coherent when Redis is down.
         if not redis_ok and event_id in self._degraded_cache:
             current = self._degraded_cache[event_id]
-            updated = EventContext.model_validate({**_context_as_dict(current), key: value})
+            updated = _assemble_event_context({**_context_as_dict(current), key: value})
             self._degraded_cache[event_id] = updated
             self._degraded_cache_ts[event_id] = time.monotonic()
 
@@ -924,7 +926,10 @@ class EventContextStore:
             row = result.first()
         if row is None:
             return None, 0
-        return self._unwrap_journal_value(row[0]), int(row[1])
+        value = self._unwrap_journal_value(row[0])
+        if key == "source_snapshot":
+            value = parameter_view.safe_snapshot(value)
+        return value, int(row[1])
 
     async def _load_current_field_versions(self, event_id: str) -> dict[str, int]:
         async with self._session_factory() as session:

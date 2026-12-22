@@ -34,6 +34,7 @@ import {
 } from "../services/detectionGovernanceApi";
 import type {
   DetectionCandidate,
+  SequenceWeakContext,
   DetectionEvaluationArtifact,
   DetectionGovernanceDecision,
   DetectionGovernanceEligibility,
@@ -94,6 +95,7 @@ export default function DetectionGovernancePage() {
   const [gate, setGate] = useState<DetectionGovernancePromotionGate | null>(null);
   const [decisions, setDecisions] = useState<DetectionGovernanceDecision[]>([]);
   const [candidates, setCandidates] = useState<DetectionCandidate[]>([]);
+  const [weakContexts, setWeakContexts] = useState<SequenceWeakContext[]>([]);
   const [promotions, setPromotions] = useState<DetectionPromotionRecord[]>([]);
   const [reasonNote, setReasonNote] = useState("");
   const [loading, setLoading] = useState(true);
@@ -113,6 +115,7 @@ export default function DetectionGovernancePage() {
       if (!tenant) {
         setDecisions([]);
         setCandidates([]);
+        setWeakContexts([]);
         setPromotions([]);
         setRelatedError(null);
         return;
@@ -125,11 +128,13 @@ export default function DetectionGovernancePage() {
         ]);
         setDecisions(decisionRes.data.items);
         setCandidates(candidateRes.data.items);
+        setWeakContexts(candidateRes.data.weak_contexts ?? []);
         setPromotions(promotionRes.data.items);
         setRelatedError(null);
       } catch (err: unknown) {
         setDecisions([]);
         setCandidates([]);
+        setWeakContexts([]);
         setPromotions([]);
         setRelatedError(describeLoadFailure(err));
       }
@@ -359,6 +364,18 @@ export default function DetectionGovernancePage() {
       { title: "规则", dataIndex: "rule_id", key: "rule_id" },
       { title: "包", dataIndex: "package_id", key: "package_id" },
       { title: "严重级别", dataIndex: "severity", key: "severity" },
+      {
+        title: "序列",
+        key: "sequence",
+        render: (_, record) => {
+          const steps = record.provenance?.sequence_step_matches ?? [];
+          if (steps.length === 0) return "—";
+          const missing = record.provenance?.missing_steps ?? [];
+          const matched = (record.provenance?.ordered_observation_ids ?? []).join("，");
+          const strength = record.provenance?.subject_strength === "unique_user" ? "唯一用户" : "未确认";
+          return `步骤 ${steps.map((step) => step.action || "未知").join(" → ")}；已匹配 ${matched || "无"}；缺失 ${missing.length ? missing.map((step) => step.action || "未知").join("、") : "无"}；主体 ${strength}`;
+        },
+      },
       {
         title: "shadow",
         dataIndex: "shadow_only",
@@ -627,6 +644,22 @@ export default function DetectionGovernancePage() {
         <Typography.Paragraph type="secondary">
           仅列出该制品绑定租户下的 shadow 候选。升进须先有有效批准并过门禁。
         </Typography.Paragraph>
+        {weakContexts.length > 0 && (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="弱上下文不是已成立的攻击链"
+            description={weakContexts.map((note) => (
+              <div key={note.note_id}>
+                {note.reason === "shared_host_without_unique_user"
+                  ? "只有相同设备，缺少唯一用户"
+                  : note.reason}
+                ：{(note.observation_ids || []).join("，")}
+              </div>
+            ))}
+          />
+        )}
         <Table
           size="small"
           rowKey="candidate_detection_id"

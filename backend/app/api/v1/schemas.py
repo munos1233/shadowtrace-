@@ -153,13 +153,51 @@ class EventFinalVerdictResponse(BaseModel):
 
 
 class ActionApproveRequest(_StrictRequest):
+    approval_id: str | None = Field(default=None, min_length=1, max_length=128)
     comment: str | None = None
     decision_id: str | None = None
 
 
 class ActionRejectRequest(_StrictRequest):
+    approval_id: str | None = Field(default=None, min_length=1, max_length=128)
     comment: str | None = None
     decision_id: str | None = None
+
+
+class ActionDraftRequest(_StrictRequest):
+    """P0-02：受权分析员从事件发起操作草案（限定设备与白名单操作）。"""
+
+    request_id: str = Field(min_length=8, max_length=96)
+    preview_only: bool = True
+    preview_hash: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    device_id: str = Field(min_length=1, max_length=128)
+    operation_code: str
+    target_type: str
+    target: str = Field(min_length=1, max_length=4096)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    reason: str | None = None
+
+
+class ActionDraftPreview(BaseModel):
+    device_id: str
+    requester: str
+    preview_hash: str
+    parameters: dict[str, Any]
+    operation_code: str
+    target_type: str
+    target: str
+    impact_users: list[int] = Field(default_factory=list)
+    validity_seconds: int
+    current_readback: dict[str, Any] = Field(default_factory=dict)
+    expected_outcome: str
+    reversibility: str
+    recovery_plan: str
+
+
+class ActionDraftResponse(BaseModel):
+    action_id: str
+    preview: ActionDraftPreview
+    idempotent: bool = False
 
 
 class ResolveUnknownRequest(_StrictRequest):
@@ -255,12 +293,28 @@ class DetectionContextProjectionErrorSummary(BaseModel):
     recorded_at: datetime | None = None
 
 
+class ProbeGrade(BaseModel):
+    original: str
+    reported: str | None = None
+    current: str | None = None
+    status: Literal["review","retained","reclassified"]
+    event_name: str
+    version: str
+    reason: str
+    facts: dict[str, str | int]
+
+
 class EventDetailResponse(BaseModel):
+    probe_grade: ProbeGrade | None = None
     event: SecurityEvent
     writeback_required: bool
     writeback_readiness: WritebackReadiness
     writeback_overall_status: WritebackStatus | None = None
     pending_writeback_count: int = 0
+    probe_execution: list[dict[str, Any]] | None = None
+    probe_scheduling: list[dict[str, Any]] = Field(default_factory=list)
+    context_incidents: list[dict[str, str]] = Field(default_factory=list)
+    context_limited: bool = False
     detection_context_snapshot: DetectionContextSnapshotSummary | None = None
     detection_context_projection_error: DetectionContextProjectionErrorSummary | None = None
     analysis_only_complete: bool = False
@@ -530,8 +584,12 @@ class DecisionTraceResponse(BaseModel):
     total: int = 0
 
 
+class ListedAction(Action):
+    approval_id: str | None = None
+
+
 class ActionListResponse(PageMeta):
-    items: list[Action] = Field(default_factory=list)
+    items: list[ListedAction] = Field(default_factory=list)
 
 
 class ActionOperationResponse(BaseModel):
@@ -573,6 +631,11 @@ class ConnectorPublic(BaseModel):
     # silently reporting NOT_REQUIRED to API clients.
     disposition_policy_default: DispositionPolicy | None = None
     last_sync_at: datetime | None = None
+    # P1-12：多信号健康（online/degraded/offline）与原因，status 保留兼容。
+    health: str | None = None
+    last_command_status: str | None = None
+    uptime_sec: int | None = None
+    health_reasons: list[str] = Field(default_factory=list)
 
 
 class ConnectorsResponse(BaseModel):
@@ -814,6 +877,7 @@ class DetectionCandidateListResponse(BaseModel):
     page: int
     page_size: int
     items: list[dict[str, Any]] = Field(default_factory=list)
+    weak_contexts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DetectionPromotionCreateRequest(_StrictRequest):
@@ -941,7 +1005,7 @@ def example_source_reference() -> SourceReference:
 def example_security_event(event_id: str = EXAMPLE_EVENT_ID) -> SecurityEvent:
     return SecurityEvent(
         event_id=event_id,
-        event_type=EventType.INSIDER_THREAT,
+        event_type=EventType.A1_PROCESS,
         title="Example insider threat event",
         description="Static placeholder event.",
         status=EventStatus.ANALYZING,
@@ -960,7 +1024,7 @@ def example_security_event(event_id: str = EXAMPLE_EVENT_ID) -> SecurityEvent:
 def example_event_list_item(event_id: str = EXAMPLE_EVENT_ID) -> EventListItem:
     return EventListItem(
         event_id=event_id,
-        event_type=EventType.INSIDER_THREAT,
+        event_type=EventType.A1_PROCESS,
         title="Example insider threat event",
         status=EventStatus.ANALYZING,
         severity=Severity.HIGH,

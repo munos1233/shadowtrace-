@@ -1,39 +1,9 @@
 # ============================================================================
-# ShadowTrace docker-compose — one-command deployment (ISSUE-088)
-#
-# Core services (no profile):
-#   postgres  redis  mock-xdr  backend  frontend
-#
-# DB migrations (ISSUE-238): only ``backend`` runs ``alembic upgrade head`` via
-# ``docker-entrypoint.sh``. Celery workers / beat / mock-xdr set
-# ``SKIP_DB_MIGRATE=true`` and ``depends_on: backend: service_healthy`` so they
-# never race on ``alembic_version`` during parallel first boot.
-#
-# Optional profiles:
-#   --profile worker     Celery investigation worker
-#   --profile scheduler  Celery Beat + ingestion worker (ISSUE-107)
-#   --profile demo       Full mock demo: worker + scheduler (+ observability via make up-demo)
-#   --profile optional   OpenSearch + Neo4j
-# Live mode: copy infra/.env.live.example → ../.env.live (compose auto-loads when present)
-#
-# Usage:
-#   make up                # start core services
-#   make up WORKER=1       # start with Celery investigation worker
-#   make up-demo           # core + worker + scheduler + observability (ISSUE-141)
-#   make bootstrap         # migrate + seed demo data (+ ensure playbook release)
-#   make down              # stop everything, keep volumes
-#
-# Playbook readiness (ISSUE-245 / #820):
-#   Backend entrypoint seeds + activates data/knowledge/playbooks.json when
-#   SEED_PLAYBOOK_RELEASE=true (Compose default) so health.playbook_resources
-#   is ready before traffic. Demo profile also sets PLAYBOOK_REQUIRED=true
-#   (health 503 if not ready). Investigation stack stays fail-soft.
+# OpenHarmony EDR Probe SOC docker-compose
+# Core services: postgres, redis, backend (listening on 8000 HTTP + 9527 TCP NDJSON), frontend
 # ============================================================================
 
 services:
-  # --------------------------------------------------------------------------
-  # PostgreSQL 16 + pgvector — required, always started
-  # --------------------------------------------------------------------------
   postgres:
     image: pgvector/pgvector:pg16
     environment:
@@ -51,9 +21,6 @@ services:
       timeout: 5s
       retries: 10
 
-  # --------------------------------------------------------------------------
-  # Redis 7 — required, always started
-  # --------------------------------------------------------------------------
   redis:
     image: redis:7
     ports:
@@ -64,113 +31,61 @@ services:
       timeout: 3s
       retries: 10
 
-  # --------------------------------------------------------------------------
-  # Mock XDR — standalone source + disposition simulator (ISSUE-088)
-  # Provides /mock-xdr/v1 read & write endpoints for the demo loop.
-  # --------------------------------------------------------------------------
-  mock-xdr:
-    build:
-      context: ..
-      dockerfile: backend/Dockerfile
-    environment:
-      SKIP_DB_MIGRATE: "true"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    entrypoint: ["python", "-m", "uvicorn"]
-    command:
-      [
-        "app.mock_xdr.api:app",
-        "--host", "0.0.0.0",
-        "--port", "8100",
-        "--log-level", "info",
-      ]
-    ports:
-      - "${MOCK_XDR_PORT:-8100}:8100"
-    healthcheck:
-      test:
-        ["CMD", "curl", "-f", "http://localhost:8100/mock-xdr/v1/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-
-  # --------------------------------------------------------------------------
-  # Backend — FastAPI + Socket.IO (ISSUE-088)
-  #
-  # Default: full-mock mode — no external XDR, LLM, or GPU required.
-  # Live overrides: optional ../.env.live (see infra/.env.live.example).
-  # --------------------------------------------------------------------------
   backend:
     build:
       context: ..
       dockerfile: backend/Dockerfile
     env_file:
       - ../.env.example
-      - path: ../.env.live
-        required: false
     environment:
-      # --- Database & cache ---
       DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@postgres:5432/shadowtrace
       REDIS_URL: redis://redis:6379/0
-
-      # Runtime/provider modes come from .env.example and the optional later
-      # .env.live file. Do not repeat them here: service ``environment`` has
-      # higher precedence than ``env_file`` and would make live overrides inert.
-      # Fallback is background. Pin celery via infra/docker-compose.worker.yml
-      # (`make up WORKER=1`) — do not recreate backend without that overlay
-      # while a worker container is running.
+      SOURCE_MODE: ohos_probe
+      DISPOSITION_MODE: ohos_probe
+      DISPOSITION_ADAPTER_KIND: ohos_probe
+      # 板侧 TCP 监听默认使用 TLS，非回环仍需原有 HMAC 和设备注册表。
+      # 证书路径指向容器内的只读挂载或 Docker secrets。
+      OHOS_PROBE_BIND_HOST: ${OHOS_PROBE_BIND_HOST:-127.0.0.1}
+      AUTO_INVESTIGATE_ENABLED: "true"
+      AUTO_INVESTIGATE_MIN_SEVERITY: high
+      OHOS_PROBE_BIND_PORT: ${OHOS_PROBE_BIND_PORT:-9527}
+      OHOS_PROBE_TLS_MODE: ${OHOS_PROBE_TLS_MODE:-tls}
+      OHOS_PROBE_TLS_CERT: ${OHOS_PROBE_TLS_CERT:-}
+      OHOS_PROBE_TLS_KEY: ${OHOS_PROBE_TLS_KEY:-}
+      OHOS_PROBE_TLS_CLIENT_CA: ${OHOS_PROBE_TLS_CLIENT_CA:-}
+      OHOS_PROBE_TOKEN: ${OHOS_PROBE_TOKEN:-}
+      OHOS_PROBE_DEVICE_REGISTRY: ${OHOS_PROBE_DEVICE_REGISTRY:-}
+      OHOS_PROBE_DEVICES: ${OHOS_PROBE_DEVICES:-}
+      NEO4J_ENABLED: "false"
       TASK_MODE: ${TASK_MODE:-background}
       CELERY_BROKER_URL: redis://redis:6379/0
-
-      # --- Dev auth (ISSUE-088 bootstrap + ISSUE-077 e2e compatibility) ---
-      # bootstrap-token: all roles incl. admin — bootstrap/force-close escape hatch only.
-      # e2e-token: analyst+approver — daily demo/E2E without admin (ISSUE-308).
       DEV_AUTH_TOKENS: '{"bootstrap-token":{"subject":"bootstrap","roles":["analyst","admin","approver","disposition_operator"],"tenant_id":"tenant-a"},"e2e-token":{"subject":"e2e-operator","display_name":"E2E Operator","roles":["analyst","approver"],"tenant_id":"tenant-a"}}'
-
-      # --- Playbook release seed + demo health gate (ISSUE-245 / #820) ---
-      # Backend owns seed (entrypoint after alembic). Workers must not set this.
       SEED_PLAYBOOK_RELEASE: ${SEED_PLAYBOOK_RELEASE:-true}
-      # Demo/ops gate only — does not refuse investigations (fail-soft retained).
       PLAYBOOK_REQUIRED: ${PLAYBOOK_REQUIRED:-false}
-
-      # --- Org change-window baseline (ISSUE-313 / ISSUE-114) ---
       CHANGE_WINDOW_BASELINE_PATH: /app/data/organization/change_windows.json
-
-      # --- Optional graph mirror (override host default when neo4j profile is on) ---
-      NEO4J_URI: bolt://neo4j:7687
-
-      # Optional OTel (ISSUE-092): point at host collector when observability stack runs locally
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:4318}
       OTEL_SERVICE_NAME: shadowtrace-backend
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+      - "${OHOS_PROBE_BIND_PORT:-9527}:9527"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      mock-xdr:
-        condition: service_healthy
     healthcheck:
-      test:
-        ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
       interval: 10s
       timeout: 5s
       retries: 12
-      # Playbook seed adds a few seconds after migrate on cold volumes.
       start_period: 90s
 
-  # --------------------------------------------------------------------------
-  # Frontend — React SPA served by nginx with /api + /socket.io proxy
-  # --------------------------------------------------------------------------
   frontend:
     build:
       context: ../frontend
       dockerfile: Dockerfile
       args:
-        # ISSUE-221: dev token is explicit here — not baked into the Dockerfile default.
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
         VITE_SOCKET_URL: ${VITE_SOCKET_URL:-}
         VITE_DEV_AUTH_TOKEN: ${VITE_DEV_AUTH_TOKEN:-e2e-token}
@@ -182,8 +97,6 @@ services:
     depends_on:
       backend:
         condition: service_healthy
-      mock-xdr:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1/health"]
       interval: 10s
@@ -191,36 +104,25 @@ services:
       retries: 10
       start_period: 5s
 
-  # ==========================================================================
-  # Optional profiles
-  # ==========================================================================
-
-  # --------------------------------------------------------------------------
-  # Celery worker — async investigation execution
-  #   docker compose --profile worker up -d
-  # Migrations: SKIP_DB_MIGRATE — backend owns alembic (ISSUE-238).
-  # --------------------------------------------------------------------------
-  worker:
+  worker: &local-worker
     profiles: ["worker", "demo"]
     build:
       context: ..
       dockerfile: backend/Dockerfile
     env_file:
       - ../.env.example
-      - path: ../.env.live
-        required: false
     environment:
       SKIP_DB_MIGRATE: "true"
       DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@postgres:5432/shadowtrace
       REDIS_URL: redis://redis:6379/0
-      # Provider modes and endpoints are inherited from env_file so an optional
-      # .env.live consistently affects API and worker processes.
+      SOURCE_MODE: ohos_probe
+      DISPOSITION_MODE: ohos_probe
+      DISPOSITION_ADAPTER_KIND: ohos_probe
+      NEO4J_ENABLED: "false"
       TASK_MODE: celery
       CELERY_BROKER_URL: redis://redis:6379/0
       CHANGE_WINDOW_BASELINE_PATH: /app/data/organization/change_windows.json
-      # Backend owns migrate + playbook seed (ISSUE-245).
       SEED_PLAYBOOK_RELEASE: "false"
-      # Optional OTel (ISSUE-092): point at host collector when observability stack runs locally
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:4318}
       OTEL_SERVICE_NAME: shadowtrace-worker
@@ -234,192 +136,18 @@ services:
         "-c", "2",
         "--prefetch-multiplier=1",
       ]
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "python -m celery -A app.core.celery_app inspect ping -d investigation@$(hostname) -t 3 | grep -q OK",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 45s
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      mock-xdr:
-        condition: service_healthy
       backend:
         condition: service_healthy
 
-  # --------------------------------------------------------------------------
-  # Ingestion scheduler — Celery Beat + dedicated ingestion worker (ISSUE-107)
-  #   docker compose --profile scheduler up -d
-  #   make up SCHEDULER=1
-  # Requires INGESTION_SCHEDULER_ENABLED=true (set below); does NOT use -B on
-  # the investigation worker profile.
-  # BEHAVIOR_OBSERVATION_RETRY_ENABLED=true on beat schedules projection retry
-  # (ISSUE-156). scheduler-worker only consumes the ingestion queue — it does
-  # not need the retry env flag; beat owns the schedule. Restart scheduler-beat
-  # after changing BEHAVIOR_OBSERVATION_RETRY_* or related beat schedule flags.
-  # --------------------------------------------------------------------------
-  scheduler-beat:
-    profiles: ["scheduler", "demo"]
-    build:
-      context: ..
-      dockerfile: backend/Dockerfile
-    env_file:
-      - ../.env.example
-      - path: ../.env.live
-        required: false
-    environment:
-      SKIP_DB_MIGRATE: "true"
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@postgres:5432/shadowtrace
-      REDIS_URL: redis://redis:6379/0
-      # Provider modes and endpoints are inherited from env_file.
-      CHANGE_WINDOW_BASELINE_PATH: /app/data/organization/change_windows.json
-      INGESTION_SCHEDULER_ENABLED: "true"
-      INGESTION_POLL_INTERVAL_S: ${INGESTION_POLL_INTERVAL_S:-60}
-      BEHAVIOR_OBSERVATION_RETRY_ENABLED: "true"
-      BEHAVIOR_OBSERVATION_RETRY_INTERVAL_S: ${BEHAVIOR_OBSERVATION_RETRY_INTERVAL_S:-120}
-      CELERY_BROKER_URL: redis://redis:6379/0
-      TASK_MODE: celery
-      # Backend owns migrate + playbook seed (ISSUE-245).
-      SEED_PLAYBOOK_RELEASE: "false"
-      OTEL_ENABLED: ${OTEL_ENABLED:-false}
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:4318}
-      OTEL_SERVICE_NAME: shadowtrace-scheduler-beat
-    command:
-      [
-        "python", "-m", "celery",
-        "-A", "app.core.celery_app",
-        "beat",
-        "--loglevel", "info",
-      ]
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - python -c "import pathlib; raise SystemExit(0 if b'beat' in pathlib.Path('/proc/1/cmdline').read_bytes() else 1)"
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      mock-xdr:
-        condition: service_healthy
-      backend:
-        condition: service_healthy
-
-  scheduler-worker:
-    profiles: ["scheduler", "demo"]
-    build:
-      context: ..
-      dockerfile: backend/Dockerfile
-    env_file:
-      - ../.env.example
-      - path: ../.env.live
-        required: false
-    environment:
-      SKIP_DB_MIGRATE: "true"
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@postgres:5432/shadowtrace
-      REDIS_URL: redis://redis:6379/0
-      # Provider modes and endpoints are inherited from env_file.
-      CHANGE_WINDOW_BASELINE_PATH: /app/data/organization/change_windows.json
-      INGESTION_SCHEDULER_ENABLED: "true"
-      INGESTION_POLL_INTERVAL_S: ${INGESTION_POLL_INTERVAL_S:-60}
-      CELERY_BROKER_URL: redis://redis:6379/0
-      # Backend owns migrate + playbook seed (ISSUE-245).
-      SEED_PLAYBOOK_RELEASE: "false"
-      OTEL_ENABLED: ${OTEL_ENABLED:-false}
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:4318}
-      OTEL_SERVICE_NAME: shadowtrace-scheduler-worker
-    command:
-      [
-        "python", "-m", "celery",
-        "-A", "app.core.celery_app",
-        "worker",
-        "-Q", "ingestion",
-        "-n", "ingestion-scheduler@%h",
-        "-c", "1",
-        "--prefetch-multiplier=1",
-      ]
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "python -m celery -A app.core.celery_app inspect ping -d ingestion-scheduler@$(hostname) -t 3 | grep -q OK",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 45s
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      mock-xdr:
-        condition: service_healthy
-      backend:
-        condition: service_healthy
-
-  # --------------------------------------------------------------------------
-  # OpenSearch — full-text search backend (ISSUE-084)
-  #   docker compose --profile optional up -d opensearch
-  # --------------------------------------------------------------------------
-  opensearch:
-    profiles: ["optional"]
-    image: opensearchproject/opensearch:2.17.0
-    environment:
-      discovery.type: single-node
-      bootstrap.memory_lock: "true"
-      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
-      DISABLE_SECURITY_PLUGIN: "true"
-    ports:
-      - "${OPENSEARCH_PORT:-9200}:9200"
-    volumes:
-      - opensearch_data:/usr/share/opensearch/data
-    healthcheck:
-      test:
-        ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-
-  # --------------------------------------------------------------------------
-  # Neo4j — graph mirror backend (ISSUE-082)
-  #   docker compose --profile optional up -d neo4j
-  # --------------------------------------------------------------------------
-  neo4j:
-    profiles: ["optional"]
-    image: neo4j:5
-    environment:
-      NEO4J_AUTH: neo4j/shadowtrace
-    ports:
-      - "${NEO4J_HTTP_PORT:-7474}:7474"
-      - "${NEO4J_BOLT_PORT:-7687}:7687"
-    volumes:
-      - neo4j_data:/data
-      - neo4j_logs:/logs
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:7474 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
+  beat:
+    <<: *local-worker
+    command: ["python", "-m", "celery", "-A", "app.core.celery_app", "beat",
+              "--schedule", "/tmp/shadowtrace-beat"]
 
 volumes:
   shadowtrace_pgdata:
-  opensearch_data:
-  neo4j_data:
-  neo4j_logs:

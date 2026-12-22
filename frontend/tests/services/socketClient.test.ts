@@ -188,8 +188,8 @@ describe("socketClient", () => {
       sequence: 5,
       timestamp: "2026-01-01T00:00:00Z",
       payload: {
-        event_type: "malicious_process",
-        previous_event_type: "other",
+        event_type: "A1_PROCESS",
+        previous_event_type: "A7_BASELINE",
         operator: "TriageAgent",
       },
     });
@@ -198,8 +198,8 @@ describe("socketClient", () => {
       type: "event_type_rewritten",
       event_id: "evt-rewrite",
       payload: {
-        event_type: "malicious_process",
-        previous_event_type: "other",
+        event_type: "A1_PROCESS",
+        previous_event_type: "A7_BASELINE",
         operator: "TriageAgent",
       },
     });

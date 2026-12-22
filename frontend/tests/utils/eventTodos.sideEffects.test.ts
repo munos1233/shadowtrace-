@@ -8,7 +8,7 @@ function baseDetail(overrides: Partial<EventDetailResponse> = {}): EventDetailRe
   return {
     event: {
       event_id: "evt-todo-323",
-      event_type: "account_anomaly",
+      event_type: "A9_SYS_LOG",
       title: "todo side effects",
       description: "",
       status: "reporting",
@@ -25,10 +25,11 @@ function baseDetail(overrides: Partial<EventDetailResponse> = {}): EventDetailRe
         files: [],
       },
       creation_source_ref: {
-        source_id: "mock",
-        source_type: "xdr",
-        object_kind: "event",
-        object_id: "obj",
+        source_product: "xdr",
+        source_tenant_id: "tenant-test",
+        connector_id: "mock",
+        source_kind: "event",
+        source_object_id: "obj",
         source_status_raw: "OPEN",
       },
       source_reference_snapshots: [],

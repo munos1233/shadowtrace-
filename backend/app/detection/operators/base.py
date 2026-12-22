@@ -35,6 +35,18 @@ class OperatorExecutionContext:
     window_end: datetime | None = None
 
 
+def unique_user_subject(observation: BehaviorObservation) -> dict[str, str] | None:
+    """Identity sequences group by the only user, never by whichever entity is listed first."""
+    user_ids = {
+        ref.entity_id.strip()
+        for ref in observation.entity_refs
+        if ref.entity_type == "user" and isinstance(ref.entity_id, str) and ref.entity_id.strip()
+    }
+    if len(user_ids) != 1:
+        return None
+    return {"entity_type": "user", "entity_id": next(iter(user_ids))}
+
+
 def group_key_from_observation(
     observation: BehaviorObservation,
     *,

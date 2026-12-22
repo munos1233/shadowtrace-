@@ -159,7 +159,7 @@ function makeDetail(overrides: Partial<EventDetailResponse["event"]> = {}): Even
   return {
     event: {
       event_id: "evt-70",
-      event_type: "account_anomaly",
+      event_type: "A9_SYS_LOG",
       title: "异常管理员登录",
       description: "登录位置与历史行为不符",
       status: "analyzing",
@@ -188,10 +188,11 @@ function makeDetail(overrides: Partial<EventDetailResponse["event"]> = {}): Even
         files: [],
       },
       creation_source_ref: {
-        source_id: "mock-xdr",
-        source_type: "xdr",
-        object_kind: "event",
-        object_id: "source-event-70",
+        source_product: "xdr",
+        source_tenant_id: "tenant-test",
+        connector_id: "mock-xdr",
+        source_kind: "event",
+        source_object_id: "source-event-70",
         source_status_raw: "OPEN",
       },
       source_reference_snapshots: [],

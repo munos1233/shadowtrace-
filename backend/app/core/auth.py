@@ -179,7 +179,15 @@ def resolve_principal(
 
 def can_join_global_broadcast(principal: Principal) -> bool:
     """Return whether *principal* may enter the Socket.IO ``global`` room."""
-    return principal.has_any_role(GLOBAL_BROADCAST_ROLES)
+    from app.core.probe_access import probe_access_policy
+
+    from app.core.config import get_settings
+
+    return (
+        not get_settings().is_production()
+        and probe_access_policy() is None
+        and principal.has_any_role(GLOBAL_BROADCAST_ROLES)
+    )
 
 
 def headers_from_socketio_environ(

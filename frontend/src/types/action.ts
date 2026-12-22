@@ -3,6 +3,7 @@
 import type { ActionCategory, ActionLevel, ActionStatus, ExecutionOwner } from "./event";
 
 export interface Action {
+  approval_id?: string | null;
   action_id: string;
   event_id: string;
   plan_revision?: number;

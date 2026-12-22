@@ -2,7 +2,7 @@
   {
     "case_id": "case-10000001",
     "event_id": null,
-    "event_type": "account_anomaly",
+    "event_type": "A9_SYS_LOG",
     "case_label": "false_positive",
     "summary": "运维批量改密操作触发账号异常告警：ops-change-bot 在变更窗口内通过跳板机执行合规密码轮换，所有登录均使用密钥认证成功",
     "key_entities": "account=ops-change-bot; host=PC-OPS-JUMP-01; network=10.50.1.0/24",
@@ -14,7 +14,7 @@
   {
     "case_id": "case-10000002",
     "event_id": null,
-    "event_type": "account_anomaly",
+    "event_type": "A9_SYS_LOG",
     "case_label": "true_positive",
     "summary": "域管理员账号在非工作时间从境外 IP 登录并创建新域账户：攻击者通过钓鱼获取 DA 凭据后持久化",
     "key_entities": "account=domain_admin_svc; src_ip=185.220.101.34; dst_host=DC-PRIMARY-01; created_account=svc_backup",
@@ -26,7 +26,7 @@
   {
     "case_id": "case-10000003",
     "event_id": null,
-    "event_type": "host_compromise",
+    "event_type": "A4_MEM_INJECT",
     "case_label": "true_positive",
     "summary": "市场部工作站被植入远控木马：恶意宏文档下载 Emotet 加载器，建立 C2 通道后释放勒索模块",
     "key_entities": "host=PC-MKT-088; account=lisi; src_ip=198.51.100.44; malicious_hash=e4d9f3a1; c2_domain=evil-c2.example",
@@ -38,7 +38,7 @@
   {
     "case_id": "case-10000004",
     "event_id": null,
-    "event_type": "host_compromise",
+    "event_type": "A4_MEM_INJECT",
     "case_label": "uncertain",
     "summary": "服务器出现可疑 PowerShell 无文件执行但后续调查未发现持久化或横向移动痕迹",
     "key_entities": "host=WEB-APP-05; process=powershell.exe -enc; account=IIS APPPOOL\\DefaultAppPool; parent_process=w3wp.exe",
@@ -50,7 +50,7 @@
   {
     "case_id": "case-10000005",
     "event_id": null,
-    "event_type": "data_exfiltration",
+    "event_type": "A3_NETWORK",
     "case_label": "true_positive",
     "summary": "HR 系统敏感员工数据通过 WebDAV 上传至外部云存储：内部人员利用合法权限批量导出后外传",
     "key_entities": "account=hr_intern; host=PC-HR-012; dst=webdav.external-storage.example; file_count=2047; data_type=pii",
@@ -62,7 +62,7 @@
   {
     "case_id": "case-10000006",
     "event_id": null,
-    "event_type": "data_exfiltration",
+    "event_type": "A3_NETWORK",
     "case_label": "false_positive",
     "summary": "开发团队通过 SFTP 向第三方渗透测试平台上传脱敏测试数据被误判为数据外泄",
     "key_entities": "account=pentest-lead; host=DEV-WS-042; dst=pentest-platform.example; protocol=sftp; file_size=150MB",
@@ -74,7 +74,7 @@
   {
     "case_id": "case-10000007",
     "event_id": null,
-    "event_type": "insider_threat",
+    "event_type": "A8_HAP_PERM",
     "case_label": "true_positive",
     "summary": "即将离职员工在辞职通知后大量下载源代码与技术文档至个人 U 盘",
     "key_entities": "account=resigning_dev; host=PC-ENG-018; removable_media=USB-Kingston-16GB; file_pattern=*.java,*.pdf,*.docx; access_count=342",
@@ -86,7 +86,7 @@
   {
     "case_id": "case-10000008",
     "event_id": null,
-    "event_type": "insider_threat",
+    "event_type": "A8_HAP_PERM",
     "case_label": "false_positive",
     "summary": "研发主管在项目里程碑节点集中查阅多个代码仓库触发异常访问告警",
     "key_entities": "account=tech_lead; host=PC-ENG-005; repos=8; access_pattern=code_review; time=project_milestone",
@@ -98,7 +98,7 @@
   {
     "case_id": "case-10000009",
     "event_id": null,
-    "event_type": "malicious_process",
+    "event_type": "A1_PROCESS",
     "case_label": "true_positive",
     "summary": "Web 服务器被上传 ASPX WebShell 并通过 PowerShell 执行 Mimikatz 转储凭据",
     "key_entities": "host=WEB-PROD-03; process=mimikatz.exe; parent_process=w3wp.exe; malicious_file=shell.aspx; account=NT AUTHORITY\\SYSTEM",
@@ -110,7 +110,7 @@
   {
     "case_id": "case-10000010",
     "event_id": null,
-    "event_type": "malicious_process",
+    "event_type": "A1_PROCESS",
     "case_label": "uncertain",
     "summary": "终端检测到可疑进程注入行为但无法确认恶意意图：合法远程管理工具被用于 DLL 注入",
     "key_entities": "host=SRV-MGMT-07; process=remote_admin_tool.exe; injected_dll=unknown.dll; technique=process_injection; account=admin_john",
@@ -122,7 +122,7 @@
   {
     "case_id": "case-10000011",
     "event_id": null,
-    "event_type": "suspicious_domain",
+    "event_type": "A3_NETWORK",
     "case_label": "true_positive",
     "summary": "内网多台主机集中解析新注册的相似域名：攻击者注册 typosquatting 域名用于钓鱼 C2 回连",
     "key_entities": "domain=micr0soft-update.com; registered_days=3; queried_by_hosts=12; similar_to=microsoft.com; tld=.com",
@@ -134,7 +134,7 @@
   {
     "case_id": "case-10000012",
     "event_id": null,
-    "event_type": "suspicious_domain",
+    "event_type": "A3_NETWORK",
     "case_label": "false_positive",
     "summary": "新上线的内部 SaaS 平台域名因使用 .xyz 顶级域被误判为可疑域名",
     "key_entities": "domain=internal-dashboard.xyz; registered_days=30; queried_by_all=true; category=business_tool; tld=.xyz",
@@ -146,7 +146,7 @@
   {
     "case_id": "case-10000013",
     "event_id": null,
-    "event_type": "lateral_movement",
+    "event_type": "B1_DSOFTBUS",
     "case_label": "true_positive",
     "summary": "攻击者通过 Pass-the-Hash 从初始感染工作站横向移动至文件服务器和备份服务器",
     "key_entities": "src_host=PC-RECEPTION-03; dst_hosts=FS-DEPT-01,BACKUP-PRIMARY; technique=pass_the_hash; protocol=smb; account=local_admin",
@@ -158,7 +158,7 @@
   {
     "case_id": "case-10000014",
     "event_id": null,
-    "event_type": "lateral_movement",
+    "event_type": "B1_DSOFTBUS",
     "case_label": "false_positive",
     "summary": "IT 运维使用 SCCM 推送安全补丁的远程执行行为被误判为横向移动",
     "key_entities": "src_host=SCCM-PRIMARY; dst_hosts=*; protocol=winrm,smb; process=cm setup; account=SYSTEM; action=patch_deployment",
@@ -170,7 +170,7 @@
   {
     "case_id": "case-10000015",
     "event_id": null,
-    "event_type": "other",
+    "event_type": "A7_BASELINE",
     "case_label": "true_positive",
     "summary": "第三方供应商 VPN 账号异常：凌晨从异常地理位置访问内部 ERP 系统并修改供应商付款银行信息",
     "key_entities": "account=vendor_portal_user; src_country=NG; accessed_system=ERP-FIN; changed_field=bank_account; time=03:15_local",
@@ -182,7 +182,7 @@
   {
     "case_id": "case-10000016",
     "event_id": null,
-    "event_type": "other",
+    "event_type": "A7_BASELINE",
     "case_label": "uncertain",
     "summary": "物理安全门禁系统日志显示非工作时间多次无效刷卡后成功进入服务器机房",
     "key_entities": "badge_id=ENG-0421; location=DC-B-SERVER-ROOM; access_granted_after=3_failures; time=22:45; employee_status=active",
@@ -194,7 +194,7 @@
   {
     "case_id": "case-10000017",
     "event_id": null,
-    "event_type": "data_exfiltration",
+    "event_type": "A3_NETWORK",
     "case_label": "true_positive",
     "summary": "财务终端 wangwu 在 PC-FIN-041 用 7z.exe 打包 q3_ledger_archive.zip 后外发至未批准域名 fileshare-drop-example.net，未走 files.corp.internal",
     "key_entities": "account=wangwu; host=PC-FIN-041; process=7z.exe; file=q3_ledger_archive.zip; domain=fileshare-drop-example.net; dst_ip=198.51.100.77",
@@ -206,7 +206,7 @@
   {
     "case_id": "case-10000018",
     "event_id": null,
-    "event_type": "data_exfiltration",
+    "event_type": "A3_NETWORK",
     "case_label": "false_positive",
     "summary": "财务岗位向集团批准文件服务器 files.corp.internal 同步报表被误判为外泄，未出现 7z 外发或 unknown-upload-example.com",
     "key_entities": "account=finance-ops; host=PC-FIN-011; domain=files.corp.internal; file_pattern=*.xlsx",
@@ -218,7 +218,7 @@
   {
     "case_id": "case-10000019",
     "event_id": null,
-    "event_type": "suspicious_domain",
+    "event_type": "A3_NETWORK",
     "case_label": "true_positive",
     "summary": "办公主机 PC-OFFICE-014 上 office-user-014 访问新注册域名 brand-new-cdn-example.net，无批准 CDN 记录",
     "key_entities": "account=office-user-014; host=PC-OFFICE-014; domain=brand-new-cdn-example.net",
@@ -230,7 +230,7 @@
   {
     "case_id": "case-10000020",
     "event_id": null,
-    "event_type": "account_anomaly",
+    "event_type": "A9_SYS_LOG",
     "case_label": "true_positive",
     "summary": "域账号在非变更窗口从异常跳板外主机批量失败登录后成功，模式不同于 ops-change-bot 已审批改密",
     "key_entities": "account=finance_admin; host=PC-FIN-009; src_ip=203.0.113.50; behavior=password_spray",
@@ -242,7 +242,7 @@
   {
     "case_id": "case-10000021",
     "event_id": null,
-    "event_type": "other",
+    "event_type": "A7_BASELINE",
     "case_label": "uncertain",
     "summary": "通用工作站 WKS-GEN-099 上 general-user-099 触发低置信 unclassified 告警，insufficient context 不足以归入已知 EventType，保持观察",
     "key_entities": "account=general-user-099; host=WKS-GEN-099; signal=unclassified; context=insufficient context; confidence=low",
@@ -251,52 +251,52 @@
     "resolution": "保持观察并补证据，不执行主机隔离或网络封禁",
     "closed_at": "2024-06-15T12:00:00Z"
   },
-  {
-    "case_id": "case-10000022",
-    "event_id": null,
-    "event_type": "host_compromise",
-    "case_label": "true_positive",
-    "summary": "失陷主机 WKS-HOST-007 上 svc-beacon-007 运行 beacon.exe 外连 beacon-example.test；结案 isolate 该主机并 scan 全盘 IOC",
-    "key_entities": "account=svc-beacon-007; host=WKS-HOST-007; process=beacon.exe; domain=beacon-example.test; action=isolate; action=scan",
-    "final_verdict": "confirmed_threat",
-    "risk_score": 88,
-    "resolution": "isolate_host 后 scan_host_for_virus，阻断 beacon-example.test",
-    "closed_at": "2024-06-15T17:00:00Z"
-  },
-  {
-    "case_id": "case-10000023",
-    "event_id": null,
-    "event_type": "malicious_process",
-    "case_label": "true_positive",
-    "summary": "开发机 DEV-WKS-012 上出现 ransomware_stage.exe，不是批准编译工具；结案 block_process 终止该进程",
-    "key_entities": "account=dev-user-012; host=DEV-WKS-012; process=ransomware_stage.exe; action=block_process",
-    "final_verdict": "confirmed_threat",
-    "risk_score": 86,
-    "resolution": "block_process 终止 ransomware_stage.exe 并保留样本",
-    "closed_at": "2024-06-15T17:10:00Z"
-  },
-  {
-    "case_id": "case-10000024",
-    "event_id": null,
-    "event_type": "insider_threat",
-    "case_label": "true_positive",
-    "summary": "特权滥用：svc-admin-abuse 在 SRV-ADMIN-003 上执行 net.exe 提权；结案 disable_account，与离职 U 盘下载案区分",
-    "key_entities": "account=svc-admin-abuse; host=SRV-ADMIN-003; process=net.exe; action=disable_account",
-    "final_verdict": "confirmed_threat",
-    "risk_score": 87,
-    "resolution": "disable_account 停用 svc-admin-abuse，核对 SRV-ADMIN-003 上的 net.exe 会话",
-    "closed_at": "2024-06-15T17:20:00Z"
-  },
+    {
+      "case_id": "case-10000022",
+      "event_id": null,
+      "event_type": "A4_MEM_INJECT",
+      "case_label": "true_positive",
+      "summary": "失陷主机 WKS-HOST-007 上 svc-beacon-007 运行 beacon.exe 外连 beacon-example.test；结案 isolate 该主机并 scan 全盘 IOC",
+      "key_entities": "account=svc-beacon-007; host=WKS-HOST-007; process=beacon.exe; domain=beacon-example.test; action=isolate; action=scan",
+      "final_verdict": "confirmed_threat",
+      "risk_score": 88,
+      "resolution": "人工处置并下发 UPDATE_IOC_RULES 阻断 beacon-example.test",
+      "closed_at": "2024-06-15T17:00:00Z"
+    },
+    {
+      "case_id": "case-10000023",
+      "event_id": null,
+      "event_type": "A1_PROCESS",
+      "case_label": "true_positive",
+      "summary": "开发机 DEV-WKS-012 上出现 ransomware_stage.exe，不是批准编译工具；结案 ADD_APP_RUNNING_CONTROL_RULE 限制该应用运行",
+      "key_entities": "account=dev-user-012; host=DEV-WKS-012; process=ransomware_stage.exe; action=ADD_APP_RUNNING_CONTROL_RULE",
+      "final_verdict": "confirmed_threat",
+      "risk_score": 86,
+      "resolution": "ADD_APP_RUNNING_CONTROL_RULE 限制 ransomware_stage.exe 运行并保留样本",
+      "closed_at": "2024-06-15T17:10:00Z"
+    },
+    {
+      "case_id": "case-10000024",
+      "event_id": null,
+      "event_type": "A8_HAP_PERM",
+      "case_label": "true_positive",
+      "summary": "特权滥用：svc-admin-abuse 在 SRV-ADMIN-003 上执行 net.exe 提权；结案 REVOKE_PERMISSION，与离职 U 盘下载案区分",
+      "key_entities": "account=svc-admin-abuse; host=SRV-ADMIN-003; process=net.exe; action=REVOKE_PERMISSION",
+      "final_verdict": "confirmed_threat",
+      "risk_score": 87,
+      "resolution": "REVOKE_PERMISSION 回收敏感权限，核对 SRV-ADMIN-003 上的 net.exe 会话",
+      "closed_at": "2024-06-15T17:20:00Z"
+    },
   {
     "case_id": "case-10000025",
     "event_id": null,
-    "event_type": "lateral_movement",
+    "event_type": "B1_DSOFTBUS",
     "case_label": "true_positive",
-    "summary": "JUMP-HOST-001 上 ops-jump-001 用 mstsc.exe 对 SRV-CORE-002 做 RDP lateral movement；结案 block_ip 并 isolate 跳板",
-    "key_entities": "account=ops-jump-001; host=JUMP-HOST-001; dst_host=SRV-CORE-002; process=mstsc.exe; technique=lateral movement; protocol=RDP; action=block_ip",
+    "summary": "JUMP-HOST-001 上 ops-jump-001 用 mstsc.exe 对 SRV-CORE-002 做 RDP lateral movement；结案 人工处置 并 isolate 跳板",
+    "key_entities": "account=ops-jump-001; host=JUMP-HOST-001; dst_host=SRV-CORE-002; process=mstsc.exe; technique=lateral movement; protocol=RDP; action=人工处置",
     "final_verdict": "confirmed_threat",
     "risk_score": 89,
-    "resolution": "block_ip 阻断横向跳转，isolate JUMP-HOST-001，与批准跳板 PC-OPS-JUMP-01 区分",
+    "resolution": "人工处置 阻断横向跳转，isolate JUMP-HOST-001，与批准跳板 PC-OPS-JUMP-01 区分",
     "closed_at": "2024-06-15T17:30:00Z"
   }
 ]

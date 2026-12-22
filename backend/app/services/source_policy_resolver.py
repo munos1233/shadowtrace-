@@ -8,8 +8,14 @@ from app.models.enums import DispositionPolicy, SourceObjectKind
 
 # Source types that never require external writeback by business policy.
 _FILE_MANUAL_TYPES: frozenset[str] = frozenset({"file", "manual"})
-_LIVE_SOURCE_MODES: frozenset[str] = frozenset({"live", "sangfor_xdr", "live_xdr"})
-_LIVE_SOURCE_PRODUCTS: frozenset[str] = frozenset({"sangfor_xdr"})
+# Legacy vendor products are retired and never treated as an active live source.
+_RETIRED_VENDOR_PRODUCTS: frozenset[str] = frozenset({"sangfor_xdr"})
+_LIVE_SOURCE_MODES: frozenset[str] = frozenset({"live", "live_xdr"})
+_LIVE_SOURCE_PRODUCTS: frozenset[str] = frozenset()
+_MOCK_PRODUCTS: frozenset[str] = frozenset({"mock_xdr"})
+_MOCK_MODES: frozenset[str] = frozenset({"mock_xdr"})
+_OHOS_PROBE_PRODUCTS: frozenset[str] = frozenset({"ohos_edr_probe", "ohos_probe"})
+_OHOS_PROBE_MODES: frozenset[str] = frozenset({"ohos_probe", "ohos_edr_probe"})
 
 
 def is_live_ingest_source(
@@ -24,8 +30,12 @@ def is_live_ingest_source(
         return False
     product = (source_product or "").strip().lower()
     mode = (source_mode or "").strip().lower()
-    if product == "mock_xdr" or mode == "mock_xdr":
+    if product in _RETIRED_VENDOR_PRODUCTS or mode in _RETIRED_VENDOR_PRODUCTS:
         return False
+    if product in _MOCK_PRODUCTS or mode in _MOCK_MODES:
+        return False
+    if product in _OHOS_PROBE_PRODUCTS or mode in _OHOS_PROBE_MODES:
+        return True
     if normalized_type == "live":
         return True
     return product in _LIVE_SOURCE_PRODUCTS or mode in _LIVE_SOURCE_MODES
@@ -36,9 +46,10 @@ class SourcePolicyResolver:
 
     Rules (ISSUE-015):
     - ``file`` / ``manual`` → ``not_required``
-    - P0 Mock XDR (``source_product=mock_xdr`` or ``SOURCE_MODE=mock_xdr``) →
-      default ``required`` (connector override honored when present)
-    - live connectors → must use the connector's explicit
+    - ``mock_xdr`` → default ``required`` (connector override honored when present)
+    - OpenHarmony EDR Probe (``ohos_edr_probe`` / ``ohos_probe``) is a live source
+      and defaults to ``required`` when the connector has no explicit policy
+    - other live connectors → must use the connector's explicit
       ``disposition_policy_default`` (never silently invent required/not_required)
     """
 
@@ -62,12 +73,13 @@ class SourcePolicyResolver:
 
         product = (source_product or "").strip().lower()
         mode = (source_mode or "").strip().lower()
-        is_mock = product == "mock_xdr" or mode == "mock_xdr"
+        is_mock = product in _MOCK_PRODUCTS or mode in _MOCK_MODES
+        is_ohos = product in _OHOS_PROBE_PRODUCTS or mode in _OHOS_PROBE_MODES
 
         if connector_policy_default is not None:
             return _as_policy(connector_policy_default)
 
-        if is_mock:
+        if is_mock or is_ohos:
             return DispositionPolicy.REQUIRED
 
         live = live_configured or is_live_ingest_source(

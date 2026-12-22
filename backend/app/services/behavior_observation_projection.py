@@ -42,13 +42,15 @@ class BehaviorObservationProjection:
                 exc,
             )
             source_tenant_id = await self._lookup_source_tenant_id(source_record_id)
+            unmapped = exc.details.get("reason") == "empty_probe_action"
             await self._service.record_projection_failure(
                 source_record_id=source_record_id,
                 source_tenant_id=source_tenant_id,
-                error_category="projection_non_retryable",
+                error_category="probe_mapping_required" if unmapped else "projection_non_retryable",
                 detail={
                     "type": type(exc).__name__,
                     "message": str(exc),
+                    **(exc.details if unmapped else {}),
                 },
                 force_dead_letter=True,
             )

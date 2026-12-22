@@ -95,7 +95,7 @@ class CaseKBService:
             top_k=fetch_k,
             tenant_id=tenant_id,
             event_type_equals=(
-                event_type if event_type and event_type != EventType.OTHER.value else None
+                event_type if event_type else None
             ),
         )
         if event_type is not None:
@@ -279,7 +279,7 @@ def _response_succeeded(
     policy: DispositionPolicy,
     terminal_confirmed: bool,
 ) -> bool:
-    effect_verified = effect_status == "verified"
+    effect_verified = effect_status in {"verified", "readback_verified"}
     writeback_confirmed = writeback_status == WritebackStatus.CONFIRMED.value
     synchronization_ok = (
         policy is DispositionPolicy.NOT_REQUIRED or writeback_confirmed or terminal_confirmed

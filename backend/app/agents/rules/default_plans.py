@@ -1,23 +1,22 @@
 """Rule-based default investigation plans per EventType (ISSUE-049).
 
 These are used when LLM is unavailable. Each plan provides a minimal but safe
-investigation path that keeps the main pipeline running (降级策略).
-
-Evidence tools align with ``EVIDENCE_QUERY_ORDER`` / ``QUERY_TOOL_METAS`` on main.
+investigation path that keeps the main pipeline running (降级策略) for the 9
+OpenHarmony EDR probe categories.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from app.agents.evidence_agent import EVIDENCE_QUERY_ORDER
 from app.models.agent_io import ExecutionPlan, PlanBudget, PlanStep
 from app.models.enums import EventType
 
 PlanBuilder = Callable[[str, str, bool], ExecutionPlan]
 
-# Canonical seven-source evidence queries (ISSUE-033).
-SEVEN_EVIDENCE_TOOLS: list[str] = list(EVIDENCE_QUERY_ORDER)
+# Probe categories aggregate local device session events within 10 minutes;
+# no external query_* tools are required.
+SEVEN_EVIDENCE_TOOLS: list[str] = []
 
 MIN_PLAN_STEPS = 4
 
@@ -28,9 +27,9 @@ def _build_standard_plan(
     evidence_steps: list[tuple[str, str, list[str], str]],
     *,
     include_rag: bool = False,
-    include_graph: bool = False,
+    include_graph: bool = True,
 ) -> ExecutionPlan:
-    """Build a standard plan from evidence step specs plus risk + response."""
+    """Build a standard plan from evidence step specs plus graph, rag, risk + response."""
     steps: list[PlanStep] = []
     for idx, (goal, agent, tools, criteria) in enumerate(evidence_steps, start=1):
         steps.append(
@@ -44,26 +43,15 @@ def _build_standard_plan(
         )
     offset = len(steps)
 
-    offset += 1
-    steps.append(
-        PlanStep(
-            step_order=offset,
-            step_goal="只读补证：查询缺口证据，不生成处置动作",
-            assigned_agent="react",
-            required_tools=[],
-            success_criteria="ReAct 只读查询完成或降级跳过",
-        )
-    )
-
     if include_graph:
         offset += 1
         steps.append(
             PlanStep(
                 step_order=offset,
-                step_goal="构建实体关系图：从证据中派生节点与边",
+                step_goal="构建实体关系图：从探针事件与同设备关联证据中派生节点与边",
                 assigned_agent="graph_agent",
                 required_tools=[],
-                success_criteria="产出至少3个节点和2条边",
+                success_criteria="产出单事件实体关系图（进程/文件/IP/应用）",
             )
         )
 
@@ -72,10 +60,10 @@ def _build_standard_plan(
         steps.append(
             PlanStep(
                 step_order=offset,
-                step_goal="匹配ATT&CK技术与历史案例：检索知识库",
+                step_goal="匹配ATT&CK技术与历史案例：检索五类知识库",
                 assigned_agent="rag_agent",
                 required_tools=[],
-                success_criteria="返回至少1条技术匹配或相似案例",
+                success_criteria="返回至少1条技术匹配、误报/历史案例或剧本引用",
             )
         )
 
@@ -83,20 +71,20 @@ def _build_standard_plan(
     steps.append(
         PlanStep(
             step_order=offset,
-            step_goal="综合风险评估：基于全部证据计算风险分数",
+            step_goal="综合风险评估：基于探针事件及关联证据计算风险分数",
             assigned_agent="risk_agent",
             required_tools=[],
-            success_criteria="产出risk_score >= 0且包含至少3个风险因子",
+            success_criteria="产出risk_score >= 0且包含风险因子",
         )
     )
     offset += 1
     steps.append(
         PlanStep(
             step_order=offset,
-            step_goal="生成处置方案：根据风险等级规划响应动作",
+            step_goal="生成处置方案：根据风险等级规划 OpenHarmony 探针真实处置动作",
             assigned_agent="response_agent",
             required_tools=[],
-            success_criteria="产出至少1个处置Action",
+            success_criteria="产出合法探针操作码处置Action或人工复核建议",
         )
     )
 
@@ -110,255 +98,63 @@ def _build_standard_plan(
     )
 
 
-def _seven_query_evidence_steps() -> list[tuple[str, str, list[str], str]]:
-    """Split the seven canonical queries across three evidence steps."""
-    q = SEVEN_EVIDENCE_TOOLS
-    return [
-        (
-            "身份与终端取证：登录、进程、文件访问",
-            "evidence_agent",
-            [q[0], q[1], q[2]],
-            "获取账号登录、EDR进程与文件访问记录",
-        ),
-        (
-            "网络与资产取证：流量、DNS、资产信息",
-            "evidence_agent",
-            [q[3], q[4], q[5]],
-            "获取网络流量、DNS与资产信息",
-        ),
-        (
-            "威胁情报查询",
-            "evidence_agent",
-            [q[6]],
-            "获取IOC威胁情报数据",
-        ),
-    ]
+def _make_probe_plan_builder(category_label: str, evidence_goal: str) -> PlanBuilder:
+    def _builder(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
+        return _build_standard_plan(
+            event_id,
+            plan_id,
+            evidence_steps=[
+                (
+                    evidence_goal,
+                    "evidence_agent",
+                    [],
+                    f"完成 {category_label} 当前事件与同设备10分钟关联证据聚合",
+                ),
+            ],
+            include_graph=True,
+            include_rag=True if rag_enabled else True,
+        )
 
+    return _builder
 
-# --------------------------------------------------------------------------- #
-# Per-EventType default plans
-# --------------------------------------------------------------------------- #
-
-
-def _plan_data_exfiltration(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    """数据外泄：七路查询 + 可选 graph/rag"""
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=_seven_query_evidence_steps(),
-        include_graph=True,
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_account_anomaly(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "账号活动审计",
-                "evidence_agent",
-                [q[0], q[2]],
-                "获取账号登录与文件访问记录",
-            ),
-            (
-                "终端与网络关联取证",
-                "evidence_agent",
-                [q[1], q[3], q[4]],
-                "获取进程、网络与DNS记录",
-            ),
-            (
-                "威胁情报验证",
-                "evidence_agent",
-                [q[5], q[6]],
-                "获取资产与IOC情报",
-            ),
-        ],
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_host_compromise(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "终端深度取证",
-                "evidence_agent",
-                [q[1], q[2]],
-                "获取进程树与文件事件",
-            ),
-            (
-                "网络连接检测",
-                "evidence_agent",
-                [q[3], q[4]],
-                "获取网络连接与DNS记录",
-            ),
-            (
-                "身份与情报",
-                "evidence_agent",
-                [q[0], q[5], q[6]],
-                "获取登录、资产与威胁情报",
-            ),
-        ],
-        include_graph=True,
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_insider_threat(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "数据访问行为审计",
-                "evidence_agent",
-                [q[2], q[0]],
-                "获取文件访问与账号登录记录",
-            ),
-            (
-                "终端与网络操作取证",
-                "evidence_agent",
-                [q[1], q[3]],
-                "获取进程与网络记录",
-            ),
-            (
-                "资产与情报",
-                "evidence_agent",
-                [q[5], q[6]],
-                "获取资产与威胁情报",
-            ),
-        ],
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_malicious_process(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "进程链完整取证",
-                "evidence_agent",
-                [q[1], q[2]],
-                "获取进程树和文件操作",
-            ),
-            (
-                "网络与DNS检测",
-                "evidence_agent",
-                [q[3], q[4]],
-                "获取网络连接和DNS记录",
-            ),
-            (
-                "威胁情报查询",
-                "evidence_agent",
-                [q[5], q[6]],
-                "获取资产与IOC情报",
-            ),
-        ],
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_suspicious_domain(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "域名情报与DNS溯源",
-                "evidence_agent",
-                [q[4], q[6], q[5]],
-                "获取DNS、威胁情报与资产数据",
-            ),
-            (
-                "关联主机访问记录",
-                "evidence_agent",
-                [q[3], q[1]],
-                "获取网络连接与进程记录",
-            ),
-        ],
-        include_graph=True,
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_lateral_movement(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "横向移动与登录链分析",
-                "evidence_agent",
-                [q[0], q[3], q[1]],
-                "获取登录、网络与进程记录",
-            ),
-            (
-                "多主机取证与情报",
-                "evidence_agent",
-                [q[2], q[5], q[6]],
-                "获取文件、资产与威胁情报",
-            ),
-        ],
-        include_graph=True,
-        include_rag=rag_enabled,
-    )
-
-
-def _plan_other(event_id: str, plan_id: str, rag_enabled: bool) -> ExecutionPlan:
-    """通用/未知类型：保守只读调查模板"""
-    q = SEVEN_EVIDENCE_TOOLS
-    return _build_standard_plan(
-        event_id,
-        plan_id,
-        evidence_steps=[
-            (
-                "基础威胁情报与DNS",
-                "evidence_agent",
-                [q[4], q[6]],
-                "获取DNS与IOC基础情报",
-            ),
-            (
-                "终端与网络基础信息",
-                "evidence_agent",
-                [q[1], q[3]],
-                "获取进程和网络基础信息",
-            ),
-            (
-                "账号活动基础审计",
-                "evidence_agent",
-                [q[0], q[2]],
-                "获取账号登录和文件访问基础信息",
-            ),
-        ],
-        include_rag=rag_enabled,
-    )
-
-
-# --------------------------------------------------------------------------- #
-# Master lookup
-# --------------------------------------------------------------------------- #
 
 DEFAULT_PLANS: dict[EventType, PlanBuilder] = {
-    EventType.DATA_EXFILTRATION: _plan_data_exfiltration,
-    EventType.ACCOUNT_ANOMALY: _plan_account_anomaly,
-    EventType.HOST_COMPROMISE: _plan_host_compromise,
-    EventType.INSIDER_THREAT: _plan_insider_threat,
-    EventType.MALICIOUS_PROCESS: _plan_malicious_process,
-    EventType.SUSPICIOUS_DOMAIN: _plan_suspicious_domain,
-    EventType.LATERAL_MOVEMENT: _plan_lateral_movement,
-    EventType.OTHER: _plan_other,
+    EventType.A1_PROCESS: _make_probe_plan_builder(
+        "A1_PROCESS",
+        "进程取证：聚合当前设备10分钟内同pid/bundle_name/file_path的进程与行为事件",
+    ),
+    EventType.A2_FILE: _make_probe_plan_builder(
+        "A2_FILE",
+        "文件变更取证：聚合当前设备10分钟内同file_path/pid/bundle_name的文件监控与进程事件",
+    ),
+    EventType.A3_NETWORK: _make_probe_plan_builder(
+        "A3_NETWORK",
+        "网络外联取证：聚合当前设备10分钟内同remote_ip/pid/bundle_name的外联流与进程事件",
+    ),
+    EventType.A4_MEM_INJECT: _make_probe_plan_builder(
+        "A4_MEM_INJECT",
+        "内存注入取证：聚合当前设备10分钟内同pid/bundle_name的内存注入与调试行为事件",
+    ),
+    EventType.A5_PERSISTENCE: _make_probe_plan_builder(
+        "A5_PERSISTENCE",
+        "持久化与包变更取证：聚合当前设备10分钟内同bundle_name/file_path的包安装与驻留事件",
+    ),
+    EventType.A7_BASELINE: _make_probe_plan_builder(
+        "A7_BASELINE",
+        "安全基线取证：聚合当前设备10分钟内的基线核查与配置异常事件",
+    ),
+    EventType.A8_HAP_PERM: _make_probe_plan_builder(
+        "A8_HAP_PERM",
+        "敏感权限监听取证：聚合当前设备10分钟内同bundle_name/pid的相机与麦克风活跃事件",
+    ),
+    EventType.A9_SYS_LOG: _make_probe_plan_builder(
+        "A9_SYS_LOG",
+        "系统安全日志取证：聚合当前设备10分钟内同bundle_name/pid的HiSysEvent安全事件",
+    ),
+    EventType.B1_DSOFTBUS: _make_probe_plan_builder(
+        "B1_DSOFTBUS",
+        "分布式软总线取证：聚合当前设备10分钟内同remote_ip/bundle_name/pid的软总线事件",
+    ),
 }
 
 
@@ -369,8 +165,8 @@ def get_default_plan(
     *,
     rag_enabled: bool = False,
 ) -> ExecutionPlan:
-    """Return the rule-based default plan for the given event type."""
-    builder = DEFAULT_PLANS[event_type]
+    """Return the rule-based default plan for the given OpenHarmony probe category."""
+    builder = DEFAULT_PLANS.get(event_type, DEFAULT_PLANS[EventType.A1_PROCESS])
     return builder(event_id, plan_id, rag_enabled)
 
 
@@ -383,18 +179,14 @@ def get_revised_default_plan(
     *,
     rag_enabled: bool = False,
 ) -> ExecutionPlan:
-    """Deterministic revised plan when LLM revision fails.
-
-    Prepends a full seven-query evidence sweep so step goals differ from the
-    initial DEFAULT_PLANS output (acceptance criterion #2).
-    """
+    """Deterministic revised plan when LLM revision fails."""
     base = get_default_plan(event_id, event_type, plan_id, rag_enabled=rag_enabled)
     expansion = PlanStep(
         step_order=1,
-        step_goal=f"Revised evidence sweep (rev {revision}): {failure_reason[:120]}",
+        step_goal=f"Revised probe evidence correlation (rev {revision}): {failure_reason[:120]}",
         assigned_agent="evidence_agent",
-        required_tools=list(SEVEN_EVIDENCE_TOOLS),
-        success_criteria="Seven canonical query tools re-executed",
+        required_tools=[],
+        success_criteria="Same-device 10-minute probe evidence correlation re-executed",
     )
     steps: list[PlanStep] = [expansion]
     order = 2

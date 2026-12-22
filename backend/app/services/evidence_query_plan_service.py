@@ -31,15 +31,15 @@ _FORBIDDEN_EVIDENCE_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 _EVENT_TYPE_MANDATORY_FLOOR: dict[EventType, frozenset[str]] = {
-    EventType.DATA_EXFILTRATION: frozenset(
-        {"query_network_flow", "query_file_access", "query_threat_intel"}
-    ),
-    EventType.INSIDER_THREAT: frozenset({"query_file_access", "query_account_login"}),
-    EventType.ACCOUNT_ANOMALY: frozenset({"query_account_login", "query_file_access"}),
-    EventType.HOST_COMPROMISE: frozenset({"query_edr_process", "query_network_flow"}),
-    EventType.MALICIOUS_PROCESS: frozenset({"query_edr_process", "query_threat_intel"}),
-    EventType.SUSPICIOUS_DOMAIN: frozenset({"query_dns", "query_threat_intel"}),
-    EventType.LATERAL_MOVEMENT: frozenset({"query_network_flow", "query_edr_process"}),
+    EventType.A1_PROCESS: frozenset(),
+    EventType.A2_FILE: frozenset(),
+    EventType.A3_NETWORK: frozenset(),
+    EventType.A4_MEM_INJECT: frozenset(),
+    EventType.A5_PERSISTENCE: frozenset(),
+    EventType.A7_BASELINE: frozenset(),
+    EventType.A8_HAP_PERM: frozenset(),
+    EventType.A9_SYS_LOG: frozenset(),
+    EventType.B1_DSOFTBUS: frozenset(),
 }
 
 

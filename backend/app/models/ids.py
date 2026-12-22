@@ -55,15 +55,28 @@ def canonical_source_identity(
     return "|".join(parts)
 
 
-def new_event_id(identity: str, occurred_at: datetime | date | str) -> str:
-    """Derive ``evt-{YYYYMMDD}-{8hex}`` from a canonical identity + occurred date.
+def new_event_id(
+    identity: str, occurred_at: datetime | date | str, *, collision_salt: int = 0
+) -> str:
+    """Derive ``evt-{YYYYMMDD}-{32hex}`` from a canonical identity + occurred date.
 
-    Same ``identity`` + same occurred date always yields the same id; different
-    inputs yield different ids. Use :func:`canonical_source_identity` to build the
-    identity from a source five-tuple, or a content hash for pure file alerts.
+    The internal id carries a 128-bit digest (32 hex) so distinct source identities
+    cannot collide within a day (the former 8-hex/32-bit space produced birthday
+    collisions at ~1e5 identities/day, wrongly merging unrelated sources into one
+    case). Same ``identity`` + same occurred date always yields the same id;
+    different inputs yield different ids. ``collision_salt`` is a deterministic
+    disambiguator used only on the astronomically rare full-identity hash collision
+    so re-ingesting the same colliding identity stays idempotent. The 8-hex short
+    number (:func:`short_event_number`) is for search/display ONLY, never a key.
     """
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
+    material = identity if collision_salt == 0 else f"{identity}|collision:{collision_salt}"
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
     return f"evt-{_yyyymmdd(occurred_at)}-{digest}"
+
+
+def short_event_number(event_id: str) -> str:
+    """Return the 8-hex display/search short number for an event id (not a key)."""
+    return event_id.rsplit("-", 1)[-1][:8]
 
 
 def new_evidence_id() -> str:
@@ -75,7 +88,12 @@ def new_conflict_id() -> str:
 
 
 def new_action_id() -> str:
-    return f"act-{_rand_hex()}"
+    return f"act-{_rand_hex(16)}"
+
+
+def stable_action_id(material: str) -> str:
+    """Action IDs are global primary keys; the first eight hex digits are not unique."""
+    return "act-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
 def new_approval_id() -> str:

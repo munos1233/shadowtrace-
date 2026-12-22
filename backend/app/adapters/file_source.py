@@ -1,9 +1,4 @@
-"""Offline file SourceAdapter — no writeback capability (ISSUE-012).
-
-Loads a MockXDRScenario (from registry or scenario JSON) and/or telemetry files
-under ``data/mock/``. Never registers disposition operations; callers must treat
-``writeback_required=false`` for file-sourced events.
-"""
+"""Offline file SourceAdapter — no writeback capability."""
 
 from __future__ import annotations
 
@@ -20,8 +15,6 @@ from app.adapters.source.base import (
     SourceEvidencePage,
     SourcePage,
 )
-from app.data_generators.scenarios import SCENARIO_REGISTRY, build_scenario
-from app.mock_xdr.models import MockXDRScenario
 from app.models.enums import (
     CapabilityState,
     ConnectorCapability,
@@ -40,27 +33,12 @@ class FileSourceAdapter(BaseSourceAdapter):
     def __init__(
         self,
         *,
-        scenario: MockXDRScenario | None = None,
-        scenario_id: str | None = None,
-        scenario_path: Path | None = None,
         mock_dir: Path | None = None,
         quality: DataQualityRecorder | None = None,
+        **_: Any,
     ) -> None:
         self._quality = quality or InMemoryDataQualityRecorder()
         self._mock_dir = mock_dir
-        if scenario is not None:
-            self._scenario = scenario
-        elif scenario_path is not None:
-            raw = json.loads(scenario_path.read_text(encoding="utf-8"))
-            self._scenario = MockXDRScenario.model_validate(raw)
-        elif scenario_id is not None:
-            if scenario_id in SCENARIO_REGISTRY:
-                self._scenario = build_scenario(scenario_id, seed=42)
-            else:
-                raise ValueError(f"unknown scenario_id {scenario_id!r}")
-        else:
-            # Default: insider pack when present, else empty scaffold.
-            self._scenario = build_scenario("insider_data_exfiltration", seed=42)
 
     def capabilities(self) -> dict[ConnectorCapability, CapabilityState]:
         return {
@@ -79,62 +57,30 @@ class FileSourceAdapter(BaseSourceAdapter):
         updated_after: datetime | None = None,
         limit: int = 100,
     ) -> SourcePage:
-        """Return a page from the offline snapshot.
-
-        File adapters are snapshot sources, but still speak the shared cursor
-        contract so ``SourceIngester`` can page without ``invalid_pagination``.
-        Cursor is a decimal offset into the filtered object list.
-        """
         if len(object_types) != 1:
             raise ValueError("SourceAdapter.list_objects requires exactly one object kind")
         raw_kind = object_types[0]
         kind = (
             raw_kind if isinstance(raw_kind, SourceObjectKind) else SourceObjectKind(str(raw_kind))
         )
-        items: list[SourceIncident | SourceAlert | SourceAsset | SourceLog] = []
-        for obj in self._bucket(kind.value):
-            if connector_id is not None and obj.reference.connector_id != connector_id:
-                continue
-            if updated_after is not None and obj.reference.source_updated_at is not None:
-                if obj.reference.source_updated_at <= updated_after:
-                    continue
-            items.append(obj)
-
-        offset = 0
-        if cursor is not None and str(cursor).strip():
-            try:
-                offset = max(0, int(str(cursor).strip()))
-            except ValueError:
-                offset = 0
-        if limit < 1:
-            limit = 1
-        page_items: list[
-            SourceIncident | SourceAlert | SourceAsset | SourceLog | SourceConnector
-        ] = list(items[offset : offset + limit])
-        next_offset = offset + len(page_items)
-        has_more = next_offset < len(items)
         return SourcePage(
-            items=page_items,
+            items=[],
             object_kind=kind,
             connector_id=connector_id,
-            next_cursor=str(next_offset) if has_more else None,
-            has_more=has_more,
+            next_cursor=None,
+            has_more=False,
             server_time=datetime.now(UTC),
             schema_version="1",
         )
 
     async def list_connectors(self) -> list[SourceConnector]:
-        return [connector.model_copy(deep=True) for connector in self._scenario.connectors]
+        return []
 
     async def get_object(
         self,
         source_kind: SourceObjectKind | str,
         source_object_id: str,
     ) -> SourceIncident | SourceAlert | SourceAsset | SourceLog | None:
-        kind = source_kind.value if isinstance(source_kind, SourceObjectKind) else str(source_kind)
-        for obj in self._bucket(kind):
-            if obj.reference.source_object_id == source_object_id:
-                return obj
         return None
 
     async def list_evidence_records(
@@ -142,90 +88,7 @@ class FileSourceAdapter(BaseSourceAdapter):
         *,
         updated_after: datetime | None = None,
     ) -> SourceEvidencePage | None:
-        records = self.load_telemetry()
-        if updated_after is not None:
-            records = {
-                channel: [record for record in rows if _after_watermark(record, updated_after)]
-                for channel, rows in records.items()
-            }
-        if not any(records.values()):
-            return None
-        source_product, connector_id = _evidence_identity(self._scenario)
-        return SourceEvidencePage(
-            records_by_source=records,
-            source_product=source_product,
-            source_tenant_id=self._scenario.source_tenant_id,
-            connector_id=connector_id,
-            schema_version="1",
-        )
+        return None
 
     async def health_check(self) -> ConnectorStatus:
         return ConnectorStatus.ONLINE
-
-    def load_telemetry(self) -> dict[str, list[dict[str, Any]]]:
-        """Load deep-dive telemetry JSON files for Evidence normalizers."""
-        if self._mock_dir is None:
-            return {}
-        out: dict[str, list[dict[str, Any]]] = {}
-        mapping = {
-            "identity": "identity_logs.json",
-            "endpoint": "endpoint_logs.json",
-            "dlp": "dlp_logs.json",
-            "network": "network_logs.json",
-            "dns": "dns_logs.json",
-            "asset": "asset_data.json",
-            "threat_intel": "threat_intel.json",
-        }
-        for channel, filename in mapping.items():
-            path = self._mock_dir / filename
-            if not path.exists():
-                self._quality.record(
-                    stage="file_telemetry",
-                    error_category="missing_file",
-                    detail={"path": str(path)},
-                )
-                continue
-            out[channel] = json.loads(path.read_text(encoding="utf-8"))
-        return out
-
-    def _bucket(self, kind: str) -> list[SourceIncident | SourceAlert | SourceAsset | SourceLog]:
-        if kind == "incident":
-            return list(self._scenario.incidents)
-        if kind == "alert":
-            return list(self._scenario.alerts)
-        if kind == "asset":
-            return list(self._scenario.assets)
-        if kind == "log":
-            return list(self._scenario.logs)
-        self._quality.record(
-            stage="file_list",
-            error_category="unknown_object_kind",
-            detail={"kind": kind},
-        )
-        return []
-
-
-def _record_time(record: dict[str, Any]) -> datetime | None:
-    raw = record.get("logged_at")
-    if not isinstance(raw, str) or not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _after_watermark(record: dict[str, Any], updated_after: datetime) -> bool:
-    observed_at = _record_time(record)
-    return observed_at is None or observed_at > updated_after
-
-
-def _evidence_identity(scenario: MockXDRScenario) -> tuple[str, str]:
-    for bucket in (scenario.incidents, scenario.alerts, scenario.assets, scenario.logs):
-        if bucket:
-            reference = bucket[0].reference
-            return reference.source_product, reference.connector_id
-    if scenario.connectors:
-        connector = scenario.connectors[0]
-        return connector.source_product, connector.connector_id
-    raise ValueError("file scenario has evidence but no connector identity")

@@ -24,9 +24,9 @@ _ModeField = Literal[
 # ``"mock" in value`` are forbidden — they false-positive on values such as
 # ``not_mock`` or ``mockish`` (ISSUE-344 / #987).
 _MOCK_MODE_VALUES: dict[_ModeField, frozenset[str]] = {
-    "source_mode": frozenset({"mock_xdr"}),
+    "source_mode": frozenset({"mock"}),
     "tool_mode": frozenset({"mock"}),
-    "disposition_mode": frozenset({"mock_xdr"}),
+    "disposition_mode": frozenset({"mock"}),
     "disposition_adapter_kind": frozenset({"mock"}),
     "llm_mode": frozenset({"mock"}),
     "embedding_mode": frozenset({"mock"}),
@@ -101,51 +101,28 @@ class Settings(BaseSettings):
     opensearch_url: str = Field(default="http://opensearch:9200", alias="OPENSEARCH_URL")
     opensearch_index_prefix: str = Field(default="shadowtrace", alias="OPENSEARCH_INDEX_PREFIX")
 
-    source_mode: str = Field(default="mock_xdr", alias="SOURCE_MODE")
+    source_mode: str = Field(default="ohos_probe", alias="SOURCE_MODE")
+    ohos_probe_bind_host: str = Field(default="127.0.0.1", alias="OHOS_PROBE_BIND_HOST")
+    ohos_probe_bind_port: int = Field(default=9527, alias="OHOS_PROBE_BIND_PORT")
+    ohos_probe_enabled: bool = Field(default=True, alias="OHOS_PROBE_ENABLED")
+    ohos_probe_tls_mode: str = Field(default="tls", alias="OHOS_PROBE_TLS_MODE")
+    ohos_probe_tls_cert: str = Field(default="", alias="OHOS_PROBE_TLS_CERT")
+    ohos_probe_tls_key: str = Field(default="", alias="OHOS_PROBE_TLS_KEY")
+    ohos_probe_tls_client_ca: str = Field(default="", alias="OHOS_PROBE_TLS_CLIENT_CA")
+    ohos_probe_token: str = Field(default="", alias="OHOS_PROBE_TOKEN")
+    ohos_probe_state_path: str = Field(default="", alias="OHOS_PROBE_STATE_PATH")
     source_read_only: bool = Field(default=True, alias="SOURCE_READ_ONLY")
 
     tool_mode: str = Field(default="mock", alias="TOOL_MODE")
 
-    disposition_mode: str = Field(default="mock_xdr", alias="DISPOSITION_MODE")
-    disposition_adapter_kind: str = Field(default="mock", alias="DISPOSITION_ADAPTER_KIND")
+    disposition_mode: str = Field(default="ohos_probe", alias="DISPOSITION_MODE")
+    disposition_adapter_kind: str = Field(default="ohos_probe", alias="DISPOSITION_ADAPTER_KIND")
     disposition_base_url: str = Field(default="", alias="DISPOSITION_BASE_URL")
     disposition_credential_ref: str = Field(default="", alias="DISPOSITION_CREDENTIAL_REF")
 
-    sangfor_xdr_base_url: str = Field(default="", alias="SANGFOR_XDR_BASE_URL")
-    sangfor_auth_code: str = Field(default="", alias="SANGFOR_AUTH_CODE")
-    sangfor_access_key: str = Field(default="", alias="SANGFOR_ACCESS_KEY")
-    sangfor_secret_key: str = Field(default="", alias="SANGFOR_SECRET_KEY")
-    sangfor_tls_verify: bool = Field(default=True, alias="SANGFOR_TLS_VERIFY")
     shared_credential_scope_verified: bool = Field(
         default=False,
         alias="SHARED_CREDENTIAL_SCOPE_VERIFIED",
-        description=(
-            "When true, Sangfor may use one linkage code for read and write. "
-            "Mock XDR still requires separated credentials."
-        ),
-    )
-    sangfor_block_channel: str = Field(
-        default="network",
-        alias="SANGFOR_BLOCK_CHANNEL",
-        description=(
-            "Sangfor block_ip channel: network (AF) or endpoint (EDR). Ignored by block_domain."
-        ),
-    )
-    sangfor_devices: str = Field(
-        default="",
-        alias="SANGFOR_DEVICES",
-        description='JSON array of block devices, e.g. [{"deviceId":"1","deviceType":"AF"}].',
-    )
-    sangfor_ticket_template_id: str = Field(default="", alias="SANGFOR_TICKET_TEMPLATE_ID")
-    sangfor_ticket_assignee_ids: str = Field(
-        default="",
-        alias="SANGFOR_TICKET_ASSIGNEE_IDS",
-        description="JSON array or comma-separated ticket assignee ids.",
-    )
-    sangfor_host_identifiers: str = Field(
-        default="",
-        alias="SANGFOR_HOST_IDENTIFIERS",
-        description="JSON array or comma-separated host identifiers for virus scan.",
     )
 
     allow_xdr_writeback: bool = Field(default=False, alias="ALLOW_XDR_WRITEBACK")
@@ -251,15 +228,6 @@ class Settings(BaseSettings):
         ),
     )
 
-    @field_validator("sangfor_block_channel", mode="before")
-    @classmethod
-    def validate_sangfor_block_channel(cls, value: object) -> str:
-        normalized = str(value or "network").strip().lower()
-        if not normalized:
-            return "network"
-        if normalized not in {"network", "endpoint"}:
-            raise ValueError("SANGFOR_BLOCK_CHANNEL must be 'network' or 'endpoint'")
-        return normalized
 
     @field_validator("llm_probe_method", mode="before")
     @classmethod
@@ -584,7 +552,7 @@ class Settings(BaseSettings):
         le=86400,
     )
 
-    auto_investigate_enabled: bool = Field(default=False, alias="AUTO_INVESTIGATE_ENABLED")
+    auto_investigate_enabled: bool = Field(default=True, alias="AUTO_INVESTIGATE_ENABLED")
     auto_investigate_min_severity: str = Field(
         default="medium",
         alias="AUTO_INVESTIGATE_MIN_SEVERITY",
@@ -712,7 +680,7 @@ class Settings(BaseSettings):
         if not self.auto_response_enabled:
             return []
         violations: list[str] = []
-        if self.source_mode.strip().lower() != "mock_xdr":
+        if not is_mock_source_mode(self.source_mode):
             violations.append(f"source_mode={self.source_mode}")
         if not _looks_mock(self.tool_mode, "tool_mode"):
             violations.append(f"tool_mode={self.tool_mode}")
@@ -739,34 +707,10 @@ class Settings(BaseSettings):
         return self.app_env.strip().lower() == "production"
 
     def runtime_adapter_fail_closed_violations(self) -> list[str]:
-        """Reject unregistered adapter combinations in every APP_ENV.
-
-        ``DISPOSITION_MODE=live`` (no ``_xdr``) has no factory adapter.
-        ``SOURCE_MODE=sangfor_xdr`` plus simulation would stamp real events
-        with Mock tools. ``SOURCE_MODE=sangfor_xdr`` plus ``TOOL_MODE=mock``
-        would Mock-stamp live evidence. Development Demo (``mock_xdr`` +
-        simulation) is allowed.
-        """
+        """Reject unregistered adapter combinations in every APP_ENV."""
         violations: list[str] = []
         if _normalize_mode_value(self.disposition_mode) == "live":
-            violations.append("disposition_mode=live: unregistered adapter; use live_xdr")
-        if _normalize_mode_value(self.source_mode) == "sangfor_xdr" and self.simulation_enabled:
-            violations.append("source_mode=sangfor_xdr forbids simulation_enabled=true")
-        if _normalize_mode_value(self.source_mode) == "sangfor_xdr" and _looks_mock(
-            self.tool_mode, "tool_mode"
-        ):
-            violations.append("source_mode=sangfor_xdr forbids tool_mode=mock")
-        disposition_kind = getattr(self, "disposition_adapter_kind", None) or ""
-        if _normalize_mode_value(self.source_mode) == "sangfor_xdr" and (
-            _looks_mock(self.disposition_mode, "disposition_mode")
-            or _looks_mock(disposition_kind, "disposition_adapter_kind")
-        ):
-            violations.append("source_mode=sangfor_xdr forbids mock disposition")
-        if _normalize_mode_value(self.disposition_mode) == "live_xdr" and (
-            not _normalize_mode_value(disposition_kind)
-            or _looks_mock(disposition_kind, "disposition_adapter_kind")
-        ):
-            violations.append("disposition_mode=live_xdr forbids disposition_adapter_kind=mock")
+            violations.append("disposition_mode=live: unregistered adapter")
         return violations
 
     def production_fail_closed_violations(self) -> list[str]:

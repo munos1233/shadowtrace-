@@ -31,12 +31,17 @@ async function collectJsFiles(dir) {
   return files;
 }
 
-const distPath = DIST_DIR;
+// The local release gate builds in an isolated temporary directory.
+const distPath = process.argv[2] ?? DIST_DIR;
 let jsFiles;
 try {
   jsFiles = await collectJsFiles(distPath);
 } catch (err) {
-  console.error(`verify-no-dev-auth-token-in-build: dist/ missing — run pnpm build first (${err})`);
+  console.error(`verify-no-dev-auth-token-in-build: ${distPath} missing — run pnpm build first (${err})`);
+  process.exit(1);
+}
+if (jsFiles.length === 0) {
+  console.error(`verify-no-dev-auth-token-in-build: no JavaScript bundles in ${distPath}`);
   process.exit(1);
 }
 

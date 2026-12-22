@@ -552,7 +552,7 @@ def _consistency(agent_name: str, output: dict[str, Any]) -> float:
             score -= 0.1
 
         # Certain event types imply non-trivial severity
-        _hi_events = {"host_compromise", "data_exfiltration", "lateral_movement"}
+        _hi_events = {"A4_MEM_INJECT", "A5_PERSISTENCE", "B1_DSOFTBUS"}
         if evt in _hi_events and sev == "low":
             score -= 0.2
 

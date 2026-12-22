@@ -239,7 +239,9 @@ class SocketIOManager:
                 pass
             self._session_validator_task = None
         try:
-            await self._sio.disconnect()
+            for sid, _ in self._sessions.items():
+                await self._sio.disconnect(sid, namespace=SOCKETIO_NAMESPACE)
+            await self._sio.shutdown()
         except Exception:
             logger.warning("SocketIOManager disconnect raised", exc_info=True)
         # Handlers close over this registry, so clear it without replacing it.
@@ -268,10 +270,10 @@ class SocketIOManager:
                     exc_info=True,
                 )
 
-    async def _disconnect_invalid_sessions(self) -> bool:
+    async def _disconnect_invalid_sessions(self, event_id: str | None = None) -> bool:
         """Serialize periodic and pre-broadcast session cleanup."""
         async with self._session_validation_lock:
-            return await disconnect_invalid_sessions(self._sio, self._sessions)
+            return await disconnect_invalid_sessions(self._sio, self._sessions, event_id=event_id)
 
     async def _listen(self) -> None:
         """PSUBSCRIBE ``shadowtrace:events:*`` and bridge to Socket.IO rooms.
@@ -476,45 +478,47 @@ class SocketIOManager:
             )
             return
 
-        if not await self._disconnect_invalid_sessions():
+        # 固定本次推送的订阅者。查库期间新加入的成员留待下一次独立校验。
+        event_room = _event_room(event_id)
+        targets = [
+            (sid, session)
+            for sid, session in self._sessions.items()
+            if event_room in session.rooms or GLOBAL_ROOM in session.rooms
+        ]
+        if not targets:
+            return
+        if not await self._disconnect_invalid_sessions(event_id):
             logger.error(
                 "SocketIOManager revoked-session cleanup failed event_id=%s — broadcast dropped",
                 event_id,
             )
             return
 
-        # Authorized delivery: clients only receive messages for rooms they joined
-        # after handshake auth and subscribe / join_global checks (ISSUE-258).
-        event_room = _event_room(event_id)
-        results = await asyncio.gather(
-            self._sio.emit(
+        recipients = [
+            sid
+            for sid, session in targets
+            if self._sessions.get(sid) is session
+            and (event_room in session.rooms or GLOBAL_ROOM in session.rooms)
+        ]
+        if not recipients:
+            return
+        try:
+            # 使用当前实例的私有 SID 房间集合，避免跨校验窗口向整间广播。
+            await self._sio.emit(
                 "event",
                 socket_envelope,
-                room=event_room,
+                room=recipients,
                 namespace=SOCKETIO_NAMESPACE,
-            ),
-            self._sio.emit(
-                "event",
-                socket_envelope,
-                room=GLOBAL_ROOM,
-                namespace=SOCKETIO_NAMESPACE,
-            ),
-            return_exceptions=True,
-        )
-        emit_ok = True
-        for i, result in enumerate(results):
-            if isinstance(result, Exception):
-                emit_ok = False
-                target = "event_room" if i == 0 else "global"
-                logger.warning(
-                    "SocketIOManager emit failed event_id=%s target=%s type=%s",
-                    event_id,
-                    target,
-                    message_type,
-                    exc_info=result,
-                )
-        if emit_ok:
-            self._last_success_at = datetime.now(UTC).isoformat()
+            )
+        except Exception:
+            logger.warning(
+                "SocketIOManager emit failed event_id=%s type=%s",
+                event_id,
+                message_type,
+                exc_info=True,
+            )
+            return
+        self._last_success_at = datetime.now(UTC).isoformat()
 
 
 _active_manager: SocketIOManager | None = None

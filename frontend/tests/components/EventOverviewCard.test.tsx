@@ -29,7 +29,7 @@ function makeDetail(
   return {
     event: {
       event_id: "evt-209",
-      event_type: "other",
+      event_type: "A7_BASELINE",
       title: "Classification overview",
       description: "test",
       status: "new",
@@ -46,10 +46,11 @@ function makeDetail(
         files: [],
       },
       creation_source_ref: {
-        source_id: "mock",
-        source_type: "xdr",
-        object_kind: "event",
-        object_id: "obj-209",
+        source_product: "xdr",
+        source_tenant_id: "tenant-test",
+        connector_id: "mock",
+        source_kind: "event",
+        source_object_id: "obj-209",
         source_status_raw: "OPEN",
       },
       source_reference_snapshots: [],
@@ -90,10 +91,10 @@ function renderCard(detail: EventDetailResponse, onRefresh = vi.fn()) {
 describe("isLowConfidenceClassification", () => {
   it("flags other / heuristic / llm_fallback", () => {
     expect(isLowConfidenceClassification("other", "source")).toBe(true);
-    expect(isLowConfidenceClassification("account_anomaly", "heuristic")).toBe(true);
-    expect(isLowConfidenceClassification("account_anomaly", "llm_fallback")).toBe(true);
-    expect(isLowConfidenceClassification("account_anomaly", "source")).toBe(false);
-    expect(isLowConfidenceClassification("account_anomaly", "human")).toBe(false);
+    expect(isLowConfidenceClassification("A9_SYS_LOG", "heuristic")).toBe(true);
+    expect(isLowConfidenceClassification("A9_SYS_LOG", "llm_fallback")).toBe(true);
+    expect(isLowConfidenceClassification("A9_SYS_LOG", "source")).toBe(false);
+    expect(isLowConfidenceClassification("A9_SYS_LOG", "human")).toBe(false);
   });
 });
 
@@ -105,9 +106,9 @@ describe("EventOverviewCard", () => {
     mockPatch.mockResolvedValue({
       data: {
         event_id: "evt-209",
-        event_type: "data_exfiltration",
+        event_type: "A3_NETWORK",
         classification_source: "human",
-        previous_event_type: "other",
+        previous_event_type: "A7_BASELINE",
         reinvestigate_requested: false,
         reinvestigate_started: false,
         side_effects: [],
@@ -124,7 +125,7 @@ describe("EventOverviewCard", () => {
 
   it("hides reclassify for non-analyst roles", () => {
     mockCanRoles.mockReturnValue(["approver"]);
-    renderCard(makeDetail({ event_type: "account_anomaly", classification_source: "source" }));
+    renderCard(makeDetail({ event_type: "A9_SYS_LOG", classification_source: "source" }));
     expect(screen.queryByTestId("reclassify-open")).not.toBeInTheDocument();
     expect(screen.queryByTestId("low-confidence-chip")).not.toBeInTheDocument();
   });
@@ -215,7 +216,7 @@ describe("EventOverviewCard", () => {
 
     await waitFor(() =>
       expect(mockPatch).toHaveBeenCalledWith("evt-209", {
-        event_type: "other",
+        event_type: "A7_BASELINE",
         reason: "source mismatch",
         reinvestigate: false,
       }),

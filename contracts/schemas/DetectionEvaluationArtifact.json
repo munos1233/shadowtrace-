@@ -392,6 +392,28 @@
           "title": "Sequence Step Matches",
           "type": "array"
         },
+        "missing_steps": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "maxItems": 32,
+          "title": "Missing Steps",
+          "type": "array"
+        },
+        "subject_strength": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Subject Strength"
+        },
         "match_explanation": {
           "anyOf": [
             {

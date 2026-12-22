@@ -64,6 +64,7 @@ from app.models.entities import (
     ProcessEntity,
 )
 from app.models.enums import EventType, Severity
+from app.services import parameter_view
 from app.services.classification import (
     classification_override_from_snapshot,
     human_override_event_type,
@@ -79,24 +80,18 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 
 SEVERITY_RULES: dict[str, list[tuple[str, str]]] = {
-    # data_exfiltration with an external IP present → HIGH (ISSUE-032 spec:
-    # "数据外泄类加外部 IP 为 high").  Without an external IP (e.g. pure
-    # internal server-to-server exfiltration) severity is MEDIUM — the check
-    # is applied in _apply_severity_rules via _external_ip_in_text().
-    "high": [
-        ("event_type", "data_exfiltration"),
-        ("event_type", "malicious_process"),
-        ("event_type", "host_compromise"),
-        ("event_type", "lateral_movement"),
-    ],
-    # data_exfiltration + lateral_movement co-occurrence → critical (checked
-    # in _apply_severity_rules via alert_text word-boundary match on
-    # "lateral" so words like "bilateral"/"collateral" are excluded).
     "critical": [
-        ("event_type", "data_exfiltration"),
+        ("event_type", "A4_MEM_INJECT"),
+    ],
+    "high": [
+        ("event_type", "A1_PROCESS"),
+        ("event_type", "A3_NETWORK"),
+        ("event_type", "A5_PERSISTENCE"),
+        ("event_type", "B1_DSOFTBUS"),
     ],
     "low": [
-        ("event_type", "account_anomaly"),
+        ("event_type", "A7_BASELINE"),
+        ("event_type", "A9_SYS_LOG"),
     ],
 }
 
@@ -118,6 +113,22 @@ _IOC_URL_PATTERN: _re.Pattern[str] = _re.compile(r"https?://[^\s,;\"'<>]+")
 # --------------------------------------------------------------------------- #
 
 
+def _probe_severity_from_summary(alert_text: str) -> Severity | None:
+    """Read ``probe_severity=`` stamped by the ingest summary. Absent means not a probe alert."""
+    if not alert_text:
+        return None
+    for part in alert_text.split("|"):
+        token = part.strip()
+        if not token.lower().startswith("probe_severity="):
+            continue
+        raw = token.split("=", 1)[1].strip().lower()
+        try:
+            return Severity(raw)
+        except ValueError:
+            return None
+    return None
+
+
 def _apply_severity_rules(
     event_type: EventType,
     alert_text: str = "",
@@ -134,20 +145,13 @@ def _apply_severity_rules(
     # Check critical rules first — highest priority.
     for rule_key, rule_val in SEVERITY_RULES.get("critical", []):
         if rule_key == "event_type" and rule_val == event_type_value:
-            # Critical: data_exfiltration with lateral movement co-occurrence.
-            # Use word-boundary match to avoid false positives on "bilateral",
-            # "collateral", etc.
-            if alert_text and _re.search(r"\blateral\b", alert_text.lower()):
-                severity = Severity.CRITICAL
-                return severity, True
+            severity = Severity.CRITICAL
+            return severity, True
 
     # Check high rules.
     for rule_key, rule_val in SEVERITY_RULES.get("high", []):
         if rule_key == "event_type" and rule_val == event_type_value:
-            # ISSUE-032 spec: data_exfiltration → HIGH only when an external
-            # IP is present in the alert text.  Pure internal exfiltration
-            # (no external IP) → MEDIUM.
-            if event_type_value == "data_exfiltration":
+            if event_type_value == "A3_NETWORK":
                 if alert_text and _external_ip_in_text(alert_text):
                     severity = Severity.HIGH
                     return severity, True
@@ -159,22 +163,17 @@ def _apply_severity_rules(
     # Check low rules.
     for rule_key, rule_val in SEVERITY_RULES.get("low", []):
         if rule_key == "event_type" and rule_val == event_type_value:
-            # P0 simplification: all account_anomaly → LOW per ISSUE-032.
-            # Upgrade to MEDIUM when alert_text suggests bulk/mass activity,
-            # privilege escalation, or geo-anomaly (to be refined in ISSUE-078).
-            if event_type_value == "account_anomaly" and alert_text:
+            if alert_text:
                 _at = alert_text.lower()
                 if any(
                     kw in _at
                     for kw in (
-                        "bulk",
-                        "mass",
+                        "critical",
+                        "high",
                         "privilege escalation",
-                        "地域异常",
-                        "geo-anomaly",
-                        "impossible travel",
                         "brute force",
-                        "password spray",
+                        "selinux",
+                        "unauthorized",
                     )
                 ):
                     severity = Severity.MEDIUM
@@ -276,52 +275,42 @@ def _resolve_alert_type_from_snapshot(snapshot: dict[str, Any] | None) -> str | 
 
 
 def _source_event_type_authoritative(raw_type: str | None) -> EventType | None:
-    """Return a concrete source-mapped type; treat OTHER/missing as unresolved."""
+    """Return a concrete source-mapped OpenHarmony probe EventType."""
     if not raw_type:
         return None
+    candidate = raw_type.strip().upper()
     try:
-        mapped = EventType(raw_type.lower())
+        return EventType(candidate)
     except ValueError:
         return None
-    if mapped is EventType.OTHER:
-        return None
-    return mapped
 
 
 def _heuristic_event_type(alert_text: str) -> EventType | None:
-    """Keyword/type inference when source type is missing or only OTHER."""
+    """Keyword/type inference when source type is missing."""
     text = alert_text.lower()
     if not text.strip():
         return None
-    if any(
-        kw in text
-        for kw in (
-            "exfil",
-            "upload",
-            "data export",
-            "bulk export",
-            "export monitor",
-            "exported to",
-            "外传",
-            "外泄",
-            "数据外",
-            "schema-export",
-            "staging area",
-        )
-    ):
-        return EventType.DATA_EXFILTRATION
-    if "login fail" in text or "failed to login" in text or "login attempt" in text:
-        return EventType.ACCOUNT_ANOMALY
-    if "process" in text or "executed" in text or "malware" in text or "powershell" in text:
-        return EventType.MALICIOUS_PROCESS
-    if "domain" in text or "dns" in text:
-        return EventType.SUSPICIOUS_DOMAIN
-    if "lateral" in text or "pivot" in text:
-        return EventType.LATERAL_MOVEMENT
-    if "host" in text or "compromise" in text or "infected" in text:
-        return EventType.HOST_COMPROMISE
-    if "insider" in text or "privilege" in text or _re.search(r"(?<!de-)escalation\b", text):
-        return EventType.INSIDER_THREAT
+    for member in EventType:
+        if member.value.lower() in text:
+            return member
+    if any(kw in text for kw in ("ptrace", "memfd", "dlopen", "inject", "内存注入")):
+        return EventType.A4_MEM_INJECT
+    if any(kw in text for kw in ("softbus", "dsoftbus", "软总线", "p2p")):
+        return EventType.B1_DSOFTBUS
+    if any(kw in text for kw in ("camera", "microphone", "permission", "权限", "剪贴板", "clipboard")):
+        return EventType.A8_HAP_PERM
+    if any(kw in text for kw in ("install", "bundle", "hap", "persist", "autostart", "持久化")):
+        return EventType.A5_PERSISTENCE
+    if any(kw in text for kw in ("baseline", "selinux", "developer_mode", "hdc", "基线")):
+        return EventType.A7_BASELINE
+    if any(kw in text for kw in ("hisysevent", "sys_log", "audit_log", "系统日志")):
+        return EventType.A9_SYS_LOG
+    if any(kw in text for kw in ("network", "dns", "domain", "socket", "connect", "exfil", "外联")):
+        return EventType.A3_NETWORK
+    if any(kw in text for kw in ("file", "inotify", "chmod", "unlink", "文件")):
+        return EventType.A2_FILE
+    if any(kw in text for kw in ("process", "exec", "fork", "shell", "进程")):
+        return EventType.A1_PROCESS
     return None
 
 
@@ -329,19 +318,14 @@ def _map_event_type(
     raw_type: str | None,
     alert_text: str = "",
 ) -> EventType:
-    """Map source alert_type to EventType with auditable heuristic fallback.
-
-    Explicit non-OTHER source labels remain authoritative (ISSUE-032). When
-    ingestion only supplies OTHER or the field is missing, keyword heuristics
-    on alert text may upgrade the classification (ISSUE-197).
-    """
+    """Map source alert_type to OpenHarmony probe EventType."""
     authoritative = _source_event_type_authoritative(raw_type)
     if authoritative is not None:
         return authoritative
     heuristic = _heuristic_event_type(alert_text)
     if heuristic is not None:
         return heuristic
-    return EventType.OTHER
+    return EventType.A1_PROCESS
 
 
 def _provenance_from_hint_entities(hint_entities: EntitySet) -> list[EntityProvenanceRecord]:
@@ -546,28 +530,25 @@ class TriageAgent(BaseAgent[TriageAgentInput, TriageResult]):
         degraded = extraction.text_degraded and source_validated.entity_set == EntitySet()
 
         if human_type_value is None:
-            if authoritative_type is None and event_type is not EventType.OTHER:
+            if authoritative_type is None:
                 degradation_reasons.append("event_type_from_heuristic")
                 await self._persist_event_type_audit_flag(
                     input.event_id,
                     "event_type_from_heuristic",
                     event_type.value,
                 )
-
-            if (
-                event_type is EventType.OTHER
-                and extraction.llm_event_type is not None
-                and extraction.llm_event_type is not EventType.OTHER
-                and get_settings().triage_llm_event_type_fallback
-            ):
-                event_type = extraction.llm_event_type
-                degradation_reasons.append("event_type_from_llm_fallback")
-                summary_notes.append(f"Event type adopted from LLM fallback: {event_type.value}.")
-                await self._persist_event_type_audit_flag(
-                    input.event_id,
-                    "event_type_from_llm_fallback",
-                    event_type.value,
-                )
+                if (
+                    extraction.llm_event_type is not None
+                    and get_settings().triage_llm_event_type_fallback
+                ):
+                    event_type = extraction.llm_event_type
+                    degradation_reasons.append("event_type_from_llm_fallback")
+                    summary_notes.append(f"Event type adopted from LLM fallback: {event_type.value}.")
+                    await self._persist_event_type_audit_flag(
+                        input.event_id,
+                        "event_type_from_llm_fallback",
+                        event_type.value,
+                    )
 
         if extraction.text_degraded and not degraded:
             summary_notes.append("Text entity extraction empty; using structured source entities.")
@@ -595,10 +576,20 @@ class TriageAgent(BaseAgent[TriageAgentInput, TriageResult]):
         if source_validated.rejection_summary["total_rejected"]:
             degradation_reasons.append("source_enrichment_partial")
 
-        # 4. Severity + need_investigation.
-        severity, need_investigation = _apply_severity_rules(
-            event_type, alert_text=input.raw_event_summary
-        )
+        # 4. 探针已经给出级别时保持它。类别表只填没有探针级别的事件。
+        probe_severity = _probe_severity_from_summary(input.raw_event_summary)
+        if probe_severity is not None:
+            severity = probe_severity
+            summary_l = input.raw_event_summary.lower()
+            need_investigation = (
+                severity in {Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL}
+                or "chain_rule_id=" in summary_l
+                or "ioc_matched=true" in summary_l
+            )
+        else:
+            severity, need_investigation = _apply_severity_rules(
+                event_type, alert_text=input.raw_event_summary
+            )
 
         # 5. IOC extraction.
         ioc_list = _extract_iocs(input.raw_event_summary, entities)
@@ -1086,7 +1077,7 @@ class TriageAgent(BaseAgent[TriageAgentInput, TriageResult]):
         if wm is None:
             return None
         try:
-            value = await wm.read(event_id, "source_snapshot")
+            value = parameter_view.safe_snapshot(await wm.read(event_id, "source_snapshot"))
             return value if isinstance(value, dict) else None
         except GuardrailViolationError:
             logger.exception(

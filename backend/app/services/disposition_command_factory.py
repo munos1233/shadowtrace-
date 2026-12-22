@@ -5,9 +5,12 @@ from __future__ import annotations
 from app.agents.response_agent import compute_source_locator_hash
 from app.core.errors import ValidationError
 from app.core.guardrails import allowlisted_message_code
+from app.core.probe_access import PROBE_PRODUCTS
 from app.models.action import Action
 from app.models.disposition import (
     ENTITY_ACTION_EFFECT_SPECS,
+    PROBE_OPERATOR_EFFECT_SPECS,
+    allowed_entity_target_types,
     DispositionCommand,
     RecordCompensationParams,
     RecordExecutionResultParams,
@@ -47,17 +50,22 @@ class DispositionCommandFactory:
         entity_action_code: str,
     ) -> DispositionCommand:
         spec = ENTITY_ACTION_EFFECT_SPECS.get(entity_action_code)
-        if spec is None:
+        if spec is None or (
+            entity_action_code in PROBE_OPERATOR_EFFECT_SPECS
+            and source_locator.source_product not in PROBE_PRODUCTS
+        ):
             allowed = ", ".join(sorted(ENTITY_ACTION_EFFECT_SPECS))
             raise ValueError(
                 f"unsupported XDR_MANAGED entity action {entity_action_code}; allowed=[{allowed}]"
             )
-        expected_target_type, _ = spec
+        allowed_types = allowed_entity_target_types(entity_action_code)
         if not action.target:
             raise ValueError("XDR_MANAGED entity action requires a non-empty target")
-        if action.target_type and action.target_type != expected_target_type:
-            raise ValueError(f"{entity_action_code} requires target_type={expected_target_type}")
-        canonical_target = f"{expected_target_type}:{action.target}"
+        chosen_type = action.target_type if action.target_type in allowed_types else ""
+        if not chosen_type:
+            names = ", ".join(sorted(allowed_types))
+            raise ValueError(f"{entity_action_code} requires target_type in [{names}]")
+        canonical_target = f"{chosen_type}:{action.target}"
         return DispositionCommand(
             disposition_id=disposition_id,
             action_id=action.action_id,

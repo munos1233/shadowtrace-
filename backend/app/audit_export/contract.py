@@ -1,0 +1,143 @@
+"""签发端与接收端共用的封闭字段、签名域与对象标识。"""
+
+import hashlib
+import json
+from datetime import timedelta
+from typing import Annotated, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+EXCEPTIONS = frozenset(
+    {
+        "vpn",
+        "shared_egress",
+        "legitimate_roam",
+        "authorized_backup",
+        "permission_revocation",
+        "software_upgrade",
+    }
+)
+Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.@:-]+$")]
+Count = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
+Product = Literal["account_audit", "business_audit", "upload_audit"]
+MAX_BODY = 16384
+SIGNING_DOMAIN = b"POST /api/v1/ingestion/trusted-audit\nv1\n"
+
+
+class Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+
+class Authority(Closed):
+    tenant_id: Identifier
+    key_hex: str = Field(pattern=r"^[a-fA-F0-9]{64}$", repr=False)
+    products: set[Product] = Field(min_length=1)
+    devices: set[Identifier] = Field(min_length=1, max_length=10000)
+    exceptions: set[str] = Field(default_factory=set)
+    # 多个签发方通过相同的租户内账号域共享身份，缺省按签发方隔离。
+    audit_realm: Identifier | None = None
+    bind_sessions: bool = Field(default=False, strict=True)
+    # 事件驱动的来源可以不设周期。未声明时不能根据安静时段断言掉线。
+    expected_interval_seconds: int | None = Field(default=None, strict=True, ge=1, le=604800)
+
+
+class Binding(Closed):
+    boot_id: str = Field(pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+    process_observer_id: str = Field(pattern=r"^[0-9]{1,10}-[0-9]{1,20}$")
+    ohos_user_id: Count
+    uid: int = Field(strict=True, ge=200000, le=2**31 - 1)
+    pid: int = Field(strict=True, gt=0, le=2**31 - 1)
+    process_start_ticks: int = Field(strict=True, gt=0, le=2**63 - 1)
+    process_exec_generation: int = Field(strict=True, gt=0, le=2**63 - 1)
+    expires_at: AwareDatetime
+
+
+ACTIONS = {
+    "account_audit": {"login", "anomalous_login", "privilege_change"},
+    "business_audit": {"sensitive_access", "bulk_read"},
+    "upload_audit": {"egress"},
+}
+
+
+class Record(Closed):
+    tenant_id: Identifier
+    product: Product
+    object_id: Identifier
+    version: int = Field(strict=True, gt=0, le=2**31 - 1)
+    occurred_at: AwareDatetime
+    device: Identifier
+    account: Identifier
+    session_id: Identifier
+    session_instance: Identifier | None = None
+    action: Identifier
+    result: Literal["success", "failure", "denied", "partial", "unknown"] = "unknown"
+    withdrawn: bool = Field(default=False, strict=True)
+    exception: Identifier | None = None
+    binding: Binding | None = None
+    coarse_location: Identifier | None = None
+    new_device: bool = Field(default=False, strict=True)
+    baseline_samples: Count | None = None
+    privilege: Identifier | None = None
+    object_class: Literal["sensitive", "restricted", "ordinary", "unknown"] | None = None
+    read_object: Identifier | None = None
+    quantity: Count | None = None
+    destination: Identifier | None = None
+    destination_trust: Literal["new", "trusted", "untrusted", "unknown"] = "unknown"
+    upload_bytes: Count | None = None
+    object_count: Count | None = None
+
+    @model_validator(mode="after")
+    def validate_contract(self):
+        if self.action not in ACTIONS[self.product]:
+            raise ValueError("审计源与动作不符")
+        fields = {
+            "account_audit": {
+                "binding",
+                "coarse_location",
+                "new_device",
+                "baseline_samples",
+                "privilege",
+            },
+            "business_audit": {"object_class", "read_object", "quantity"},
+            "upload_audit": {"destination", "destination_trust", "upload_bytes", "object_count"},
+        }
+        if self.model_fields_set & (set.union(*fields.values()) - fields[self.product]):
+            raise ValueError("审计字段与来源不符")
+        if self.exception and self.exception not in EXCEPTIONS:
+            raise ValueError("例外类型未知")
+        if self.exception == "permission_revocation" and self.action != "privilege_change":
+            raise ValueError("权限收回例外只适用于该条权限变化")
+        if self.binding:
+            b = self.binding
+            if (
+                self.action not in ("login", "anomalous_login")
+                or self.result != "success"
+                or self.withdrawn
+                or self.exception
+                or b.uid // 200000 != b.ohos_user_id
+                or not self.occurred_at < b.expires_at <= self.occurred_at + timedelta(minutes=15)
+            ):
+                raise ValueError("会话绑定无效")
+        if not self.withdrawn:
+            if self.action == "anomalous_login" and not (self.coarse_location or self.new_device):
+                raise ValueError("缺异常登录依据")
+            if self.action == "privilege_change" and not self.privilege:
+                raise ValueError("缺权限变化")
+            if self.product == "business_audit" and (not self.read_object or self.quantity is None):
+                raise ValueError("缺读取对象或数量")
+            if self.product == "upload_audit" and not self.destination:
+                raise ValueError("缺目的地")
+        return self
+
+
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("重复字段")
+    return data
+
+
+def object_digest(*parts):
+    return hashlib.sha256(
+        json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()

@@ -20,7 +20,6 @@ action replan; writeback problems stay in the writeback/recovery path.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -1918,6 +1917,14 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
             try:
                 async with self._session_factory() as session:
                     async with session.begin():
+                        persisted_id = await session.scalar(
+                            select(orm.Action.action_id).where(
+                                orm.Action.event_id == event_id,
+                                orm.Action.action_fingerprint == verification_action.action_fingerprint,
+                            )
+                        )
+                        if persisted_id is not None:
+                            return verification_action.model_copy(update={"action_id": persisted_id})
                         row = orm.Action(
                             action_id=verification_action.action_id,
                             event_id=verification_action.event_id,
@@ -2386,13 +2393,6 @@ def _deterministic_verification_action_id(
     upsert (the database layer must treat duplicate-action-id as a
     no-op or use INSERT … ON CONFLICT DO NOTHING).
     """
-    digest = hashlib.sha256(
-        f"verify:{event_id}:{source_action_id}:{verify_tool}".encode()
-    ).hexdigest()
-    # Per ISSUE-002 ID spec: Action IDs follow act-{8hex} format.
-    # We truncate to the first 8 hex characters of the SHA-256 digest
-    # while preserving the full input for deterministic derivation.
-    # Collision probability across verification actions within one
-    # event (≤50 actions, ≤20 verify tools each) is negligible with
-    # 8 hex chars (32 bits, ~1 in 4 billion per pair).
-    return f"act-{digest[:8]}"
+    from app.models.ids import stable_action_id
+
+    return stable_action_id(f"verify:{event_id}:{source_action_id}:{verify_tool}")

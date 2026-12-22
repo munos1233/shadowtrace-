@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.errors import ResourceNotFoundError, ValidationError
+from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.models.behavior_observation import (
     BehaviorEntityRef,
@@ -24,6 +26,7 @@ from app.models.behavior_observation import (
     BehaviorObservationQuery,
     BehaviorObservationSourceRef,
 )
+from app.services import parameter_view
 from app.services.behavior_observation_resolver import (
     SCOPE_CONNECTOR_UNBOUND_ERROR,
     DetectionScopeBinding,
@@ -56,6 +59,7 @@ def _row_to_projection_failure(
 
 
 def _row_to_observation(row: orm.BehaviorObservation) -> BehaviorObservation:
+    parameter = parameter_view.is_parameter(row.normalized_attributes)
     return BehaviorObservation(
         observation_id=row.observation_id,
         source_tenant_id=row.source_tenant_id,
@@ -66,11 +70,11 @@ def _row_to_observation(row: orm.BehaviorObservation) -> BehaviorObservation:
         entity_refs=[
             BehaviorEntityRef.model_validate(item)
             for item in (row.entity_refs or [])
-            if isinstance(item, dict)
+            if isinstance(item, dict) and (not parameter or item.get("entity_type") == "device")
         ],
         action=row.action,
         category=row.category,
-        normalized_attributes=dict(row.normalized_attributes or {}),
+        normalized_attributes=parameter_view.safe_fields(dict(row.normalized_attributes or {})),
         detection_score=row.detection_score,
         schema_version=row.schema_version,
         projection_schema_version=row.projection_schema_version,
@@ -101,6 +105,8 @@ class BehaviorObservationService:
         source_tenant_id: str,
         detection_scope_id: str,
         source_kind: str,
+        source_product: str,
+        connector_id: str,
         source_object_id: str,
         source_revision: int,
     ) -> str | None:
@@ -114,10 +120,13 @@ class BehaviorObservationService:
                     orm.BehaviorObservation.detection_scope_id == detection_scope_id,
                     orm.BehaviorObservation.source_kind == source_kind,
                     orm.BehaviorObservation.source_object_id == source_object_id,
-                    orm.BehaviorObservation.source_revision == source_revision - 1,
+                    orm.BehaviorObservation.connector_id == connector_id,
+                    orm.BehaviorObservation.source_product == source_product,
+                    # 中间修订可能投影失败，仍须撤回同一来源最近成功的证据。
+                    orm.BehaviorObservation.source_revision < source_revision,
                 )
             )
-            .order_by(orm.BehaviorObservation.created_at.desc())
+            .order_by(orm.BehaviorObservation.source_revision.desc())
             .limit(1)
         )
         return prior
@@ -184,6 +193,23 @@ class BehaviorObservationService:
                     details={"idempotency_key": observation.idempotency_key},
                 ) from None
             return _row_to_observation(existing)
+        # 仅新版本登记一次。外层事务回滚时，观察和进度一起回滚。
+        attrs = row.normalized_attributes
+        device = attrs.get("device_id") or attrs.get("hostname")
+        key = None
+        if row.source_product in PROBE_PRODUCTS and isinstance(device, str) and device.strip():
+            key = hashlib.sha256(device.strip().encode()).hexdigest()
+        bound = attrs.get("account_session_id")
+        session_key = (
+            hashlib.sha256(bound.encode()).hexdigest()
+            if key and isinstance(bound, str) and bound else None
+        )
+        session.add(orm.CorrelationEntry(
+            observation_id=row.observation_id, source_tenant_id=row.source_tenant_id,
+            device_key=key, ready_at=func.clock_timestamp(),
+            observed_at=row.observed_at if key else None, session_key=session_key,
+        ))
+        await session.flush()
         return _row_to_observation(row)
 
     async def project_source_object(
@@ -191,9 +217,14 @@ class BehaviorObservationService:
         source_record_id: str,
         *,
         session: AsyncSession | None = None,
+        repair_failure_id: str | None = None,
     ) -> BehaviorObservation | None:
         async def _run(active_session: AsyncSession) -> BehaviorObservation | None:
-            row = await active_session.get(orm.SourceObject, source_record_id)
+            # 同一来源的相邻投影不能同时读到空前驱。回填已按固定顺序锁住来源。
+            row = await active_session.get(
+                orm.SourceObject, source_record_id,
+                with_for_update=True if repair_failure_id is None else None,
+            )
             if row is None:
                 raise ResourceNotFoundError(
                     "source object not found for behavior observation projection",
@@ -210,6 +241,8 @@ class BehaviorObservationService:
                 source_tenant_id=row.source_tenant_id,
                 detection_scope_id=binding.detection_scope_id,
                 source_kind=row.source_kind,
+                source_product=row.source_product,
+                connector_id=row.connector_id,
                 source_object_id=row.source_object_id,
                 source_revision=int(row.current_state_version),
             )
@@ -235,7 +268,10 @@ class BehaviorObservationService:
                     verified_observation_id=persisted.observation_id,
                     verified_detection_scope_id=binding.detection_scope_id,
                 )
-            await self._resolve_failure(active_session, source_record_id=source_record_id)
+            await self._resolve_failure(
+                active_session, source_record_id=source_record_id, failure_id=repair_failure_id,
+                observation_id=persisted.observation_id, revision=int(row.current_state_version),
+            )
             return persisted
 
         if session is not None:
@@ -416,22 +452,29 @@ class BehaviorObservationService:
         session: AsyncSession,
         *,
         source_record_id: str,
+        failure_id: str | None = None,
+        observation_id: str,
+        revision: int,
     ) -> None:
-        rows = await session.scalars(
-            select(orm.BehaviorObservationProjectionFailure).where(
-                and_(
-                    orm.BehaviorObservationProjectionFailure.source_record_id == source_record_id,
-                    orm.BehaviorObservationProjectionFailure.status.in_(
-                        [
-                            BehaviorObservationProjectionStatus.PENDING_RETRY.value,
-                            BehaviorObservationProjectionStatus.DEAD_LETTER.value,
-                        ]
-                    ),
-                )
-            )
+        failure = orm.BehaviorObservationProjectionFailure
+        query = select(failure).where(
+            failure.source_record_id == source_record_id,
+            failure.status.in_([
+                BehaviorObservationProjectionStatus.PENDING_RETRY.value,
+                BehaviorObservationProjectionStatus.DEAD_LETTER.value,
+            ]),
         )
+        if failure_id is not None:
+            query = query.where(failure.failure_id == failure_id)
+        rows = await session.scalars(query)
         now = datetime.now(UTC)
         for row in rows:
+            if failure_id is not None:
+                row.detail = {
+                    **row.detail, "repair": "probe_semantics_v1",
+                    "source_revision": revision, "observation_id": observation_id,
+                }
+            row.next_retry_at = None
             row.status = BehaviorObservationProjectionStatus.RESOLVED.value
             row.resolved_at = now
 

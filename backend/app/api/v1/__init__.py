@@ -1,6 +1,6 @@
 """API v1 router package."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from app.api.v1 import (
     actions,
@@ -14,8 +14,11 @@ from app.api.v1 import (
     execution_jobs,
     graph,
     health,
+    incident_reviews,
+    incidents,
     investigation_intents,
     knowledge,
+    probe_reviews,
     search,
     source_records,
     stats,
@@ -23,15 +26,18 @@ from app.api.v1 import (
     tools,
     trajectory,
 )
+from app.api.v1.probe_scope import enforce_probe_scope
 from app.core.config import get_settings
 
 
 def create_api_router(*, include_chat: bool = True) -> APIRouter:
     """Build the v1 router; chat can be disabled without touching core routes."""
 
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(enforce_probe_scope)])
     router.include_router(health.router)
     router.include_router(events.router)
+    router.include_router(incidents.router)
+    router.include_router(incident_reviews.router)
     router.include_router(investigation_intents.router)
     router.include_router(actions.router)
     router.include_router(source_records.router)
@@ -46,11 +52,16 @@ def create_api_router(*, include_chat: bool = True) -> APIRouter:
     router.include_router(stats.router)
     router.include_router(trajectory.router)
     router.include_router(timeline.router)
+    router.include_router(probe_reviews.router)
     router.include_router(graph.router)
     router.include_router(search.router)
     if include_chat:
         router.include_router(chat.router)
-    return router
+    # 服务签名入口只挂这一条路由，所有操作员入口仍经过原来的设备范围检查。
+    root = APIRouter()
+    root.include_router(router)
+    root.include_router(source_records.service_router)
+    return root
 
 
 api_router = create_api_router(include_chat=get_settings().event_chat_enabled)

@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, cast
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -38,7 +39,8 @@ from app.models.investigation_intent import (
     IntentDeliveryAdmission,
     validate_intent_transition,
 )
-from app.services.auto_investigate_policy import AutoInvestigatePolicyService
+from app.core.probe_access import PROBE_PRODUCTS
+from app.services.auto_investigate_policy import AutoInvestigatePolicyService, is_ohos_probe_event
 from app.services.auto_response_policy import (
     AutoResponsePolicyService,
     format_auto_response_audit_reason,
@@ -524,7 +526,7 @@ class InvestigationIntentService:
         created_or_promoted: bool,
     ) -> str | None:
         """Insert a pending intent in the same transaction as event create/promote."""
-        if not created_or_promoted or not self._policy.enabled:
+        if not created_or_promoted:
             return None
         decision = self._policy.evaluate(
             event,
@@ -532,22 +534,19 @@ class InvestigationIntentService:
             source_product=source_product,
         )
         if not decision.eligible:
-            return None
-        existing = await session.scalar(
-            select(orm.InvestigationIntent.intent_id).where(
-                orm.InvestigationIntent.event_id == event.event_id,
-                orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
-            )
-        )
-        if existing is not None:
+            if is_ohos_probe_event(event, source_product=source_product):
+                session.add(orm.EventAuditLog(
+                    event_id=event.event_id, from_status=event.status, to_status=event.status,
+                    operator="AutoInvestigatePolicyService",
+                    reason=f"auto_investigate:skipped_{decision.reason}",
+                ))
             return None
         intent_id = new_intent_id()
         orchestration_mode = (
             str(getattr(self._settings, "orchestration_mode", None) or "graph").strip().lower()
             or "graph"
         )
-        row = orm.InvestigationIntent(
+        created_id = await session.scalar(insert(orm.InvestigationIntent).values(
             intent_id=intent_id,
             event_id=event.event_id,
             intent_kind=INTENT_KIND_AUTO_INVESTIGATE,
@@ -558,8 +557,11 @@ class InvestigationIntentService:
             include_response_execution=False,
             generate_report=False,
             orchestration_mode=orchestration_mode,
-        )
-        session.add(row)
+        ).on_conflict_do_nothing(
+            constraint="uq_investigation_intent_event_kind_version"
+        ).returning(orm.InvestigationIntent.intent_id))
+        if created_id is None:
+            return None
         session.add(
             orm.EventAuditLog(
                 event_id=event.event_id,
@@ -569,16 +571,36 @@ class InvestigationIntentService:
                 reason=decision.reason,
             )
         )
-        try:
-            await session.flush()
-        except IntegrityError:
-            logger.info(
-                "investigation intent already exists event=%s kind=%s",
-                event.event_id,
-                INTENT_KIND_AUTO_INVESTIGATE,
-            )
-            return None
-        return intent_id
+        return created_id
+
+    async def _probe_intent_still_eligible(
+        self,
+        session: AsyncSession,
+        row: orm.InvestigationIntent,
+        event: orm.SecurityEvent | None,
+        *,
+        stage: str,
+    ) -> bool:
+        if event is None or not is_ohos_probe_event(event, source_product=None):
+            return True
+        if row.include_response_execution:
+            reason = "probe_requires_human_approval"
+        elif int(row.revision or 1) > 1 and event.status in _EVENT_INVESTIGATION_RESUMABLE:
+            return True
+        else:
+            decision = self._policy.evaluate(event, link_role=PRIMARY_LINK_ROLE)
+            reason = None if decision.eligible else decision.reason
+        if reason is None:
+            return True
+        await self._set_status_in_session(
+            row, InvestigationIntentStatus.SKIPPED, skip_reason=f"probe_policy:{reason}",
+        )
+        session.add(orm.EventAuditLog(
+            event_id=event.event_id, from_status=event.status, to_status=event.status,
+            operator="AutoInvestigatePolicyService",
+            reason=f"auto_investigate:{stage}_skipped_{reason}",
+        ))
+        return False
 
     def schedule_dispatch(
         self,
@@ -1030,6 +1052,10 @@ class InvestigationIntentService:
                         broker_task_id,
                     )
                     return IntentDeliveryAdmission.STALE_SUPERSEDED
+                if row.intent_kind == INTENT_KIND_AUTO_INVESTIGATE:
+                    event = await session.get(orm.SecurityEvent, row.event_id)
+                    if not await self._probe_intent_still_eligible(session, row, event, stage="worker"):
+                        return IntentDeliveryAdmission.ALREADY_TERMINAL
                 validate_intent_transition(current, InvestigationIntentStatus.STARTED)
                 row.status = InvestigationIntentStatus.STARTED.value
                 row.broker_task_id = broker_task_id
@@ -1430,6 +1456,10 @@ class InvestigationIntentService:
                             if isinstance(raw, str):
                                 source_product = raw
                         link_role = await _resolve_response_link_role(session, event.event_id)
+                        if not await self._probe_intent_still_eligible(
+                            session, row, event, stage="dispatch",
+                        ):
+                            return None
                         response_decision = self._auto_response.evaluate(
                             event,
                             link_role=link_role,
@@ -1740,6 +1770,10 @@ class InvestigationIntentService:
                             orm.SourceEventLink.role == PROVISIONAL_LINK_ROLE,
                             orm.SecurityEvent.status == EventStatus.NEW.value,
                             orm.SecurityEvent.created_at <= cutoff,
+                            ~func.coalesce(
+                                orm.SecurityEvent.creation_source_ref["source_product"].as_string(),
+                                orm.SecurityEvent.source_type, "",
+                            ).in_(PROBE_PRODUCTS),
                             ~intent_exists,
                         )
                         .order_by(orm.SecurityEvent.created_at.asc())

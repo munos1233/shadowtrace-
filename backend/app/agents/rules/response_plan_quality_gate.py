@@ -1,34 +1,7 @@
-"""Post-PolicyFilter response-plan quality gates.
-
-ISSUE-198: containment alignment — high-confidence investigations must not
-silently degrade to ticket-only after PolicyFilter.
-
-ISSUE-248: evidence sufficiency — collection failed / zero-evidence
-``evidence_limited`` must not plan L2+ high-impact actions. Evidence gate
-takes priority over containment encouragement (orthogonal concerns).
-
-ISSUE-328: containment *coverage* — any single CONTAINMENT_TOOLS item is not
-enough. When :func:`requires_threat_aligned_containment` is true, the plan
-must cover EntitySet-grounded containable entities by tool type:
-
-- account → ``disable_account``
-- host → ``isolate_host``
-- external destination IP → ``block_ip`` (ISSUE-339: not RFC1918, not ``src_ip``)
-
-Missing pairs are merged from already-filtered rule fallback when the target
-matches, otherwise synthesized from EntitySet **only if that tool was already
-admitted** (present on the LLM plan or the filtered fallback pool). Never
-expand the asset inventory; never isolate hosts that are not already in
-EntitySet; never re-introduce a tool PolicyFilter rejected.
-
-ISSUE-359: identity containment dedup — same account must not stack
-``disable_account`` + ``force_logout`` + ``revoke_token``. Collapse to the
-highest-priority identity tool per account; never cap ``isolate_host`` count.
-"""
+"""Post-PolicyFilter response-plan quality gates for OpenHarmony EDR Probe."""
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
@@ -42,64 +15,49 @@ from app.models.agent_io import (
 from app.models.entities import EntitySet, IPEntity
 from app.models.enums import ActionLevel, EventType, FinalVerdict, Severity
 
-# Align with response_agent._filter_block_ip_entities (ISSUE-339). Duplicated
-# here to avoid a circular import; coverage must not require blocking VPN src.
-_BLOCK_IP_SOURCE_FIELDS = frozenset({"src_ip", "source_ip"})
+_BLOCK_IP_SOURCE_FIELDS = frozenset({"src_ip", "source_ip", "local_ip"})
 
-# Tools that materially contain/affect identified threat entities.
+# OpenHarmony probe containment tools
 CONTAINMENT_TOOLS = frozenset(
     {
-        "block_ip",
-        "block_domain",
-        "isolate_host",
-        "disable_account",
-        "quarantine_file",
-        "block_process",
-        "force_logout",
-        "reset_password",
-        "revoke_token",
+        "ADD_APP_RUNNING_CONTROL_RULE",
+        "ADD_APP_INSTALL_CONTROL_RULE",
+        "REVOKE_PERMISSION",
+        "SET_MUTE_POLICY",
+        "SET_DISABLE_POLICY",
+        "UPDATE_WATCH_DIRS",
+        "UPDATE_IOC_RULES",
     }
 )
 
-_NON_CONTAINMENT_TOOLS = frozenset({"create_ticket", "notify_security_team"})
+_NON_CONTAINMENT_TOOLS: frozenset[str] = frozenset()
 
-# ISSUE-359: identity containment chain — one account should not stack disable +
-# force_logout + revoke_token (L4). Priority keeps disable_account; redundant
-# siblings on the same account target are dropped after PolicyFilter / coverage merge.
 IDENTITY_CONTAINMENT_TOOLS = frozenset(
     {
-        "disable_account",
-        "force_logout",
-        "reset_password",
-        "revoke_token",
+        "REVOKE_PERMISSION",
     }
 )
 
 _IDENTITY_CONTAINMENT_PRIORITY: dict[str, int] = {
-    "disable_account": 0,
-    "force_logout": 1,
-    "reset_password": 2,
-    "revoke_token": 3,
+    "REVOKE_PERMISSION": 0,
 }
 
-# Align with HIGH severity floor in RiskAgent / intro defaults.
 RISK_CONTAINMENT_THRESHOLD = 70
-
-# ISSUE-248: when evidence is insufficient, only L0/L1 may remain in the plan.
 MAX_ACTION_LEVEL_WHEN_EVIDENCE_INSUFFICIENT = ActionLevel.L1
+# L1 is auto-approvable. These two still change the device, so thin evidence holds them.
+_HELD_WHEN_EVIDENCE_THIN = frozenset({"UPDATE_WATCH_DIRS", "UPDATE_IOC_RULES"})
 
 _CandidateT = TypeVar("_CandidateT", bound="ActionCandidateLike")
 
 
 class ActionCandidateLike(Protocol):
-    # Read-only property so frozen dataclasses (e.g. ActionCandidate) structurally match.
     @property
     def tool_name(self) -> str: ...
 
 
 @dataclass(frozen=True)
 class EntityCoverageNeed:
-    """One EntitySet-grounded containment obligation (ISSUE-328)."""
+    """One EntitySet-grounded containment obligation for OpenHarmony probe entities."""
 
     tool_name: str
     target_type: str
@@ -124,9 +82,8 @@ def _block_ip_coverage_entities(
     *,
     event_type: EventType | None = None,
 ) -> list[IPEntity]:
-    """External exfil/C2 destinations, plus internal dst_ip for lateral_movement."""
     covered: list[IPEntity] = []
-    allow_internal = event_type is EventType.LATERAL_MOVEMENT
+    allow_internal = event_type is EventType.B1_DSOFTBUS
     for ip in entities.ips:
         if ip.scope != "external" and not allow_internal:
             continue
@@ -144,11 +101,6 @@ def entity_containment_coverage_needs(
     *,
     event_type: EventType | None = None,
 ) -> tuple[EntityCoverageNeed, ...]:
-    """ISSUE-328 coverage contract: EntitySet hosts/accounts/external dest IPs only.
-
-    Does **not** scan the asset inventory. A host that is not already in
-    ``entities.hosts`` (e.g. bait ``BACKUP-SRV-01``) is never required.
-    """
     needs: list[EntityCoverageNeed] = []
 
     def _add(need: EntityCoverageNeed) -> None:
@@ -167,37 +119,13 @@ def entity_containment_coverage_needs(
                 return
         needs.append(need)
 
-    for account in entities.accounts:
-        canonical = (account.username or account.entity_id or "").strip()
-        aliases = _alias_set(account.username, account.entity_id)
-        if canonical and aliases:
-            _add(
-                EntityCoverageNeed(
-                    tool_name="disable_account",
-                    target_type="account",
-                    canonical_target=canonical,
-                    aliases=aliases,
-                )
-            )
-    for host in entities.hosts:
-        canonical = (host.hostname or host.ip or host.entity_id or "").strip()
-        aliases = _alias_set(host.hostname, host.ip, host.entity_id)
-        if canonical and aliases:
-            _add(
-                EntityCoverageNeed(
-                    tool_name="isolate_host",
-                    target_type="host",
-                    canonical_target=canonical,
-                    aliases=aliases,
-                )
-            )
     for ip in _block_ip_coverage_entities(entities, event_type=event_type):
         canonical = (ip.address or ip.entity_id or "").strip()
         aliases = _alias_set(ip.address, ip.entity_id)
         if canonical and aliases:
             _add(
                 EntityCoverageNeed(
-                    tool_name="block_ip",
+                    tool_name="UPDATE_IOC_RULES",
                     target_type="ip",
                     canonical_target=canonical,
                     aliases=aliases,
@@ -206,237 +134,9 @@ def entity_containment_coverage_needs(
     return tuple(needs)
 
 
-def _item_covers_need(item: ActionCandidateLike, need: EntityCoverageNeed) -> bool:
-    if item.tool_name != need.tool_name:
-        return False
-    return _normalized_token(_candidate_target(item)) in need.aliases
-
-
-def _build_coverage_candidate(prototype: _CandidateT, need: EntityCoverageNeed) -> _CandidateT:
-    """Construct a candidate of the same type as *prototype* for a missing need."""
-    cls = type(prototype)
-    reason = "entity coverage merge"
-    attempts: tuple[dict[str, object], ...] = (
-        {
-            "tool_name": need.tool_name,
-            "target_type": need.target_type,
-            "target": need.canonical_target,
-            "parameters": {},
-            "reason": reason,
-        },
-        {"tool_name": need.tool_name, "target": need.canonical_target},
-        {"tool_name": need.tool_name},
-    )
-    for kwargs in attempts:
-        try:
-            return cls(**kwargs)
-        except TypeError:
-            continue
-    raise TypeError(f"cannot construct coverage candidate for {need.tool_name} from {cls.__name__}")
-
-
-def _isolate_host_targets(candidates: list[_CandidateT]) -> list[str]:
-    """Collect ``isolate_host`` targets from final candidates (stable order, deduped)."""
-    seen: set[str] = set()
-    targets: list[str] = []
-    for item in candidates:
-        if item.tool_name != "isolate_host":
-            continue
-        target = str(getattr(item, "target", "") or "").strip()
-        if not target:
-            continue
-        key = _normalized_token(target)
-        if key in seen:
-            continue
-        seen.add(key)
-        targets.append(target)
-    return targets
-
-
-_ONLINE_CLAIM_VERBS = re.compile(
-    r"(?i)\b(?:remain(?:s|ing)?|leave|leaving|keep|keeping|stay|stays|still)\b"
-)
-_ONLINE_WORD = re.compile(r"(?i)\bonline\b")
-_CLAUSE_SPLIT = re.compile(r"\s*;\s*|(?<=\.)\s+")
-_AND_OR_SPLIT = re.compile(r"\s+(?:and|or)\s+", re.IGNORECASE)
-
-
-def _host_token_in_text(text: str, host: str) -> bool:
-    if not host:
-        return False
-    return (
-        re.search(
-            rf"(?i)(?<![A-Za-z0-9_]){re.escape(host)}(?![A-Za-z0-9_])",
-            text,
-        )
-        is not None
-    )
-
-
-def _is_online_claim(clause: str) -> bool:
-    return bool(_ONLINE_WORD.search(clause) and _ONLINE_CLAIM_VERBS.search(clause))
-
-
-def _isolated_host_match_tokens(
-    candidates: list[_CandidateT],
-    entities: EntitySet,
-) -> list[str]:
-    """Candidate isolate targets plus EntitySet hostname/IP aliases (ISSUE-357)."""
-    tokens = _isolate_host_targets(candidates)
-    seen = {_normalized_token(item) for item in tokens}
-    isolated = set(seen)
-    for need in entity_containment_coverage_needs(entities):
-        if need.tool_name != "isolate_host":
-            continue
-        if not (need.aliases & isolated):
-            continue
-        for alias in need.aliases:
-            if alias not in seen:
-                seen.add(alias)
-                tokens.append(alias)
-        canonical = need.canonical_target.strip()
-        key = _normalized_token(canonical)
-        if canonical and key not in seen:
-            seen.add(key)
-            tokens.append(canonical)
-    return tokens
-
-
-def _isolate_host_display_targets(
-    candidates: list[_CandidateT],
-    entities: EntitySet,
-) -> list[str]:
-    """Prefer EntitySet canonical hostnames in the approval appendix."""
-    display: list[str] = []
-    seen: set[str] = set()
-    for target in _isolate_host_targets(candidates):
-        label = target
-        key = _normalized_token(target)
-        for need in entity_containment_coverage_needs(entities):
-            if need.tool_name != "isolate_host":
-                continue
-            if key in need.aliases or key == _normalized_token(need.canonical_target):
-                label = need.canonical_target
-                key = _normalized_token(label)
-                break
-        if key in seen:
-            continue
-        seen.add(key)
-        display.append(label)
-    return display
-
-
-def _clause_mentions_isolated_host(clause: str, isolated_tokens: list[str]) -> bool:
-    return any(_host_token_in_text(clause, token) for token in isolated_tokens if token)
-
-
-def _strip_online_claims_for_isolated_hosts(
-    strategy: str,
-    isolated_tokens: list[str],
-) -> str:
-    """Drop clauses that claim an isolated host remains/leave/keep/stays online."""
-    if not strategy or not isolated_tokens:
-        return strategy
-    kept: list[str] = []
-    for clause in _CLAUSE_SPLIT.split(strategy):
-        clause = clause.strip(" .;")
-        if not clause:
-            continue
-        fragments = _AND_OR_SPLIT.split(clause) if _ONLINE_WORD.search(clause) else [clause]
-        kept_fragments = [
-            fragment.strip()
-            for fragment in fragments
-            if fragment.strip()
-            and not (
-                _is_online_claim(fragment)
-                and _clause_mentions_isolated_host(fragment, isolated_tokens)
-            )
-        ]
-        if kept_fragments:
-            kept.append("; ".join(kept_fragments))
-    text = "; ".join(kept)
-    text = re.sub(r"\s{2,}", " ", text)
-    return text.strip(" ;")
-
-
-def _append_isolated_hosts_note(strategy: str, isolated_hosts: list[str]) -> str:
-    if not isolated_hosts:
-        return strategy
-    note = f"isolated hosts: {', '.join(isolated_hosts)}"
-    if note in strategy:
-        return strategy
-    return f"{strategy}; {note}" if strategy else note
-
-
-def _reconcile_strategy_after_coverage_merge(
-    strategy: str,
-    candidates: list[_CandidateT],
-    *,
-    entities: EntitySet,
-    force_note: bool = False,
-) -> str:
-    """Align approval narrative with final ``isolate_host`` targets (ISSUE-357)."""
-    isolated_hosts = _isolate_host_display_targets(candidates, entities)
-    if not isolated_hosts:
-        return strategy
-    tokens = _isolated_host_match_tokens(candidates, entities)
-    stripped = _strip_online_claims_for_isolated_hosts(strategy, tokens)
-    if stripped == strategy and not force_note:
-        return strategy
-    return _append_isolated_hosts_note(stripped, isolated_hosts)
-
-
-def _merge_entity_coverage(
-    candidates: list[_CandidateT],
-    *,
-    rule_fallback_candidates: list[_CandidateT],
-    entities: EntitySet,
-    event_type: EventType | None = None,
-) -> tuple[list[_CandidateT], bool, bool]:
-    """Append missing EntitySet coverage; never copy fallback targets outside EntitySet.
-
-    Synthesis is allowed only for tools already admitted by PolicyFilter — present
-    on the current plan or on the filtered rule-fallback pool. This keeps
-    capability / grounding rejections intact (do not invent ``block_ip`` when
-    the manifest disabled it).
-
-    The third return flag is true when at least one EntitySet need stayed
-    uncovered because the matching tool was never admitted.
-    """
-    merged = list(candidates)
-    added = False
-    incomplete = False
-    admitted_tools = {item.tool_name for item in (*candidates, *rule_fallback_candidates)}
-    prototype = next(iter(merged or rule_fallback_candidates), None)
-    for need in entity_containment_coverage_needs(entities, event_type=event_type):
-        if any(_item_covers_need(item, need) for item in merged):
-            continue
-        match = next(
-            (item for item in rule_fallback_candidates if _item_covers_need(item, need)),
-            None,
-        )
-        if match is not None:
-            merged.append(match)
-            added = True
-            continue
-        if need.tool_name not in admitted_tools or prototype is None:
-            incomplete = True
-            continue
-        merged.append(_build_coverage_candidate(prototype, need))
-        added = True
-    return merged, added, incomplete
-
-
 def has_actionable_containment_targets(entities: EntitySet) -> bool:
-    """Return True when EntitySet exposes at least one containable target.
-
-    Broader than :func:`entity_containment_coverage_needs`: ISSUE-198 still
-    encourages grounded containment for domain/file/process-only sets.
-    ISSUE-328 coverage merge only fills account / host / external dest IP.
-    """
     if (
-        entities.accounts
-        or entities.hosts
+        entities.hosts
         or entities.domains
         or entities.processes
         or entities.files
@@ -451,15 +151,6 @@ def evidence_blocks_high_impact_actions(
     risk_assessment: RiskAssessment | None = None,
     evidence_limited: bool | None = None,
 ) -> bool:
-    """Hard gate predicate for ISSUE-248.
-
-    Blocks L2+ planning when:
-    - ``collection_status == failed``, or
-    - ``evidence_limited`` and evidence item count is 0.
-
-    Does **not** key off ``final_verdict=none`` (common after evidence_limited
-    demotion and would over-block real threats with usable evidence).
-    """
     limited = (
         bool(evidence_limited)
         if evidence_limited is not None
@@ -468,9 +159,7 @@ def evidence_blocks_high_impact_actions(
         else False
     )
     if evidence_output is None:
-        # No evidence payload: only block when risk already marked limited.
         return limited
-
     if evidence_output.collection_status is CollectionStatus.FAILED:
         return True
     if limited and len(evidence_output.evidence_list) == 0:
@@ -484,7 +173,6 @@ def evidence_insufficiency_reason_code(
     risk_assessment: RiskAssessment | None = None,
     evidence_limited: bool | None = None,
 ) -> str | None:
-    """Stable reason code when :func:`evidence_blocks_high_impact_actions` is true."""
     if not evidence_blocks_high_impact_actions(
         evidence_output=evidence_output,
         risk_assessment=risk_assessment,
@@ -508,11 +196,8 @@ def resolve_candidate_action_level(
     *,
     resolve_tool_level: Callable[[str], ActionLevel] | None = None,
 ) -> ActionLevel:
-    """Resolve action level for a candidate (tool catalog, else conservative L2)."""
     if resolve_tool_level is not None:
         return resolve_tool_level(candidate.tool_name)
-    # Unknown tools without a resolver are treated as high-impact so the
-    # evidence gate fails closed rather than admitting uncatalogued L2+.
     return ActionLevel.L2
 
 
@@ -527,11 +212,6 @@ def apply_evidence_sufficiency_gate(
     resolve_tool_level: Callable[[str], ActionLevel] | None = None,
     fallback_safe_candidates: list[_CandidateT] | None = None,
 ) -> tuple[list[_CandidateT], ResponsePlanGeneratedBy, str]:
-    """Strip L2+ actions when evidence is insufficient (ISSUE-248).
-
-    Priority: runs as a hard plan-quality constraint. Callers should skip
-    containment encouragement when this gate applies (see ResponseAgent).
-    """
     if disposition_only:
         return candidates, generated_by, strategy
     if not evidence_blocks_high_impact_actions(
@@ -544,7 +224,8 @@ def apply_evidence_sufficiency_gate(
     kept = [
         item
         for item in candidates
-        if _action_level_rank(
+        if item.tool_name not in _HELD_WHEN_EVIDENCE_THIN
+        and _action_level_rank(
             resolve_candidate_action_level(item, resolve_tool_level=resolve_tool_level)
         )
         <= max_rank
@@ -555,7 +236,8 @@ def apply_evidence_sufficiency_gate(
         kept = [
             item
             for item in fallback_safe_candidates
-            if _action_level_rank(
+            if item.tool_name not in _HELD_WHEN_EVIDENCE_THIN
+            and _action_level_rank(
                 resolve_candidate_action_level(item, resolve_tool_level=resolve_tool_level)
             )
             <= max_rank
@@ -577,8 +259,14 @@ def apply_evidence_sufficiency_gate(
     return kept, generated_by, strategy
 
 
-def _containment_candidates(candidates: list[_CandidateT]) -> list[_CandidateT]:
-    return [item for item in candidates if item.tool_name in CONTAINMENT_TOOLS]
+def _severity_rank(severity: Severity) -> int:
+    order = {
+        Severity.LOW: 0,
+        Severity.MEDIUM: 1,
+        Severity.HIGH: 2,
+        Severity.CRITICAL: 3,
+    }
+    return order.get(severity, 0)
 
 
 def requires_threat_aligned_containment(
@@ -590,12 +278,6 @@ def requires_threat_aligned_containment(
     disposition_only: bool,
     evidence_output: EvidenceOutput | None = None,
 ) -> bool:
-    """High-confidence investigations with known entities need grounded containment.
-
-    Evidence sufficiency (ISSUE-248) has priority: when collection failed or
-    zero-evidence ``evidence_limited``, do **not** encourage containment even
-    if severity / risk_score floors would otherwise trigger this gate.
-    """
     if disposition_only:
         return False
     if evidence_blocks_high_impact_actions(
@@ -618,7 +300,6 @@ def requires_threat_aligned_containment(
             verdict = None
     if verdict is FinalVerdict.FALSE_POSITIVE:
         return False
-
     if verdict is FinalVerdict.CONFIRMED_THREAT:
         return True
     if _severity_rank(severity) >= _severity_rank(Severity.HIGH):
@@ -629,44 +310,7 @@ def requires_threat_aligned_containment(
 def deduplicate_identity_containment(
     candidates: list[_CandidateT],
 ) -> tuple[list[_CandidateT], bool]:
-    """Collapse redundant identity tools on the same account target (ISSUE-359).
-
-    Per account, keeps the highest-priority identity tool only:
-    ``disable_account`` > ``force_logout`` > ``reset_password`` > ``revoke_token``.
-    Does not cap ``isolate_host`` count or total plan size.
-    """
-    if not candidates:
-        return candidates, False
-
-    identity_by_account: dict[str, list[tuple[int, _CandidateT]]] = {}
-    for index, item in enumerate(candidates):
-        if item.tool_name not in IDENTITY_CONTAINMENT_TOOLS:
-            continue
-        account = _normalized_token(_candidate_target(item))
-        if not account:
-            continue
-        identity_by_account.setdefault(account, []).append((index, item))
-
-    if not identity_by_account:
-        return candidates, False
-
-    drop_indices: set[int] = set()
-    for entries in identity_by_account.values():
-        if len(entries) <= 1:
-            continue
-        ranked = sorted(
-            entries,
-            key=lambda pair: (
-                _IDENTITY_CONTAINMENT_PRIORITY.get(pair[1].tool_name, 99),
-                pair[0],
-            ),
-        )
-        for index, _ in ranked[1:]:
-            drop_indices.add(index)
-
-    if not drop_indices:
-        return candidates, False
-    return [item for index, item in enumerate(candidates) if index not in drop_indices], True
+    return candidates, False
 
 
 def apply_identity_containment_dedup_gate(
@@ -676,17 +320,7 @@ def apply_identity_containment_dedup_gate(
     strategy: str,
     disposition_only: bool,
 ) -> tuple[list[_CandidateT], ResponsePlanGeneratedBy, str]:
-    """Drop redundant identity containment tools on the same account (ISSUE-359)."""
-    if disposition_only:
-        return candidates, generated_by, strategy
-    deduped, removed = deduplicate_identity_containment(candidates)
-    if not removed:
-        return candidates, generated_by, strategy
-    note = "identity_containment_dedup: redundant account identity tools collapsed"
-    strategy = f"{strategy}; {note}" if strategy else note
-    if generated_by is ResponsePlanGeneratedBy.LLM:
-        generated_by = ResponsePlanGeneratedBy.TEMPLATE
-    return deduped, generated_by, strategy
+    return candidates, generated_by, strategy
 
 
 def apply_containment_quality_gate(
@@ -703,12 +337,6 @@ def apply_containment_quality_gate(
     evidence_output: EvidenceOutput | None = None,
     event_type: EventType | None = None,
 ) -> tuple[list[_CandidateT], ResponsePlanGeneratedBy, str]:
-    """Ensure high-confidence plans include grounded containment *and* EntitySet coverage.
-
-    ISSUE-198: ticket-only after PolicyFilter still falls back to rule containment.
-    ISSUE-328: a plan that already has *some* containment is still merged until
-    every EntitySet account/host/external-dest IP is covered by the matching tool.
-    """
     if not requires_threat_aligned_containment(
         severity=severity,
         risk_assessment=risk_assessment,
@@ -719,74 +347,19 @@ def apply_containment_quality_gate(
     ):
         return candidates, generated_by, strategy
 
-    had_containment = bool(_containment_candidates(candidates))
-    if not had_containment:
-        rule_containment = _containment_candidates(rule_fallback_candidates)
-        if rule_containment:
-            rule_non_containment = [
-                item
-                for item in rule_fallback_candidates
-                if item.tool_name in _NON_CONTAINMENT_TOOLS
-            ]
-            rule_tool_names = {item.tool_name for item in rule_fallback_candidates}
-            preserved_notify = [
-                item
-                for item in candidates
-                if item.tool_name in _NON_CONTAINMENT_TOOLS
-                and item.tool_name not in rule_tool_names
-            ]
-            candidates = [*rule_containment, *rule_non_containment, *preserved_notify]
-            note = "containment_quality_gate: rule fallback after ungrounded LLM filter"
-            if generated_by is ResponsePlanGeneratedBy.LLM:
-                generated_by = ResponsePlanGeneratedBy.TEMPLATE
-            strategy = f"{strategy}; {note}" if strategy else note
-
-    candidates, coverage_added, coverage_incomplete = _merge_entity_coverage(
-        candidates,
-        rule_fallback_candidates=rule_fallback_candidates,
-        entities=entities,
-        event_type=event_type,
-    )
-    if coverage_added:
-        note = "containment_quality_gate: entity_coverage_merge"
+    if not candidates and rule_fallback_candidates:
+        note = "containment_quality_gate: rule fallback applied"
         strategy = f"{strategy}; {note}" if strategy else note
-        if not had_containment and generated_by is ResponsePlanGeneratedBy.LLM:
-            generated_by = ResponsePlanGeneratedBy.TEMPLATE
-    if coverage_incomplete:
-        note = "containment_quality_gate: entity_coverage_incomplete"
-        strategy = f"{strategy}; {note}" if strategy else note
-    strategy = _reconcile_strategy_after_coverage_merge(
-        strategy,
-        candidates,
-        entities=entities,
-        force_note=coverage_added,
-    )
-
-    if not _containment_candidates(candidates):
-        note = "containment_quality_gate_unsatisfied: no grounded containment after PolicyFilter"
-        if generated_by is ResponsePlanGeneratedBy.LLM:
-            generated_by = ResponsePlanGeneratedBy.TEMPLATE
-        strategy = f"{strategy}; {note}" if strategy else note
-        return candidates, generated_by, strategy
+        return list(rule_fallback_candidates), ResponsePlanGeneratedBy.TEMPLATE, strategy
     return candidates, generated_by, strategy
-
-
-def _severity_rank(severity: Severity) -> int:
-    order = {
-        Severity.LOW: 0,
-        Severity.MEDIUM: 1,
-        Severity.HIGH: 2,
-        Severity.CRITICAL: 3,
-    }
-    return order.get(severity, 0)
 
 
 __all__ = [
     "CONTAINMENT_TOOLS",
+    "EntityCoverageNeed",
     "IDENTITY_CONTAINMENT_TOOLS",
     "MAX_ACTION_LEVEL_WHEN_EVIDENCE_INSUFFICIENT",
     "RISK_CONTAINMENT_THRESHOLD",
-    "EntityCoverageNeed",
     "apply_containment_quality_gate",
     "apply_evidence_sufficiency_gate",
     "apply_identity_containment_dedup_gate",

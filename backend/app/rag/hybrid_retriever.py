@@ -9,13 +9,29 @@ from app.core.embedding.base import EmbeddingError
 from app.core.embedding.service import EmbeddingService
 from app.models.knowledge import RetrievedChunk
 from app.rag.context import RetrievalContext
-from app.rag.event_type_filter import storage_event_type_equals
+from app.rag.event_type_filter import document_matches_event_type, storage_event_type_equals
 from app.rag.keyword_aliases import keyword_queries_for_kb
 from app.services.knowledge_store import KnowledgeStore
 
 logger = logging.getLogger(__name__)
 
 _FP_FETCH_K_FLOOR = 16
+_POST_FILTER_KBS = frozenset({"attack_kb", "history_case_kb"})
+
+
+def _keep_typed_hits(kb_name: str, hits: list[RetrievedChunk], event_type: object) -> list[RetrievedChunk]:
+    if kb_name not in _POST_FILTER_KBS or event_type is None:
+        return hits
+    return [
+        hit
+        for hit in hits
+        if document_matches_event_type(
+            kb_name=kb_name,
+            content=hit.content,
+            metadata=hit.metadata if isinstance(hit.metadata, dict) else {},
+            target_event_type=event_type,  # type: ignore[arg-type]
+        )
+    ]
 
 
 def fetch_k_for_kb(
@@ -103,7 +119,7 @@ class HybridRetriever:
                         self.vector_unavailable = True
                         return []
                     try:
-                        return await self._store.vector_search(
+                        hits = await self._store.vector_search(
                             kb,
                             vec,
                             top_k=fetch_k,
@@ -113,6 +129,7 @@ class HybridRetriever:
                             typed_filters=typed_filters,
                             event_type_equals=storage_event_type_equals(kb, context.event_type),
                         )
+                        return _keep_typed_hits(kb, hits, context.event_type)
                     except Exception as exc:
                         logger.warning(
                             "vector search failed kb=%s tenant=%s: %s",
@@ -132,7 +149,7 @@ class HybridRetriever:
                         context.storage_filters_for_kb(kb)
                     )
                     try:
-                        return await self._store.keyword_search(
+                        hits = await self._store.keyword_search(
                             kb,
                             keyword_query,
                             top_k=fetch_k,
@@ -142,6 +159,7 @@ class HybridRetriever:
                             typed_filters=typed_filters,
                             event_type_equals=storage_event_type_equals(kb, context.event_type),
                         )
+                        return _keep_typed_hits(kb, hits, context.event_type)
                     except Exception as exc:
                         logger.warning(
                             "keyword search failed kb=%s tenant=%s: %s",

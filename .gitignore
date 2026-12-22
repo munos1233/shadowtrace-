@@ -40,10 +40,25 @@ frontend/playwright-report/
 
 # Local / temp
 tmp/
+data/ohos_probe_state.json
 .worktrees/
-# Contest deliverables kept only on this machine
-本地存档/
 artifacts/sangfor-first-contact/
 *.local
 .env.local
 .github_token
+
+# 发行依赖的静态资源逐项放行。设备状态、证据、评测输出仍不进入源码。
+!/data/
+/data/**
+!/data/knowledge/
+!/data/knowledge/attack_techniques.json
+!/data/knowledge/fp_cases.json
+!/data/knowledge/history_cases.json
+!/data/knowledge/playbooks.json
+!/data/knowledge/policy_controls.json
+!/data/knowledge/stix/
+!/data/knowledge/stix/attack_enterprise_v15_1.bundle.json
+!/data/governance/
+!/data/governance/detection_governance_policy_v1.json
+!/data/organization/
+!/data/organization/change_windows.json

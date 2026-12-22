@@ -1,8 +1,9 @@
 """Triage vs risk scoring consistency checks (ISSUE-200 / ISSUE-330).
 
-When triage classifies weakly (OTHER / no-threat narrative) but downstream
+When triage is degraded or its summary says there is no threat, but downstream
 risk scoring reaches confirmed-threat territory, operators need an auditable
-signal without auto-downgrading the verdict (anti-miss).
+signal without auto-downgrading the verdict (anti-miss). Probe categories
+A1–A9 and B1 are real classifications; there is no OTHER type.
 
 ISSUE-330: outward-facing severity (reports, audit scorecards, UI) must use
 ``risk_assessment.severity`` as the authoritative source.  Triage severity may
@@ -32,8 +33,8 @@ _WEAK_TRIAGE_SUMMARY_PHRASES: tuple[str, ...] = (
 )
 
 INCONSISTENCY_DISCLOSURE_HEADER = (
-    "分类与评分不一致：分诊阶段未识别明确威胁模式或事件类型为 OTHER，"
-    "但风险评分达到确认威胁阈值；请结合证据链人工复核，勿仅依据分诊摘要结案。"
+    "分类与评分不一致：分诊降级，或摘要未识别明确威胁，"
+    "但风险评分达到确认威胁阈值；请结合探针事件类型和证据链人工复核，勿仅依据分诊摘要结案。"
 )
 
 _TRIAGE_DECISION_SUMMARY_PREFIX_RE = re.compile(
@@ -44,8 +45,15 @@ _TRIAGE_DECISION_SUMMARY_PREFIX_RE = re.compile(
 
 
 def triage_has_weak_classification_signal(triage: TriageResult) -> bool:
-    """Return True when triage output signals low-confidence / no-pattern classification."""
-    if triage.event_type is EventType.OTHER:
+    """Return True when triage was synthesized or its summary denies a threat.
+
+    A stored probe category (A1–A9, B1) is a classification. It is weak when
+    the triage result is marked degraded, or when the summary uses a no-threat
+    phrase. An empty summary on a concrete probe type is not treated as OTHER.
+    """
+    if triage.degraded:
+        return True
+    if triage.event_type not in set(EventType):
         return True
     summary = (triage.decision_summary or triage.reasoning or "").strip().lower()
     if not summary:

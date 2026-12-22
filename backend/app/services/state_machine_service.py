@@ -159,6 +159,8 @@ async def _build_authoritative_context(
     event_id: str,
     row: orm.SecurityEvent,
     caller_context: TransitionContext | None,
+    *,
+    local_probe_close: bool = False,
 ) -> TransitionContext:
     """Rebuild trusted transition gates from PostgreSQL.
 
@@ -228,6 +230,7 @@ async def _build_authoritative_context(
         event_id,
         current_revision=current_revision,
         disposition_policy=DispositionPolicy(row.disposition_policy),
+        skip_vendor_terminal=local_probe_close,
     )
 
     # Derive disposition_is_mock from active config (ISSUE-227 CLOSED gate).
@@ -244,6 +247,7 @@ async def _build_authoritative_context(
         response_actions_are_disposition_only=response_actions_are_disposition_only,
         has_entity_side_effect_actions=has_entity_side_effect_actions,
         report_exists=report_exists,
+        local_probe_close=local_probe_close,
         force_close=False,
         applicable_required_actions=applicable_required_actions,
         terminal_event_writeback=terminal_event_writeback,
@@ -468,8 +472,11 @@ class StateMachineService:
                 current = EventStatus(row.status)
 
                 # 2. Build authoritative TransitionContext from DB state.
+                reference = row.creation_source_ref or {}
+                native_probe = reference.get("source_product") in ("ohos_edr_probe", "ohos_probe")
+                local_close = target is EventStatus.CLOSED and native_probe and op.startswith("principal:")
                 authoritative_ctx = await _build_authoritative_context(
-                    session, event_id, row, context
+                    session, event_id, row, context, local_probe_close=local_close,
                 )
 
                 # 3. Validate the edge.

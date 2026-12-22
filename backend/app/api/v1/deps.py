@@ -267,8 +267,11 @@ async def get_approval_engine() -> Any:
         from app.services.approval_engine import ApprovalEngine
 
         state_machine = await get_state_machine()
+        from app.adapters.ohos_probe.adapter import probe_capability_manifest
+
         _approval_engine = ApprovalEngine(
             _get_session_factory(),
+            capability_manifest=probe_capability_manifest(),
             event_bus=_get_event_bus(),
             state_machine=state_machine,
             context_store=_get_context_store(),
@@ -599,16 +602,21 @@ async def _build_production_investigation_graph(
     from app.orchestration.workflow_graph import build_investigation_graph
 
     stack = await _get_investigation_stack()
+    settings = get_settings()
+    # P0-03: fail closed with a named ConfigurationError (not a raw KeyError)
+    # when any investigation DI is missing, so production miswiring is explicit.
+    for _key in (
+        "wm", "llm_client", "budget_service", "output_guard", "trace_service",
+        "event_service", "session_factory", "memory", "tool_executor",
+        "triage", "evidence", "risk", "report", "rag", "graph_agent",
+        "state_machine", "degraded_flags", "context_store",
+    ):
+        _require_stack_dep(stack, _key, _key)
     wm = stack["wm"]
     event_bus = _get_event_bus()
     memory_agent = _require_stack_dep(stack, "memory", "memory_agent")
-    from app.adapters.sangfor.capability_manifest import response_agent_overrides_for_kind
+    from app.adapters.ohos_probe.adapter import probe_capability_manifest
 
-    settings = get_settings()
-    live_overrides = response_agent_overrides_for_kind(
-        settings.disposition_adapter_kind,
-        settings,
-    )
     response_agent = ResponseAgent(
         llm_client=stack["llm_client"],
         working_memory=wm.for_writer("ResponseAgent"),
@@ -620,7 +628,7 @@ async def _build_production_investigation_graph(
         session_factory=stack["session_factory"],
         playbook_kb_service=stack.get("playbook_kb_service"),
         playbook_release_service=stack.get("playbook_release_service"),
-        **live_overrides,
+        capability_manifest=probe_capability_manifest(),
     )
     verify_agent = VerifyAgent(
         tool_executor=stack["tool_executor"],
@@ -892,13 +900,6 @@ async def _build_investigation_agents() -> dict[str, Any]:
     from app.tools.executor import NullAuditService, get_tool_executor
 
     settings = get_settings()
-    # FastAPI and Celery run in separate processes.  Register supported live
-    # query Providers here as well as in the API lifespan so worker-driven
-    # investigations receive the same ToolRegistry wiring.
-    from app.adapters.factory import ensure_sangfor_live_query_adapters_registered
-    from app.tools.registry import tool_registry
-
-    await ensure_sangfor_live_query_adapters_registered(settings, tool_registry)
     event_service = await get_event_service()
     state_machine = await get_state_machine()
     wm = await _get_wm()

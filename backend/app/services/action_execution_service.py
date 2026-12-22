@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,7 +17,6 @@ from app.core.config import get_settings, is_mock_tool_mode
 from app.core.errors import EventNotFoundError, InvalidStateTransitionError, ValidationError
 from app.core.event_bus import EventBus
 from app.db import models as orm
-from app.db.orm.approval import ApprovalRecordORM
 from app.models.action import TERMINAL_DISPOSITION_TOOL, Action
 from app.models.disposition import SourceObjectLocator
 from app.models.enums import (
@@ -80,7 +79,10 @@ async def _has_active_outbox(session: AsyncSession, action_id: str) -> bool:
         .select_from(orm.DispositionOutbox)
         .where(
             orm.DispositionOutbox.action_id == action_id,
-            orm.DispositionOutbox.delivery_status.in_(tuple(_ACTIVE_OUTBOX_DELIVERY)),
+            or_(
+                orm.DispositionOutbox.delivery_status.in_(tuple(_ACTIVE_OUTBOX_DELIVERY)),
+                orm.DispositionOutbox.probe_dispatch_state.in_(("queued", "in_flight", "unknown")),
+            ),
         )
     )
     return bool(count)
@@ -754,7 +756,19 @@ class ActionExecutionService:
                         details={"action_id": action_id},
                     )
                 action = _action_from_row(row)
-                approval_detail = await self._latest_approval_detail(session, action.action_id)
+                from app.adapters.ohos_probe.approval_scope import latest_approval
+                from app.core.probe_access import PROBE_PRODUCTS, probe_action_digest, probe_dispatch_allowed
+
+                approval = await latest_approval(session, row)
+                approval_detail = approval.detail if approval and approval.decided_at else None
+                source = action.disposition_source_ref
+                if source and source.source_product in PROBE_PRODUCTS and (
+                    not approval_detail or not await probe_dispatch_allowed(
+                        session, row.event_id, action_id, row.plan_revision, source.connector_id,
+                        row.disposition_source_ref, action_digest=probe_action_digest(row),
+                        approval_id=approval.approval_id)
+                ):
+                    raise ValidationError("probe approval no longer valid", details={"action_id":action_id})
                 validate_approval_binding(action, approval_detail)
                 if action.status is not ActionStatus.APPROVED:
                     raise InvalidStateTransitionError(
@@ -872,22 +886,6 @@ class ActionExecutionService:
                 select(func.max(orm.Action.plan_revision)).where(orm.Action.event_id == event_id)
             )
         return int(value or 1)
-
-    async def _latest_approval_detail(
-        self,
-        session: AsyncSession,
-        action_id: str,
-    ) -> dict[str, Any] | None:
-        row = await session.scalar(
-            select(ApprovalRecordORM.detail)
-            .where(
-                ApprovalRecordORM.action_id == action_id,
-                ApprovalRecordORM.decided_at.is_not(None),
-            )
-            .order_by(ApprovalRecordORM.decided_at.desc())
-            .limit(1)
-        )
-        return row if isinstance(row, dict) else None
 
     async def _validate_claim_preconditions(
         self,

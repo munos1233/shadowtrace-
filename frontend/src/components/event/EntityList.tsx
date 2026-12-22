@@ -14,18 +14,34 @@ const ENTITY_GROUPS: {
   { key: "files", label: "文件", color: "gold" },
 ];
 
+function attrText(entity: EntityItem, key: string): string {
+  const value = entity.attributes?.[key];
+  if (value == null || value === "") return "";
+  return String(value);
+}
+
 function entityName(entity: EntityItem): string {
   switch (entity.entity_type) {
     case "account":
       return entity.username || entity.display_name || entity.entity_id;
-    case "host":
-      return entity.hostname || entity.ip || entity.entity_id;
+    case "host": {
+      const name = entity.hostname || entity.ip || entity.entity_id;
+      const deviceId = attrText(entity, "device_id");
+      return deviceId && deviceId !== name ? `${name} · ${deviceId}` : name;
+    }
     case "ip":
       return entity.address || entity.entity_id;
     case "domain":
       return entity.fqdn || entity.entity_id;
-    case "process":
-      return entity.name || entity.command_line || entity.entity_id;
+    case "process": {
+      const parts = [entity.name || entity.command_line || entity.entity_id];
+      if (entity.pid != null) parts.push(`pid ${entity.pid}`);
+      const uid = attrText(entity, "uid");
+      if (uid) parts.push(`uid ${uid}`);
+      const bundle = attrText(entity, "bundle_name");
+      if (bundle) parts.push(bundle);
+      return parts.join(" · ");
+    }
     case "file":
       return entity.path || entity.name || entity.hash || entity.entity_id;
   }

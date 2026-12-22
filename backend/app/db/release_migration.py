@@ -1,0 +1,79 @@
+"""发行库仅升级到随镜像审核的唯一迁移头。预检不读取站点配置或连接数据库。"""
+
+import argparse
+import re
+import warnings
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import Connection, text
+
+
+def release_target(config: Config) -> str:
+    script = ScriptDirectory.from_config(config)
+    pin = (Path(script.dir) / "release-head").read_text().strip()
+    if not re.fullmatch(r"[0-9]{4}_[a-z0-9_]{1,59}", pin):
+        raise ValueError("发行迁移目标格式无效")
+    # 重复的 revision 可能被 Alembic 以警告形式覆盖。此时也必须拒绝发行。
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        heads = script.get_heads()
+        if heads != [pin] or len(script.get_bases()) != 1:
+            raise ValueError(f"迁移图与发行目标不一致，预期 {pin}，实际 {heads}")
+        # 完整解析祖先，拒绝断链或游离的迁移。
+        list(script.walk_revisions())
+    return pin
+
+
+def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -> None:
+    if heads != (target,):
+        raise ValueError(f"数据库版本不一致，预期 {target}，实际 {heads}")
+    # 已盖章的旧库也要读回关键结构，防止只改版本号就被视作成功。
+    connection.execute(
+        text("""
+        SELECT identity_scope, risk_score, risk_level, risk_reasons, baseline_state
+        FROM cross_domain_incident LIMIT 0
+    """)
+    )
+    connection.execute(
+        text("""
+        SELECT source_tenant_id, incident_id, publication_version, revision, actor, owner,
+               operation, state, reason, created_at FROM incident_work_log LIMIT 0
+    """)
+    )
+    for name in (
+        "ix_audit_session_window",
+        "ix_audit_read_history",
+        "ix_audit_health_observed_at",
+        "ix_audit_health_ingested_at",
+    ):
+        if not connection.scalar(
+            text("""
+            SELECT indisvalid AND indisready FROM pg_index
+            WHERE indrelid = 'behavior_observation'::regclass AND indexrelid = to_regclass(:idx)
+        """),
+            {"idx": name},
+        ):
+            raise ValueError(f"历史关联索引缺失或无效 {name}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="仅核对发行目标和迁移图")
+    mode.add_argument("--upgrade", action="store_true", help="升级并在提交前读回版本和关键结构")
+    args = parser.parse_args()
+    cfg = Config("alembic.ini")
+    target = release_target(cfg)
+    if args.upgrade:
+        cfg.attributes["release_target"] = target
+        command.upgrade(cfg, target)
+        if not cfg.attributes.get("release_verified"):
+            raise RuntimeError("迁移环境未完成发行读回")
+    print(target)
+
+
+if __name__ == "__main__":
+    main()

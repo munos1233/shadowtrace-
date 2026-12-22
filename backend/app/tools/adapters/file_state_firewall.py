@@ -10,31 +10,46 @@ import os
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
 import orjson
 from pydantic import ValidationError
 
-from app.models.enums import CapabilityState, DispositionIntentKind, TargetExecutionStatus
+from app.models.enums import (
+    ActionCategory,
+    ActionLevel,
+    CapabilityState,
+    DispositionIntentKind,
+    ExecutionOwner,
+    TargetExecutionStatus,
+    ToolCategory,
+)
 from app.models.execution import TargetExecutionResult
 from app.models.ids import new_call_id
 from app.models.tool_meta import (
     CapabilityBindingEntry,
     CapabilityManifest,
     ExecutionChannel,
+    RoutingKind,
+    SideEffectLevel,
+    ToolMeta,
     ToolResult,
     ToolResultStatus,
 )
 from app.tools.adapters.base import AdapterConfig, BaseToolAdapter
-from app.tools.inputs import BlockIpInput
-from app.tools.specs import baseline_tool_index
+from app.tools.inputs import TargetInput
 
 _STATE_VERSION = 1
 
 
 def _canonical_bytes(value: Any) -> bytes:
     return orjson.dumps(value, option=orjson.OPT_SORT_KEYS)
+
+
+class BlockIpInput(TargetInput):
+    target: str
+    target_type: Literal["ip"] = "ip"
 
 
 class FileStateFirewallAdapter(BaseToolAdapter):
@@ -45,7 +60,23 @@ class FileStateFirewallAdapter(BaseToolAdapter):
     """
 
     name = "file_state_firewall"
-    tool_meta = baseline_tool_index()["block_ip"].model_copy(deep=True)
+    # 模拟写入只属于此适配器，不能进入 OH 探针的默认工具和能力清单。
+    tool_meta = ToolMeta(
+        tool_name="block_ip",
+        tool_category=ToolCategory.RESPONSE,
+        action_category=ActionCategory.RESPONSE,
+        routing_kind=RoutingKind.OWNER_ROUTED,
+        supported_execution_owners=[ExecutionOwner.DIRECT_TOOL],
+        required_disposition_intent_by_owner={
+            ExecutionOwner.DIRECT_TOOL: DispositionIntentKind.EXECUTION_RESULT_RECORD,
+        },
+        required_capabilities=["entity_response"],
+        side_effect_level=SideEffectLevel.HIGH,
+        action_level=ActionLevel.L2,
+        target_types=["ip"],
+        input_schema=BlockIpInput.model_json_schema(),
+        output_schema={"$ref": "ActionExecutionJob"},
+    )
     simulated = True
 
     def __init__(self, config: AdapterConfig) -> None:

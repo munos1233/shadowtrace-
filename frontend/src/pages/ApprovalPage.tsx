@@ -2,163 +2,120 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Typography, Space, Empty, Spin, Alert, message } from "antd";
+import { Typography, Space, Empty, Spin, Alert, Button, Pagination, message } from "antd";
 import { CheckCircleOutlined } from "@ant-design/icons";
 import {
   useApprovalStore,
-  loadRevisionProgress,
-  revisionProgressKey,
   isActionTimedOut,
   type ApprovalDecisionBody,
-  type RevisionProgress,
 } from "../stores/approvalStore";
 import ApprovalCard from "../components/approval/ApprovalCard";
 import ApprovalActionModal from "../components/approval/ApprovalActionModal";
 import { ApiError } from "../services/apiClient";
 import { isApprovalUiDisabled } from "../config/auth";
 import { showResumeFeedback, isApprovalTransportTimeout } from "../utils/approvalFeedback";
-import type { Action } from "../types/action";
+import { APPROVAL_PAGE_SIZE, type PendingApproval } from "../services/approvalApi";
 
 const { Title, Text } = Typography;
 
 interface ModalState {
   open: boolean;
   actionId: string | null;
+  approvalId?: string | null;
   mode: "approve" | "reject";
 }
 
 export default function ApprovalPage() {
   const {
-    pendingApprovals,
-    eventPendingApprovals,
-    loading,
-    error,
-    eventLoading,
-    eventError,
+    globalQueue,
+    eventQueue,
+    eventScope,
     approvalDeadlines,
     loadPendingApprovals,
-    loadPendingApprovalsForEvent,
-    clearEventScope,
-    refreshEventIds,
+    setEventScope,
     approve,
     reject,
   } = useApprovalStore();
 
   const [modal, setModal] = useState<ModalState>({ open: false, actionId: null, mode: "approve" });
   const [submitting, setSubmitting] = useState(false);
-  const [revisionProgress, setRevisionProgress] = useState<Map<string, RevisionProgress>>(
-    new Map(),
-  );
   const [searchParams] = useSearchParams();
-  const eventFilter = searchParams.get("event_id");
+  const eventFilter = searchParams.get("event_id") || null;
   const approvalDisabled = isApprovalUiDisabled();
 
   useEffect(() => {
-    // Deep link: query the target event directly (it may be beyond the first
-    // 200 events of the global board) into the isolated scoped state. The
-    // global queue / polling keeps its own _eventIds and is never narrowed.
-    if (eventFilter) {
-      void loadPendingApprovalsForEvent(eventFilter);
-    } else {
-      void refreshEventIds().then((ids) => loadPendingApprovals(ids));
-    }
-    return () => clearEventScope();
-  }, [
-    clearEventScope,
-    eventFilter,
-    loadPendingApprovals,
-    loadPendingApprovalsForEvent,
-    refreshEventIds,
-  ]);
+    setEventScope(eventFilter);
+    void loadPendingApprovals();
+    return () => setEventScope(null);
+  }, [eventFilter, loadPendingApprovals, setEventScope]);
 
-  // ?event_id= deep link from the event-detail todo bar CTA (ISSUE-207):
-  // scoped state for the deep link, global queue otherwise.
-  const visibleApprovals = useMemo(() => {
-    if (!eventFilter) return pendingApprovals;
-    return eventPendingApprovals;
-  }, [eventFilter, eventPendingApprovals, pendingApprovals]);
-
-  // Scoped loading/error are isolated from the global poll's (ISSUE-207 review).
-  const activeLoading = eventFilter ? eventLoading : loading;
-  const activeError = eventFilter ? eventError : error;
-
-  useEffect(() => {
-    if (visibleApprovals.length === 0) {
-      setRevisionProgress(new Map());
-      return;
-    }
-    let cancelled = false;
-    void loadRevisionProgress(visibleApprovals).then((map) => {
-      if (!cancelled) setRevisionProgress(map);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [visibleApprovals]);
-
-  const groupedByEvent = useMemo(() => {
-    const groups = new Map<string, Action[]>();
-    for (const action of visibleApprovals) {
-      const list = groups.get(action.event_id) ?? [];
+  const queue = eventFilter ? eventQueue : globalQueue;
+  const groupedByRevision = useMemo(() => {
+    const groups = new Map<string, PendingApproval[]>();
+    for (const action of queue.items) {
+      const key = `${action.event_id}:${action.plan_revision}`;
+      const list = groups.get(key) ?? [];
       list.push(action);
-      groups.set(action.event_id, list);
+      groups.set(key, list);
     }
-    return [...groups.entries()].map(([eventId, actions]) => ({ eventId, actions }));
-  }, [visibleApprovals]);
+    return [...groups.entries()];
+  }, [queue.items]);
 
-  const handleApprove = (actionId: string) => {
-    setModal({ open: true, actionId, mode: "approve" });
+  if (eventScope !== eventFilter) return <Spin />;
+
+  const openDecision = (mode: ModalState["mode"]) => (actionId: string) => {
+    if (submitting || approvalDisabled) return;
+    const approvalId = queue.items.find((a) => a.action_id === actionId)?.approval_id;
+    setModal({ open: true, actionId, approvalId, mode });
   };
+  const handleApprove = openDecision("approve");
+  const handleReject = openDecision("reject");
 
-  const handleReject = (actionId: string) => {
-    setModal({ open: true, actionId, mode: "reject" });
-  };
-
+  const refresh = () => loadPendingApprovals({ silent: true, force: true });
   const handleConfirm = async (actionId: string, body: ApprovalDecisionBody) => {
     const mode = modal.mode;
-    const action = visibleApprovals.find((a) => a.action_id === actionId);
-    const eventId = action?.event_id;
-    const remainingBefore = eventId
-      ? visibleApprovals.filter((a) => a.event_id === eventId).length
-      : 0;
+    if (modal.approvalId) body = { ...body, approval_id: modal.approvalId };
+    const action = queue.items.find((a) => a.action_id === actionId);
+    if (approvalDisabled || submitting) return;
+    if (!action || action.approval_id !== modal.approvalId) {
+      handleCancel();
+      message.warning("审批轮次已变化，请重新确认。");
+      await refresh();
+      return;
+    }
     if (mode === "reject" && !body.comment?.trim()) {
       message.error("拒绝必须填写原因");
       throw new Error("reject comment required");
     }
-    setModal({ open: false, actionId: null, mode: "approve" });
-    setSubmitting(false);
+    setSubmitting(true);
     try {
       const result =
         mode === "approve" ? await approve(actionId, body) : await reject(actionId, body);
+      handleCancel();
       showResumeFeedback(actionId, mode, result);
-      if (eventId && remainingBefore > 1) {
+      if (action.revision_total - action.revision_decided > 1) {
         message.info("本事件仍有待审批动作，计划尚未全部决出。");
       }
     } catch (err: unknown) {
       if (err instanceof ApiError && err.error_code === "approval_decision_conflict") {
-        const refreshed = eventFilter
-          ? await loadPendingApprovalsForEvent(eventFilter, { silent: true })
-          : await refreshEventIds().then((ids) => loadPendingApprovals(ids, { silent: true }));
+        handleCancel();
+        const refreshed = await refresh();
         const messageText =
           refreshed === "ok"
             ? "该审批已由其他审批者处理，已刷新最新状态。"
-            : refreshed === "partial"
-              ? "该审批已由其他审批者处理，部分事件刷新失败，请手动刷新查看最新状态。"
-              : "该审批已由其他审批者处理，但刷新失败，请手动刷新查看最新状态。";
+            : "该审批已由其他审批者处理，但刷新失败，请手动刷新查看最新状态。";
         message.warning(messageText);
         return;
       }
       if (err instanceof ApiError && err.error_code === "forbidden") {
+        handleCancel();
         message.error("无审批权限（403）：需要 approver 角色，请联系管理员授权。");
         return;
       }
       if (isApprovalTransportTimeout(err)) {
+        handleCancel();
         message.warning("批准已提交，后台仍在执行。队列将刷新，请以刷新后的状态为准。");
-        if (eventFilter) {
-          await loadPendingApprovalsForEvent(eventFilter, { silent: true });
-        } else {
-          await refreshEventIds().then((ids) => loadPendingApprovals(ids, { silent: true }));
-        }
+        await refresh();
         return;
       }
       if (err instanceof ApiError) {
@@ -166,6 +123,9 @@ export default function ApprovalPage() {
       } else {
         message.error("审批操作失败");
       }
+      throw err; // Retain the comment for retry in ApprovalActionModal.
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -182,10 +142,13 @@ export default function ApprovalPage() {
 
       <Text type="secondary">
         需审批的处置动作。同一事件的审批计划需全部决出后方可进入执行。
-        {visibleApprovals.length > 0 && (
-          <span style={{ marginLeft: 16 }}>共 {visibleApprovals.length} 个待审批动作</span>
+        {queue.total > 0 && (
+          <span style={{ marginLeft: 16 }}>共 {queue.total} 个待审批动作</span>
         )}
       </Text>
+      <Button type="link" disabled={queue.loading} onClick={() => void loadPendingApprovals()}>
+        刷新
+      </Button>
 
       {eventFilter && (
         <Alert
@@ -198,11 +161,13 @@ export default function ApprovalPage() {
         />
       )}
 
-      {activeError && (
-        <Alert message={activeError} type="error" showIcon style={{ marginBottom: 16 }} closable />
+      {queue.error && (
+        <Alert message={queue.error} type="error" showIcon style={{ marginBottom: 16 }}
+          action={<Button size="small" onClick={() => void loadPendingApprovals()}>重试</Button>}
+        />
       )}
 
-      {visibleApprovals.length > 0 && approvalDisabled && (
+      {queue.items.length > 0 && approvalDisabled && (
         <Alert
           type="warning"
           showIcon
@@ -213,8 +178,8 @@ export default function ApprovalPage() {
         />
       )}
 
-      <Spin spinning={activeLoading}>
-        {visibleApprovals.length === 0 && !activeLoading ? (
+      <Spin spinning={queue.loading}>
+        {queue.items.length === 0 && !queue.loading && !queue.error ? (
           <Empty
             description={eventFilter ? "该事件暂无待审批动作" : "暂无待审批动作"}
             style={{ marginTop: 48 }}
@@ -224,12 +189,6 @@ export default function ApprovalPage() {
                 待审批动作的产生条件：对事件发起「分析并生成处置方案」调查，且计划中包含
                 L2+（或策略要求审批）的处置动作。仅「分析」调查不会产生待审批动作。
               </Typography.Paragraph>
-              {!eventFilter && (
-                <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
-                  全局队列会分页拉取事件列表（每页最多 200 条）；若事件总量超过约 1
-                  万条，更早的事件可能未纳入扫描，可从事件详情页进入审批。
-                </Typography.Paragraph>
-              )}
               <Link to="/events" data-testid="approval-empty-goto-events">
                 前往事件看板发起调查
               </Link>
@@ -237,30 +196,24 @@ export default function ApprovalPage() {
           </Empty>
         ) : (
           <Space direction="vertical" size="large" style={{ width: "100%", marginTop: 16 }}>
-            {groupedByEvent.map(({ eventId, actions }) => {
-              const sample = actions[0];
-              const rev = sample.plan_revision ?? 0;
-              const progress = revisionProgress.get(revisionProgressKey(eventId, rev));
+            {groupedByRevision.map(([key, actions]) => {
+              const { event_id, plan_revision, revision_decided, revision_total } = actions[0];
               return (
-                <Space key={eventId} direction="vertical" size="middle" style={{ width: "100%" }}>
+                <Space key={key} direction="vertical" size="middle" style={{ width: "100%" }}>
                   <Alert
                     type="info"
                     showIcon
-                    message={
-                      progress
-                        ? `事件 ${eventId} · revision ${rev} · 本 revision 已决出 ${progress.decided}/${progress.total}`
-                        : `事件 ${eventId} · revision ${rev}`
-                    }
+                    message={`事件 ${event_id} · revision ${plan_revision} · 本 revision 已决出 ${revision_decided}/${revision_total}`}
                     description="同一计划须全部审批完（含 deferred）后才进入执行。"
                   />
                   {actions.map((action) => (
                     <ApprovalCard
                       key={action.action_id}
                       action={action}
-                      deadline={approvalDeadlines[action.action_id]}
+                      deadline={action.deadline ?? approvalDeadlines[action.action_id]}
                       timedOut={isActionTimedOut(
                         action,
-                        approvalDeadlines[action.action_id],
+                        action.deadline ?? approvalDeadlines[action.action_id],
                       )}
                       onApprove={handleApprove}
                       onReject={handleReject}
@@ -273,6 +226,16 @@ export default function ApprovalPage() {
           </Space>
         )}
       </Spin>
+      <Pagination
+        hideOnSinglePage
+        showSizeChanger={false}
+        current={queue.page}
+        pageSize={APPROVAL_PAGE_SIZE}
+        total={queue.total}
+        disabled={queue.loading}
+        onChange={(page) => void loadPendingApprovals({ page })}
+        style={{ marginTop: 16 }}
+      />
 
       <ApprovalActionModal
         open={modal.open}

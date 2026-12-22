@@ -582,16 +582,13 @@ async def apply_soft_time_limit_outcome(
                     intent_error = intent_row.last_error
 
     if decision in {SoftTimeLimitDecision.TERMINAL, SoftTimeLimitDecision.RECONCILE_REQUIRED}:
-        try:
-            from app.orchestration.checkpointer import invalidate_event_checkpoint
-
-            await invalidate_event_checkpoint(event_id)
-        except Exception:
-            logger.warning(
-                "soft time limit checkpoint invalidation failed event=%s",
-                event_id,
-                exc_info=True,
-            )
+        # The event row is already FAILED. Resume refuses terminal statuses, so
+        # the graph checkpoint stays available for the failed investigation.
+        logger.info(
+            "soft time limit kept graph checkpoint event=%s decision=%s",
+            event_id,
+            decision.value if hasattr(decision, "value") else decision,
+        )
 
     if decision is SoftTimeLimitDecision.RECONCILE_REQUIRED and degraded_flags is not None:
         try:

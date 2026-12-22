@@ -1,0 +1,251 @@
+import { useEffect, useState } from "react";
+import { Alert, Button, Card, Col, Empty, List, Pagination, Row, Space, Tag, Typography } from "antd";
+import { DownOutlined, UpOutlined } from "@ant-design/icons";
+import {
+  listAlertGroups,
+  listGroupMembers,
+  type AlertGroupPage,
+  type BoardParams,
+  type GroupCategory,
+  type GroupMember,
+} from "../../services/alertGroupApi";
+import { NON_TRIGGERABLE_STATUSES } from "./constants";
+import SeverityTag from "./SeverityTag";
+import StatusBadge from "./StatusBadge";
+
+interface MemberProps {
+  params: BoardParams;
+  onDetail: (id: string) => void;
+  onInvestigate: (id: string) => void;
+  triggeringIds: Set<string>;
+}
+
+interface GroupListProps extends MemberProps {
+  category: GroupCategory;
+  refresh: number;
+  days: number;
+  onPageChange: (page: number, size: number) => void;
+}
+
+const stamp = (iso: string) => new Date(iso).toLocaleString("zh-CN", { hour12: false });
+
+const transitions: Record<string, string> = {
+  first_seen: "首次观察", changed: "设置变化", risk_enabled: "风险开启", risk_disabled: "风险关闭",
+};
+
+function SignalContext({ event }: { event: GroupMember }) {
+  if (event.parameter_key) {
+    const state = event.parameter_risk === "on" ? "开启" : event.parameter_risk === "off" ? "关闭" : "状态未知";
+    return <div style={{ overflowWrap: "anywhere" }}>
+      {event.parameter_batch != null && <Tag>通知批次 {event.parameter_batch}</Tag>}
+      {event.parameter_sequence != null && <Tag>顺序 {event.parameter_sequence}</Tag>}
+      <Typography.Text code>{event.parameter_key}</Typography.Text>
+      <span>{transitions[event.parameter_transition ?? ""] ?? "变化未知"} · {state} · 操作者未确认</span>
+    </div>;
+  }
+  if (!event.command_role) return null;
+  const role = { parent: "父进程", child: "子进程", single: "独立记录" }[event.command_role];
+  const basis = event.explicit_option == null ? "选项未知" : event.explicit_option ? "显式编码选项" : "编码或高熵参数";
+  const identity = event.command_generation?.split("/");
+  return <div>
+    <Tag>{role}</Tag>{basis} · 未确认载荷执行
+    {identity?.length === 3 && <div>PID {identity[0]} · 出生刻度 {identity[1]} · 执行代次 {identity[2]}</div>}
+  </div>;
+}
+
+function Members({
+  groupId, params, onDetail, onInvestigate, triggeringIds, telemetry,
+}: MemberProps & { groupId: string; telemetry: boolean }) {
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<{ items: GroupMember[]; total: number }>();
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const size = 5;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setFailed(false);
+    listGroupMembers(groupId, { ...params, page, page_size: size }, signal)
+      .then((res) => {
+        if (!signal.aborted) setData(res.data);
+      })
+      .catch(() => {
+        if (!signal.aborted) {
+          setData(undefined);
+          setFailed(true);
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [groupId, params, page]);
+
+  if (failed) return <Alert type="error" message="无法加载组内事件，请刷新重试" />;
+  return (
+    <Card size="small" style={{ marginTop: 12 }} title="组内原始事件">
+      <List
+        size="small"
+        rowKey="event_id"
+        dataSource={data?.items}
+        loading={loading}
+        locale={{ emptyText: "暂无可见事件" }}
+        renderItem={(event) => (
+          <List.Item style={{ flexWrap: "wrap", gap: 8 }}>
+            <div style={{ flex: "1 1 280px", minWidth: 0 }}>
+              {telemetry || !event.status ? (
+                <Typography.Text>{event.title}</Typography.Text>
+              ) : (
+                <Typography.Link onClick={() => onDetail(event.event_id)}>
+                  {event.title}
+                </Typography.Link>
+              )}
+              <SignalContext event={event} />
+              <Typography.Text type="secondary" style={{ display: "block" }}>
+                {event.event_id} · {stamp(event.seen_at)} · {event.occurrence_count} 次
+              </Typography.Text>
+            </div>
+            <Space wrap>
+              <SeverityTag severity={event.severity} />
+              {event.status ? <StatusBadge status={event.status} /> : <Typography.Text type="secondary">无案件状态</Typography.Text>}
+              {!telemetry && event.status && <>
+                <Button size="small" onClick={() => onDetail(event.event_id)}>详情</Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  aria-label={`触发研判 ${event.event_id}`}
+                  disabled={NON_TRIGGERABLE_STATUSES.includes(event.status)}
+                  loading={triggeringIds.has(event.event_id)}
+                  onClick={() => onInvestigate(event.event_id)}
+                >
+                  触发研判
+                </Button>
+              </>}
+            </Space>
+          </List.Item>
+        )}
+      />
+      <Pagination
+        size="small"
+        current={page}
+        pageSize={size}
+        total={data?.total ?? 0}
+        showSizeChanger={false}
+        hideOnSinglePage
+        responsive
+        onChange={(next) => { setData(undefined); setPage(next); }}
+      />
+    </Card>
+  );
+}
+
+export default function AlertGroupList({
+  params, category, refresh, days, onPageChange, ...actions
+}: GroupListProps) {
+  // Keep the exact same time cutoff for a group and every page of its members.
+  const [result, setResult] = useState<{ data: AlertGroupPage; query: BoardParams }>();
+  const [expanded, setExpanded] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const query = {
+      ...params,
+      start_time: days ? new Date(Date.now() - days * 86_400_000).toISOString() : undefined,
+    };
+    setLoading(true);
+    setFailed(false);
+    listAlertGroups(category, query, signal)
+      .then(({ data }) => {
+        if (!signal.aborted) setResult({ data, query });
+      })
+      .catch(() => {
+        if (!signal.aborted) {
+          setResult(undefined);
+          setFailed(true);
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [params, category, days, refresh]);
+
+  if (failed) return <Alert type="error" showIcon message="分组加载失败，请刷新重试" />;
+  const data = result?.data;
+  const label = category === "alerts" ? "安全告警" : "普通遥测";
+  return (
+    <Card size="small" style={{ overflowWrap: "anywhere" }}>
+      <Space wrap>
+        <Typography.Text strong>{label}{data && ` · ${data.total} 组`}</Typography.Text>
+        <Typography.Text type="secondary">
+          按设备、事件、规则和主体每 {(data?.bucket_seconds ?? 600) / 60} 分钟聚合，显示组内最高严重度。
+          次数包含探针端合并的重复上报。
+        </Typography.Text>
+      </Space>
+      <List
+        rowKey="group_id"
+        loading={loading}
+        dataSource={data?.items}
+        locale={{ emptyText: <Empty description={`当前筛选范围内暂无${label}`} /> }}
+        renderItem={(group) => {
+          const open = expanded === group.group_id;
+          return (
+            <List.Item style={{ display: "block" }}>
+              <Row align="middle" gutter={[12, 10]}>
+                <Col xs={24} lg={10}>
+                  <Space wrap size={4}>
+                    <SeverityTag severity={group.severity} />
+                    <Typography.Text strong>{group.event_name}</Typography.Text>
+                    {group.rule_id && <Tag color="geekblue" style={{ whiteSpace: "normal" }}>{group.rule_id}</Tag>}
+                  </Space>
+                  <div>{group.event_type} · {group.subject || "主体未知"}</div>
+                  <Typography.Text type="secondary">
+                    来源：{group.source_product || "未知"} · {group.tenant_id} / {group.device_id}
+                  </Typography.Text>
+                </Col>
+                <Col xs={24} sm={13} lg={8}>
+                  <div>首次：{stamp(group.first_seen)}</div>
+                  <div>最近：{stamp(group.last_seen)}</div>
+                </Col>
+                <Col xs={24} sm={11} lg={6}>
+                  <Space wrap>
+                    <Typography.Text strong>{group.occurrence_count} 次</Typography.Text>
+                    <Button
+                      size="small"
+                      aria-expanded={open}
+                      icon={open ? <UpOutlined /> : <DownOutlined />}
+                      onClick={() => setExpanded(open ? undefined : group.group_id)}
+                    >
+                      {open ? "收起" : "原始事件"}（{group.event_count}）
+                    </Button>
+                  </Space>
+                </Col>
+              </Row>
+              {open && result && (
+                <Members {...actions} telemetry={category === "telemetry"} groupId={group.group_id} params={result.query} />
+              )}
+            </List.Item>
+          );
+        }}
+      />
+      {data && data.total > 0 && (
+        <Pagination
+          responsive
+          style={{ marginTop: 12 }}
+          current={data.page}
+          pageSize={data.page_size}
+          total={data.total}
+          pageSizeOptions={[10, 20, 50, 100]}
+          showSizeChanger
+          onChange={onPageChange}
+        />
+      )}
+    </Card>
+  );
+}

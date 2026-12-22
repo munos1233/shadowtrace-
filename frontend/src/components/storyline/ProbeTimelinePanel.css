@@ -1,0 +1,81 @@
+.probe-observations {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.probe-observations,
+.probe-observations section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.probe-observations table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.probe-observations tbody tr {
+  border-top: 1px solid;
+}
+
+.probe-observations :is(td, th) {
+  padding: 10px 8px;
+  text-align: start;
+  vertical-align: top;
+}
+
+.probe-observations th:first-child {
+  width: 174px;
+}
+
+.probe-observations .ant-space,
+.probe-observations .ant-space-item,
+.probe-observations .ant-tree-node-content-wrapper {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.probe-observation-time {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  border-inline-start: 3px solid;
+  padding-inline-start: 10px;
+}
+
+.probe-observation-time strong {
+  display: block;
+}
+
+@container (max-width: 720px) {
+  .probe-observations thead {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .probe-observations :is(table, tbody, tr, td) {
+    display: block;
+  }
+
+  .probe-observations tbody tr {
+    padding: 8px;
+  }
+
+  .probe-observations td {
+    padding: 4px 0;
+  }
+
+  .probe-observation-time {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .probe-observation-time strong {
+    display: inline;
+  }
+}

@@ -156,7 +156,7 @@ function ApprovalCard({
           <Text>{action.execution_phase}</Text>
         </div>
         <div>
-          <Text type="secondary">XDR 来源对象：</Text>
+          <Text type="secondary">探针设备：</Text>
           <Text code>{formatDispositionPreview(action.disposition_source_ref)}</Text>
         </div>
         {isDeferred && (

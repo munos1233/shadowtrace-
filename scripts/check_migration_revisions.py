@@ -1,72 +1,85 @@
-"""Fail when Alembic revision ids exceed alembic_version.version_num width (ISSUE-214).
-
-Scans ``backend/migrations/versions/*.py`` and ensures every ``revision = "..."``
-string length is <= ``ALEMBIC_VERSION_NUM_WIDTH`` (must match
-``0032_alembic_version_widen.py``).
-
-CI and ``make check-migration-revisions`` invoke this script.
-"""
+"""只读解析发行输入中的 Alembic 字面量，CI 和冻结门禁都不导入待审核迁移。"""
 
 from __future__ import annotations
 
 import ast
 import sys
+from collections.abc import Iterable
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VERSIONS_DIR = REPO_ROOT / "backend" / "migrations" / "versions"
-
-# Must match backend/migrations/versions/0032_alembic_version_widen.py
+# 0032_alembic_version_widen 将版本列由 32 扩到 64。
 ALEMBIC_VERSION_NUM_WIDTH = 64
 
 
-def _revision_ids() -> list[tuple[str, Path, int]]:
-    rows: list[tuple[str, Path, int]] = []
-    for path in sorted(VERSIONS_DIR.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if not isinstance(node, ast.Assign):
-                continue
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Name)
-                    and target.id == "revision"
-                    and isinstance(node.value, ast.Constant)
-                    and isinstance(node.value.value, str)
-                ):
-                    revision = node.value.value
-                    rows.append((revision, path, len(revision)))
-    return rows
+def _revision(path: Path) -> tuple[str, tuple[str, ...]]:
+    fields = {}
+    for node in ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id in (
+                "revision",
+                "down_revision",
+            ):
+                if target.id in fields or node.value is None:
+                    raise ValueError(f"{path.name} 迁移字段重复或为空")
+                fields[target.id] = ast.literal_eval(node.value)
+    revision = fields.get("revision")
+    if (
+        not isinstance(revision, str)
+        or not 0 < len(revision) <= ALEMBIC_VERSION_NUM_WIDTH
+    ):
+        raise ValueError(f"{path.name} 缺少有效迁移编号或超出版本列宽度")
+    if "down_revision" not in fields:
+        raise ValueError(f"{path.name} 未声明父节点")
+    parent = fields["down_revision"]
+    parents = () if parent is None else (parent,) if isinstance(parent, str) else parent
+    if not isinstance(parents, tuple) or not all(
+        isinstance(p, str) and p for p in parents
+    ):
+        raise ValueError(f"{path.name} 父节点格式无效")
+    return revision, parents
 
 
-def main() -> int:
-    if not VERSIONS_DIR.is_dir():
-        print(f"Missing migrations directory: {VERSIONS_DIR}", file=sys.stderr)
-        return 1
-
-    violations: list[str] = []
-    for revision, path, length in _revision_ids():
-        if length > ALEMBIC_VERSION_NUM_WIDTH:
-            rel = path.relative_to(REPO_ROOT)
-            violations.append(
-                f"{rel}: revision {revision!r} is {length} chars "
-                f"(max {ALEMBIC_VERSION_NUM_WIDTH})"
-            )
-
-    if violations:
-        print(
-            "Alembic revision id length gate failed (ISSUE-214):\n"
-            + "\n".join(f"  - {line}" for line in violations),
-            file=sys.stderr,
+def check_revisions(root: Path, files: Iterable[str] | None = None) -> str:
+    folder = root / "backend/migrations"
+    target = (folder / "release-head").read_text().strip()
+    paths = (
+        (folder / "versions").glob("*.py")
+        if files is None
+        else (
+            root / name
+            for name in files
+            if Path(name).match("backend/migrations/versions/*.py")
         )
-        return 1
-
-    print(
-        f"Migration revision length gate passed "
-        f"(max width {ALEMBIC_VERSION_NUM_WIDTH})."
     )
-    return 0
+    graph = {}
+    for path in sorted(paths):
+        key, parents = _revision(path)
+        if key in graph:
+            raise ValueError(f"迁移编号重复 {key}")
+        graph[key] = parents
+    parents = {parent for refs in graph.values() for parent in refs}
+    if parents - graph.keys():
+        raise ValueError(f"迁移缺少父节点 {sorted(parents - graph.keys())}")
+    heads = graph.keys() - parents
+    if heads != {target} or sum(not refs for refs in graph.values()) != 1:
+        raise ValueError(
+            f"发行目标 {target} 与迁移图不一致，实际迁移头 {sorted(heads)}"
+        )
+    # 还要检查不影响主链头尾数量的孤立环。
+    list(TopologicalSorter(graph).static_order())
+    return target
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        print("Migration revision gate passed", check_revisions(REPO_ROOT))
+    except (OSError, SyntaxError, ValueError) as exc:
+        sys.exit(str(exc))

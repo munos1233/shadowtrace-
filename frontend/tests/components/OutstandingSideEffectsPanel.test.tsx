@@ -29,7 +29,7 @@ function makeProjection(
   return {
     event: {
       event_id: "evt-323",
-      event_type: "account_anomaly",
+      event_type: "A9_SYS_LOG",
       title: "Side effect gate",
       description: "test",
       status: "reporting",
@@ -46,10 +46,11 @@ function makeProjection(
         files: [],
       },
       creation_source_ref: {
-        source_id: "mock",
-        source_type: "xdr",
-        object_kind: "event",
-        object_id: "obj-323",
+        source_product: "xdr",
+        source_tenant_id: "tenant-test",
+        connector_id: "mock",
+        source_kind: "event",
+        source_object_id: "obj-323",
         source_status_raw: "OPEN",
       },
       source_reference_snapshots: [],

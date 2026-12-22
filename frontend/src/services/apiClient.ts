@@ -23,7 +23,7 @@ export class ApiError extends Error {
   error_code: string;
   details?: Record<string, unknown>;
 
-  constructor(payload: ApiErrorPayload) {
+  constructor(payload: ApiErrorPayload, readonly status?: number) {
     super(payload.error_message);
     this.name = "ApiError";
     this.error_code = payload.error_code;
@@ -41,7 +41,23 @@ export function showApiErrorToast(errorMessage: string): void {
   toastHandler(errorMessage);
 }
 
+// 多个接口同时断网时只合并提示，不合并请求或拒绝结果。固定窗口，持续断网仍会再次提示。
+const NETWORK_TOAST_WINDOW_MS = 2_000;
+const recentNetworkToasts = new Map<string, number>();
+
+function showNetworkToast(message: string) {
+  const now = Date.now();
+  for (const [key, shownAt] of recentNetworkToasts) {
+    if (now - shownAt >= NETWORK_TOAST_WINDOW_MS || now < shownAt) recentNetworkToasts.delete(key);
+  }
+  if (recentNetworkToasts.has(message)) return;
+  if (recentNetworkToasts.size >= 16) recentNetworkToasts.delete(recentNetworkToasts.keys().next().value!);
+  recentNetworkToasts.set(message, now);
+  showApiErrorToast(message === "Network Error" ? "网络连接失败，请检查网络或服务状态" : message);
+}
+
 export function setApiErrorToastHandler(handler: (errorMessage: string) => void): void {
+  recentNetworkToasts.clear();
   toastHandler = handler;
 }
 
@@ -63,15 +79,19 @@ apiClient.interceptors.request.use((config) => {
 apiClient.interceptors.response.use(
   (response) => response,
   (error: AxiosError<ApiErrorPayload>) => {
+    if (axios.isCancel(error) || error.code === "ERR_CANCELED" || error.name === "AbortError") {
+      // 保留原始取消异常，调用方仍可用 axios.isCancel 判断。
+      throw error;
+    }
     let apiError: ApiError;
-    if (error.response?.data) {
-      const { error_code, error_message, details } = error.response.data;
+    if (error.response) {
+      const { error_code, error_message, details } = error.response.data ?? {};
       apiError = new ApiError({
         error_code: error_code ?? "unknown_error",
         error_message: error_message ?? error.message,
         details,
-      });
-    } else if (error.code === "ECONNABORTED") {
+      }, error.response.status);
+    } else if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
       apiError = new ApiError({ error_code: "timeout", error_message: "Request timed out" });
     } else {
       apiError = new ApiError({
@@ -80,7 +100,11 @@ apiClient.interceptors.response.use(
       });
     }
     if (!error.config?.skipGlobalErrorToast) {
-      showApiErrorToast(apiError.message);
+      if (!error.response && (error.code === "ERR_NETWORK" || (!error.code && error.message === "Network Error"))) {
+        showNetworkToast(apiError.message);
+      } else {
+        showApiErrorToast(apiError.message);
+      }
     }
     throw apiError;
   },

@@ -12,8 +12,7 @@ from app.core.errors import ValidationError
 from app.detection.operators import default_operator_registry
 from app.detection.scoring.release import MOCK_ACCOUNT_MAD_RELEASE, MOCK_ACCOUNT_MAD_RELEASE_ID
 from app.detection.sequences.releases import (
-    GEO_SENSITIVE_SEQUENCE_V1,
-    IDENTITY_EXFIL_SEQUENCE_V1,
+    SEQUENCES,
     sequence_match_threshold,
 )
 from app.models.detection_rule import (
@@ -211,11 +210,7 @@ def compile_rule_definition(rule: DetectionRuleDefinition) -> DetectionRuleDefin
                 "event_sequence requires sequence_id in match_criteria",
                 details={"rule_id": rule.rule_id},
             )
-        known_sequences = {
-            IDENTITY_EXFIL_SEQUENCE_V1.sequence_id: IDENTITY_EXFIL_SEQUENCE_V1,
-            GEO_SENSITIVE_SEQUENCE_V1.sequence_id: GEO_SENSITIVE_SEQUENCE_V1,
-        }
-        release = known_sequences.get(sequence_id)
+        release = SEQUENCES.get(sequence_id)
         if release is None:
             raise ValidationError(
                 "unsupported sequence package",
@@ -374,9 +369,21 @@ def build_candidate_idempotency_key(
     cutoff_at: datetime,
     group_key: dict[str, str],
     ordered_observation_refs: list[dict[str, int | str]] | None = None,
+    detection_scope_id: str | None = None,
+    sequence_hash: str | None = None,
 ) -> str:
-    cutoff_iso = ensure_utc(cutoff_at).isoformat()
     group_material = "|".join(f"{key}={group_key[key]}" for key in sorted(group_key))
+    if ordered_observation_refs and sequence_hash and detection_scope_id:
+        # 同一序列命中不因水位或截止时间变化而变成新候选。
+        ref_material = "|".join(
+            f"{item['observation_id']}@{item['source_revision']}"
+            for item in ordered_observation_refs
+        )
+        return (
+            f"{source_tenant_id}|{detection_scope_id}|{rule_id}|v{rule_version}|"
+            f"{sequence_hash}|{group_material}|{ref_material}"
+        )
+    cutoff_iso = ensure_utc(cutoff_at).isoformat()
     base = (
         f"{source_tenant_id}:{package_id}:{rule_id}:v{rule_version}:{cutoff_iso}:{group_material}"
     )
@@ -412,6 +419,7 @@ def _candidate_identity_body(
     cutoff_at: datetime,
     group_key: dict[str, str],
     ordered_observation_refs: list[dict[str, int | str]] | None = None,
+    sequence_hash: str | None = None,
 ) -> dict[str, Any]:
     """Stable identity material — excludes mutable evidence except sequence refs."""
     body: dict[str, Any] = {
@@ -431,6 +439,9 @@ def _candidate_identity_body(
     }
     if ordered_observation_refs is not None:
         body["ordered_observation_refs"] = ordered_observation_refs
+        body["sequence_hash"] = sequence_hash or ""
+        # 截止时间不是序列身份。重放同一命中必须得到同一个候选。
+        body.pop("cutoff_at", None)
     return body
 
 
@@ -456,6 +467,7 @@ def build_candidate_detection(
         cutoff_at=cutoff_at,
         group_key=group_key,
         ordered_observation_refs=ordered_observation_refs,
+        sequence_hash=provenance.sequence_hash,
     )
     identity_hash = hashlib.sha256(_canonical_bytes(identity_body)).hexdigest()
     body = {
@@ -489,6 +501,8 @@ def build_candidate_detection(
             cutoff_at=cutoff_at,
             group_key=group_key,
             ordered_observation_refs=ordered_observation_refs,
+            detection_scope_id=detection_scope_id,
+            sequence_hash=provenance.sequence_hash,
         ),
     )
 

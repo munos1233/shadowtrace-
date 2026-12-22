@@ -9,7 +9,7 @@ function makeDetail(): EventDetailResponse {
   return {
     event: {
       event_id: "evt-331",
-      event_type: "account_anomaly",
+      event_type: "A9_SYS_LOG",
       title: "Writeback counts",
       description: "test",
       status: "reporting",
@@ -26,10 +26,11 @@ function makeDetail(): EventDetailResponse {
         files: [],
       },
       creation_source_ref: {
-        source_id: "mock",
-        source_type: "xdr",
-        object_kind: "event",
-        object_id: "obj-331",
+        source_product: "xdr",
+        source_tenant_id: "tenant-test",
+        connector_id: "mock",
+        source_kind: "event",
+        source_object_id: "obj-331",
         source_status_raw: "OPEN",
       },
       source_reference_snapshots: [],

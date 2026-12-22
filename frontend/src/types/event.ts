@@ -25,14 +25,15 @@ export type FinalVerdict =
   | "confirmed_threat";
 
 export type EventType =
-  | "account_anomaly"
-  | "host_compromise"
-  | "data_exfiltration"
-  | "insider_threat"
-  | "malicious_process"
-  | "suspicious_domain"
-  | "lateral_movement"
-  | "other";
+  | "A1_PROCESS"
+  | "A2_FILE"
+  | "A3_NETWORK"
+  | "A4_MEM_INJECT"
+  | "A5_PERSISTENCE"
+  | "A7_BASELINE"
+  | "A8_HAP_PERM"
+  | "A9_SYS_LOG"
+  | "B1_DSOFTBUS";
 
 export type ClassificationSource = "source" | "heuristic" | "llm_fallback" | "human";
 
@@ -174,11 +175,13 @@ export interface SideEffectConvergenceProjection {
 /* ------------------------------------------------------------------ */
 
 export interface EntitySourceReference {
-  source_id: string;
-  source_type: string;
-  object_kind: string;
-  object_id: string;
-  source_status_raw?: string;
+  source_product: string;
+  source_tenant_id?: string;
+  connector_id: string;
+  source_kind: string;
+  source_object_type?: string | null;
+  source_object_id: string;
+  source_status_raw?: string | null;
 }
 
 export interface BaseEntity {
@@ -249,18 +252,29 @@ export interface EntitySet {
 /* ------------------------------------------------------------------ */
 
 export interface SourceReference {
-  source_id: string;
-  source_type: string;
-  object_kind: string;
-  object_id: string;
-  source_status_raw: string;
+  source_product: string;
+  source_tenant_id: string;
+  connector_id: string;
+  source_kind: string;
+  source_object_type?: string | null;
+  source_object_id: string;
+  parent_source_object_id?: string | null;
+  source_status_raw?: string | null;
+  source_disposition?: string;
+  source_concurrency_token?: string | null;
+  source_updated_at?: string | null;
+  schema_version?: string;
+  ingested_at?: string | null;
+  raw_payload_hash?: string | null;
 }
 
 export interface SourceObjectLocator {
-  source_id: string;
-  source_type: string;
-  object_kind: string;
-  object_id: string;
+  source_product: string;
+  source_tenant_id: string;
+  connector_id: string;
+  source_kind: string;
+  source_object_type?: string | null;
+  source_object_id: string;
 }
 
 export interface DispositionReceipt {
@@ -663,6 +677,8 @@ export interface SecurityEvent {
   confidence: number;
   final_verdict: FinalVerdict;
   entities: EntitySet;
+  attributes?: Record<string, unknown>;
+  device_id?: string | null;
   creation_source_ref: SourceReference;
   source_reference_snapshots: SourceReference[];
   current_primary_source_record_id: string | null;
@@ -735,6 +751,20 @@ export interface EventDetailResponse extends SideEffectConvergenceProjection {
   writeback_readiness: WritebackReadiness;
   writeback_overall_status: WritebackStatus | null;
   pending_writeback_count: number;
+  probe_grade?: {
+    original: string;
+    reported: string | null;
+    current: string | null;
+    status: "review" | "retained" | "reclassified";
+    version: string;
+    reason: string;
+    event_name: string;
+    facts: Record<string, string | number>;
+  } | null;
+  context_limited?: boolean;
+  context_incidents?: { incident_id: string; relation: string }[];
+  probe_scheduling?: import("../services/fleetApi").SchedulingItem[];
+  probe_execution?: import("../services/fleetApi").ReceiptItem[] | null;
   detection_context_snapshot?: DetectionContextSnapshotSummary | null;
   detection_context_projection_error?: DetectionContextProjectionErrorSummary | null;
   analysis_only_complete?: boolean;

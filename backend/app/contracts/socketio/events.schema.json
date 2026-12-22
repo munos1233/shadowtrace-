@@ -33,8 +33,8 @@
         },
         "event_id": {
           "type": "string",
-          "pattern": "^evt-[0-9]{8}-[0-9a-f]{8}$",
-          "description": "Canonical event identifier (§4.7.1)."
+          "pattern": "^evt-[0-9]{8}-[0-9a-f]{8,32}$",
+          "description": "Canonical event identifier (§4.7.1). 128-bit (32 hex) internal id; legacy 8-hex ids accepted during migration. The 8-hex short number is display/search only."
         },
         "sequence": {
           "type": "integer",
@@ -145,7 +145,7 @@
       "type": "object",
       "required": ["action_id", "action_name"],
       "properties": {
-        "action_id": { "type": "string", "pattern": "^act-[0-9a-f]{8}$" },
+        "action_id": { "type": "string", "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$" },
         "action_name": { "type": "string" },
         "summary": { "type": "string" },
         "target_count": { "type": "integer", "minimum": 0 },
@@ -165,7 +165,7 @@
       "type": "object",
       "required": ["action_id", "decision"],
       "properties": {
-        "action_id": { "type": "string", "pattern": "^act-[0-9a-f]{8}$" },
+        "action_id": { "type": "string", "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$" },
         "decision": { "type": "string", "enum": ["approved", "rejected"] },
         "approver": { "type": "string" },
         "comment": { "type": "string" }
@@ -177,7 +177,7 @@
       "type": "object",
       "required": ["action_id", "action_name", "execution_owner"],
       "properties": {
-        "action_id": { "type": "string", "pattern": "^act-[0-9a-f]{8}$" },
+        "action_id": { "type": "string", "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$" },
         "action_name": { "type": "string" },
         "execution_owner": { "type": "string", "enum": ["XDR_MANAGED", "DIRECT_TOOL"] },
         "job_id": { "type": "string", "pattern": "^job-[0-9a-f]{8}$" },
@@ -190,7 +190,7 @@
       "type": "object",
       "required": ["action_id", "verification_result"],
       "properties": {
-        "action_id": { "type": "string", "pattern": "^act-[0-9a-f]{8}$" },
+        "action_id": { "type": "string", "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$" },
         "verification_result": { "type": "string", "enum": ["verified", "failed", "partial", "pending"] },
         "verdict": { "type": "string" },
         "conflict_count": { "type": "integer", "minimum": 0 }
@@ -255,7 +255,7 @@
           "type": "string",
           "enum": ["ENTITY_ACTION_SUBMIT", "EXECUTION_RESULT_RECORD", "COMPENSATION_RECORD", "EVENT_STATUS_UPDATE"]
         },
-        "action_id": { "type": "string", "pattern": "^act-[0-9a-f]{8}$" },
+        "action_id": { "type": "string", "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$" },
         "target_count": { "type": "integer", "minimum": 0 },
         "provider_code": { "type": "string" }
       },

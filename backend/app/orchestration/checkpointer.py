@@ -418,8 +418,11 @@ class RedisCheckpointer(BaseCheckpointSaver[str]):
 
     def _ensure_thread_readable(self, thread_id: str) -> None:
         if thread_id in self._persistence_failed_threads:
-            raise CheckpointPersistenceError(
-                f"checkpoint read blocked after prior persistence failure for thread_id={thread_id}"
+            # Keep the last local checkpoint readable. New durable writes stay
+            # refused in _persist_locked so a failed publish cannot look committed.
+            logger.warning(
+                "checkpoint read after persistence failure; returning last local checkpoint thread_id=%s",
+                thread_id,
             )
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:

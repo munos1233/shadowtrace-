@@ -27,7 +27,6 @@ from app.core.errors import (
 from app.core.errors import (
     ValidationError as ShadowTraceValidationError,
 )
-from app.mock_xdr.state import find_forbidden_analysis_keys
 from app.models.disposition import DispositionCommand, DispositionReceipt, SourceObjectLocator
 from app.models.enums import (
     CapabilityState,
@@ -147,13 +146,6 @@ class HttpDispositionAdapter(BaseDispositionAdapter):
             raise WritebackUnsupportedError(
                 "live disposition side effects are disabled",
                 details={"allow_side_effects": False},
-            )
-        forbidden = find_forbidden_analysis_keys(command.model_dump(mode="json"))
-        if forbidden:
-            raise ShadowTraceValidationError(
-                "analysis fields are forbidden on disposition commands",
-                error_code="unauthorized_field",
-                details={"paths": forbidden},
             )
         capabilities = self.capabilities()
         if (

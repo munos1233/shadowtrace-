@@ -1,0 +1,176 @@
+name: ohos-probe-soc
+
+x-soc-environment: &soc-environment
+  APP_ENV: production
+  SOURCE_MODE: ohos_probe
+  DISPOSITION_MODE: ohos_probe
+  DISPOSITION_ADAPTER_KIND: ohos_probe
+  TOOL_MODE: live
+  TASK_MODE: celery
+  SIMULATION_ENABLED: "false"
+  AUTO_RESPONSE_ENABLED: "false"
+  AUTO_INVESTIGATE_ENABLED: "false"
+  EVENT_CHAT_ENABLED: "false"
+  DEV_AUTH_TOKENS: ""
+  TRUSTED_AUTH_PROXY_ENABLED: "true"
+  TRUSTED_PROXY_ALLOWLIST: ${SOC_PROXY_IP:-172.29.73.10}
+  SOCKETIO_CORS_ALLOWED_ORIGINS: ${SOC_PUBLIC_ORIGIN:?Set the HTTPS public origin}
+  DATABASE_URL: ${SOC_DATABASE_URL:?Set SOC_DATABASE_URL}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/0
+  OHOS_PROBE_ACCESS_POLICY: /run/probe/access.json
+  NEO4J_ENABLED: "false"
+  SEED_PLAYBOOK_RELEASE: "false"
+  SKIP_DB_MIGRATE: "true"
+
+x-soc-service: &soc-service
+  image: ohos-probe-soc-backend:${SOC_IMAGE_TAG:-local}
+  build:
+    context: ..
+    dockerfile: backend/Dockerfile
+  env_file:
+    - ${SOC_RUNTIME_ENV:?Set SOC_RUNTIME_ENV}
+  environment: *soc-environment
+  networks: [data]
+  volumes:
+    - ${SOC_ACCESS_POLICY:?Set SOC_ACCESS_POLICY}:/run/probe/access.json:ro
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: soc
+      POSTGRES_USER: soc
+      POSTGRES_PASSWORD: ${SOC_POSTGRES_PASSWORD:?Set SOC_POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "soc", "-d", "soc"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis_data:/data]
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *soc-service
+    restart: "no"
+    command: ["python", "-m", "app.db.release_migration", "--upgrade"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    <<: *soc-service
+    environment:
+      <<: *soc-environment
+      OHOS_PROBE_ENABLED: "true"
+      OHOS_PROBE_BIND_HOST: 0.0.0.0
+      OHOS_PROBE_BIND_PORT: "9527"
+      OHOS_PROBE_TLS_MODE: ${SOC_TLS_MODE:-tls}
+      OHOS_PROBE_TLS_CERT: /run/probe/tls/server.pem
+      OHOS_PROBE_TLS_KEY: /run/probe/tls/server.key
+      OHOS_PROBE_TLS_CLIENT_CA: ${SOC_TLS_CLIENT_CA:-}
+      OHOS_PROBE_TOKEN: ${SOC_PROBE_TOKEN:?Set SOC_PROBE_TOKEN}
+      OHOS_PROBE_DEVICE_REGISTRY: /run/probe/devices.json
+      OHOS_PROBE_DEVICES: ""
+      OHOS_PROBE_STATE_PATH: /app/data/probe-state/sessions.json
+    command: ["python", "-m", "uvicorn", "app.main:socket_app", "--host", "0.0.0.0",
+              "--port", "8000", "--workers", "1", "--no-proxy-headers"]
+    volumes:
+      - ${SOC_ACCESS_POLICY:?Set SOC_ACCESS_POLICY}:/run/probe/access.json:ro
+      - ${SOC_DEVICE_REGISTRY:?Set SOC_DEVICE_REGISTRY}:/run/probe/devices.json:ro
+      - ${SOC_TLS_DIRECTORY:?Set SOC_TLS_DIRECTORY}:/run/probe/tls:ro
+      - probe_state:/app/data/probe-state
+    ports:
+      - "${SOC_PROBE_BIND:?Set SOC_PROBE_BIND}:${SOC_PROBE_PORT:-9527}:9527"
+    networks: [data, proxy]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+
+  worker:
+    <<: *soc-service
+    command: ["python", "-m", "celery", "-A", "app.core.celery_app", "worker",
+              "-Q", "investigation", "-c", "2", "--prefetch-multiplier=1"]
+    networks: [data, egress]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  beat:
+    <<: *soc-service
+    command: ["python", "-m", "celery", "-A", "app.core.celery_app", "beat",
+              "--schedule", "/tmp/probe-celerybeat-schedule"]
+    depends_on:
+      worker:
+        condition: service_started
+
+  frontend:
+    image: ohos-probe-soc-frontend:${SOC_IMAGE_TAG:-local}
+    build:
+      context: ../frontend
+      args:
+        VITE_DEV_AUTH_TOKEN: ""
+        VITE_EVENT_CHAT_ENABLED: "false"
+        VITE_PROBE_SCOPED: "true"
+    environment:
+      SOC_AUTH_VERIFY_URL: ${SOC_AUTH_VERIFY_URL:?Set HTTPS identity verification URL}
+      SOC_AUTH_SERVER_NAME: ${SOC_AUTH_SERVER_NAME:?Set identity verifier TLS server name}
+      NGINX_ENVSUBST_FILTER: ^SOC_AUTH_
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$SOC_AUTH_VERIFY_URL" in
+          https://*) ;;
+          *) echo 'SOC_AUTH_VERIFY_URL must use HTTPS' >&2; exit 1 ;;
+        esac
+        exec /docker-entrypoint.sh nginx -g 'daemon off;'
+    volumes:
+      - ./nginx.probe.production.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "127.0.0.1:${SOC_WEB_PORT:-3000}:80"
+    networks:
+      proxy:
+        ipv4_address: ${SOC_PROXY_IP:-172.29.73.10}
+      egress: {}
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  data:
+    internal: true
+  proxy:
+    ipam:
+      config:
+        - subnet: ${SOC_PROXY_SUBNET:-172.29.73.0/24}
+  egress: {}
+
+volumes:
+  postgres_data:
+  redis_data:
+  probe_state:

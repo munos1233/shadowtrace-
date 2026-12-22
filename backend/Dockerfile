@@ -71,6 +71,7 @@ COPY --from=builder /contracts /contracts
 ENV PATH="/app/.venv/bin:$PATH"
 
 RUN groupadd -r shadowtrace && useradd -r -g shadowtrace shadowtrace \
+    && mkdir -p /app/data/probe-state \
     && chown -R shadowtrace:shadowtrace /app /contracts
 USER shadowtrace
 

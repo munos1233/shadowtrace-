@@ -255,7 +255,7 @@ def _evidence_for(case: dict[str, Any], *, include_extra: bool) -> EvidenceOutpu
 
 def _triage() -> TriageResult:
     return TriageResult(
-        event_type=EventType.ACCOUNT_ANOMALY,
+        event_type=EventType.A1_PROCESS,
         severity=Severity.MEDIUM,
         need_investigation=True,
         entities=EntitySet(

@@ -28,6 +28,9 @@ async def _process_once_async() -> dict[str, Any]:
         delivered = await sync.process_ready_outboxes(
             limit=settings.outbox_delivery_batch_size,
         )
+        from app.services.probe_delivery_health import completed
+
+        await completed(deps._get_session_factory(), delivered)
         return {"delivered": delivered, "rollback_compensations_repaired": repaired}
     finally:
         await redis.aclose()

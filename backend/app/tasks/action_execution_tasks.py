@@ -6,10 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
-from app.adapters.factory import (
-    build_disposition_adapter_registry,
-    build_sangfor_live_query_adapters,
-)
+from app.adapters.factory import build_disposition_adapter_registry
 from app.core.celery_app import celery_app
 from app.core.config import get_settings
 from app.core.guardrails import OutboundDispositionGuard
@@ -35,7 +32,7 @@ async def _tool_registry_for_settings() -> ToolRegistry:
     registry = ToolRegistry()
     await registry.auto_discover_for_mode(
         tool_mode=settings.tool_mode,
-        adapters=build_sangfor_live_query_adapters(settings),
+        adapters=[],
         simulation_enabled=settings.simulation_enabled,
         allow_live_side_effects=settings.allow_live_side_effects,
     )

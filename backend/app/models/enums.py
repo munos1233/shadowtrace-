@@ -170,16 +170,17 @@ class ToolCategory(StrEnum):
 
 
 class EventType(StrEnum):
-    """Supported security event types (intro §1); extensible via scenario packs."""
+    """OpenHarmony EDR Probe 9 security event categories (Section 6.1)."""
 
-    ACCOUNT_ANOMALY = "account_anomaly"
-    HOST_COMPROMISE = "host_compromise"
-    DATA_EXFILTRATION = "data_exfiltration"
-    INSIDER_THREAT = "insider_threat"
-    MALICIOUS_PROCESS = "malicious_process"
-    SUSPICIOUS_DOMAIN = "suspicious_domain"
-    LATERAL_MOVEMENT = "lateral_movement"
-    OTHER = "other"
+    A1_PROCESS = "A1_PROCESS"
+    A2_FILE = "A2_FILE"
+    A3_NETWORK = "A3_NETWORK"
+    A4_MEM_INJECT = "A4_MEM_INJECT"
+    A5_PERSISTENCE = "A5_PERSISTENCE"
+    A7_BASELINE = "A7_BASELINE"
+    A8_HAP_PERM = "A8_HAP_PERM"
+    A9_SYS_LOG = "A9_SYS_LOG"
+    B1_DSOFTBUS = "B1_DSOFTBUS"
 
 
 class ClassificationSource(StrEnum):

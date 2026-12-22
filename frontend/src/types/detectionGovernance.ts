@@ -128,6 +128,20 @@ export interface DetectionCandidate {
   cutoff_at: string;
   matched_value: number;
   content_hash?: string;
+  provenance?: {
+    sequence_step_matches?: { action?: string; observation_id?: string }[];
+    ordered_observation_ids?: string[];
+    missing_steps?: { action?: string }[];
+    subject_strength?: string | null;
+  };
+}
+
+export interface SequenceWeakContext {
+  note_id: string;
+  reason: string;
+  subject_strength: string;
+  observation_ids: string[];
+  rule_id: string;
 }
 
 export interface DetectionCandidateListResponse {
@@ -135,6 +149,7 @@ export interface DetectionCandidateListResponse {
   page: number;
   page_size: number;
   items: DetectionCandidate[];
+  weak_contexts?: SequenceWeakContext[];
 }
 
 export interface DetectionContextProjectionError {

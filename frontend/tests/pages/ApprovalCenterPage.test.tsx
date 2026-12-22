@@ -7,9 +7,8 @@ import { MemoryRouter } from "react-router-dom";
 import ApprovalPage from "../../src/pages/ApprovalPage";
 import { ApiError } from "../../src/services/apiClient";
 
-const { mockIsActionTimedOut, mockLoadRevisionProgress } = vi.hoisted(() => ({
+const { mockIsActionTimedOut } = vi.hoisted(() => ({
   mockIsActionTimedOut: vi.fn(() => false),
-  mockLoadRevisionProgress: vi.fn(async () => new Map()),
 }));
 
 vi.mock("../../src/stores/approvalStore", async (importOriginal) => {
@@ -17,7 +16,6 @@ vi.mock("../../src/stores/approvalStore", async (importOriginal) => {
   return {
     ...actual,
     useApprovalStore: vi.fn(),
-    loadRevisionProgress: mockLoadRevisionProgress,
     isActionTimedOut: mockIsActionTimedOut,
   };
 });
@@ -31,19 +29,27 @@ const mockStore = {
   error: null as string | null,
   eventLoading: false,
   eventError: null as string | null,
+  total: 0,
+  eventScope: null as string | null,
   approvalDeadlines: {} as Record<string, string>,
   loadPendingApprovals: vi.fn(async () => "ok"),
-  loadPendingApprovalsForEvent: vi.fn(async () => "ok"),
-  clearEventScope: vi.fn(),
-  refreshEventIds: vi.fn(async () => ["evt-test"]),
+  setEventScope: vi.fn(),
   approve: vi.fn(),
   reject: vi.fn(),
 };
 
 function setStore(overrides: Partial<typeof mockStore>) {
+  const store = { ...mockStore, ...overrides };
   (useApprovalStore as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
-    ...mockStore,
-    ...overrides,
+    ...store,
+    globalQueue: {
+      items: store.pendingApprovals, total: store.total || store.pendingApprovals.length,
+      page: 1, loading: store.loading, error: store.error,
+    },
+    eventQueue: {
+      items: store.eventPendingApprovals, total: store.eventPendingApprovals.length,
+      page: 1, loading: store.eventLoading, error: store.eventError,
+    },
   });
 }
 
@@ -63,7 +69,6 @@ describe("ApprovalPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockIsActionTimedOut.mockReturnValue(false);
-    mockLoadRevisionProgress.mockResolvedValue(new Map());
     setStore({});
   });
 
@@ -82,8 +87,8 @@ describe("ApprovalPage", () => {
   });
 
   it("renders the scoped event's actions for ?event_id= and shows the filter hint", async () => {
-    mockLoadRevisionProgress.mockResolvedValue(new Map());
     setStore({
+      eventScope: "evt-a",
       eventPendingApprovals: [
         {
           action_id: "act-a",
@@ -120,8 +125,7 @@ describe("ApprovalPage", () => {
     );
     expect(screen.getByText("block_ip")).toBeDefined();
     expect(screen.queryByText("isolate_host")).not.toBeInTheDocument();
-    // Flush the async revision-progress effect so no act(...) warning leaks.
-    await waitFor(() => expect(mockLoadRevisionProgress).toHaveBeenCalled());
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(1);
   });
 
   it("deep link queries the target event directly (bypasses 200-event page limit)", async () => {
@@ -130,19 +134,19 @@ describe("ApprovalPage", () => {
     // ISSUE-207 review fix: with ?event_id= the page must not rely on the global
     // first-200-events board, but fetch that event's waiting actions directly.
     await waitFor(() =>
-      expect(mockStore.loadPendingApprovalsForEvent).toHaveBeenCalledWith("evt-deep"),
+      expect(mockStore.setEventScope).toHaveBeenCalledWith("evt-deep"),
     );
-    expect(mockStore.refreshEventIds).not.toHaveBeenCalled();
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(1);
   });
 
   it("deep-link empty state follows scoped loading, not the global poll", async () => {
     // Global poll idle but scoped request still in flight -> no empty state yet.
-    setStore({ eventLoading: true, loading: false, eventPendingApprovals: [] });
+    setStore({ eventScope: "evt-a", eventLoading: true, loading: false, eventPendingApprovals: [] });
     renderPage("/approvals?event_id=evt-a");
     expect(screen.queryByText("该事件暂无待审批动作")).not.toBeInTheDocument();
 
     // Scoped idle while the global poll is still loading -> empty state shown.
-    setStore({ eventLoading: false, loading: true, eventPendingApprovals: [] });
+    setStore({ eventScope: "evt-a", eventLoading: false, loading: true, eventPendingApprovals: [] });
     renderPage("/approvals?event_id=evt-a");
     expect(screen.getByText("该事件暂无待审批动作")).toBeDefined();
   });
@@ -179,20 +183,18 @@ describe("ApprovalPage", () => {
     expect(
       (await screen.findAllByText("该审批已由其他审批者处理，已刷新最新状态。")).length,
     ).toBeGreaterThan(0);
-    await waitFor(() =>
-      expect(mockStore.refreshEventIds).toHaveBeenCalled(),
-    );
-    await waitFor(() =>
-      expect(mockStore.loadPendingApprovals).toHaveBeenCalled(),
-    );
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(2);
+    expect(mockStore.loadPendingApprovals).toHaveBeenLastCalledWith({ silent: true, force: true });
   });
 
   it("deep-link 409 refreshes the scoped event, not the global queue", async () => {
     const user = userEvent.setup();
     setStore({
+      eventScope: "evt-deep",
       eventPendingApprovals: [
         {
           action_id: "act-deep",
+          approval_id: "cycle-2",
           event_id: "evt-deep",
           action_name: "block_ip",
           tool_name: "block_ip",
@@ -221,23 +223,15 @@ describe("ApprovalPage", () => {
     expect(
       (await screen.findAllByText("该审批已由其他审批者处理，已刷新最新状态。")).length,
     ).toBeGreaterThan(0);
-    await waitFor(() =>
-      expect(mockStore.loadPendingApprovalsForEvent).toHaveBeenCalledWith("evt-deep"),
-    );
-    expect(mockStore.refreshEventIds).not.toHaveBeenCalled();
-    expect(mockStore.loadPendingApprovals).not.toHaveBeenCalled();
+    expect(mockStore.approve).toHaveBeenCalledWith("act-deep", expect.objectContaining({ approval_id: "cycle-2" }));
+    expect(mockStore.setEventScope).toHaveBeenLastCalledWith("evt-deep");
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(2);
+    expect(mockStore.loadPendingApprovals).toHaveBeenLastCalledWith({ silent: true, force: true });
   });
 
   it("renders approval cards and revision progress", async () => {
-    mockLoadRevisionProgress.mockResolvedValue(
-      new Map([
-        [
-          "evt-test:1",
-          { eventId: "evt-test", planRevision: 1, decided: 1, total: 3 },
-        ],
-      ]),
-    );
     setStore({
+      total: 42,
       pendingApprovals: [
         {
           action_id: "act-1",
@@ -251,6 +245,20 @@ describe("ApprovalPage", () => {
           target_type: "ip",
           status: "waiting_approval",
           plan_revision: 1,
+          deadline: "2099-01-01T00:00:00Z",
+          revision_decided: 1,
+          revision_total: 3,
+          updated_at: new Date().toISOString(),
+        },
+        {
+          action_id: "act-2",
+          event_id: "evt-test",
+          action_name: "review",
+          action_level: "l2",
+          execution_phase: "immediate",
+          plan_revision: 2,
+          revision_decided: 2,
+          revision_total: 5,
           updated_at: new Date().toISOString(),
         },
       ],
@@ -259,9 +267,13 @@ describe("ApprovalPage", () => {
     renderPage();
     expect(screen.getByText("block_ip")).toBeDefined();
     expect(screen.getByText("L4")).toBeDefined();
-    await waitFor(() => {
-      expect(screen.getByText(/本 revision 已决出 1\/3/)).toBeDefined();
-    });
+    expect(screen.getByText(/revision 1 · 本 revision 已决出 1\/3/)).toBeDefined();
+    expect(screen.getByText(/revision 2 · 本 revision 已决出 2\/5/)).toBeDefined();
+    expect(screen.getByText("共 42 个待审批动作")).toBeDefined();
+    expect(mockIsActionTimedOut).toHaveBeenCalledWith(expect.anything(), "2099-01-01T00:00:00Z");
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByTitle("2"));
+    expect(mockStore.loadPendingApprovals).toHaveBeenLastCalledWith({ page: 2 });
   });
 
   it("shows timed-out badge for old actions", async () => {
@@ -287,8 +299,6 @@ describe("ApprovalPage", () => {
 
     renderPage();
     expect(screen.getByText("已超时")).toBeDefined();
-    // Flush the async revision-progress effect so no act(...) warning leaks.
-    await waitFor(() => expect(mockLoadRevisionProgress).toHaveBeenCalled());
   });
 
   it("shows deferred action tag", async () => {
@@ -313,14 +323,42 @@ describe("ApprovalPage", () => {
 
     renderPage();
     expect(screen.getByText("POST_VERIFY")).toBeDefined();
-    // Flush the async revision-progress effect so no act(...) warning leaks.
-    await waitFor(() => expect(mockLoadRevisionProgress).toHaveBeenCalled());
   });
 
-  it("displays error alert when error is set", () => {
+  it("retries a failed queue without falsely displaying an empty state", async () => {
     setStore({ error: "Network Error" });
     renderPage();
     expect(screen.getByText("Network Error")).toBeDefined();
+    expect(screen.queryByText("暂无待审批动作")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /重\s*试/ }));
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains a failed rejection reason for retry and binds the same approval cycle", async () => {
+    const user = userEvent.setup();
+    setStore({
+      pendingApprovals: [{
+        action_id: "a", event_id: "e", action_level: "l2", action_name: "review",
+        approval_id: "a-2", plan_revision: 1, revision_decided: 0, revision_total: 1,
+      }],
+    });
+    mockStore.reject.mockRejectedValueOnce(new Error("failed")).mockResolvedValueOnce({
+      action_id: "a", status: "rejected", message: "rejected",
+    });
+    renderPage();
+    await user.click(screen.getByTestId("approval-card-reject-a"));
+    const dialog = await screen.findByRole("dialog", { name: "拒绝动作" });
+    const comment = within(dialog).getByPlaceholderText("请填写拒绝原因");
+    await user.type(comment, "needs review");
+    const submit = within(dialog).getByRole("button", { name: /拒\s*绝/ });
+    await user.click(submit);
+    await screen.findByText("审批操作失败");
+    expect(comment).toHaveValue("needs review");
+    await user.click(submit);
+    await waitFor(() => expect(mockStore.reject).toHaveBeenCalledTimes(2));
+    expect(mockStore.reject).toHaveBeenLastCalledWith("a", expect.objectContaining({
+      approval_id: "a-2", comment: "needs review",
+    }));
   });
 
   it("shows 403 permission hint when approve is forbidden by backend", async () => {
@@ -484,7 +522,7 @@ describe("ApprovalPage", () => {
       await screen.findByText("批准已提交，后台仍在执行。队列将刷新，请以刷新后的状态为准。"),
     ).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(mockStore.refreshEventIds).toHaveBeenCalled();
-    expect(mockStore.loadPendingApprovals).toHaveBeenCalled();
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(2);
+    expect(mockStore.loadPendingApprovals).toHaveBeenLastCalledWith({ silent: true, force: true });
   });
 });

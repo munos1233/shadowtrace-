@@ -357,8 +357,12 @@ async def configure_tool_registry(
         for tool_name, provider_name in routes.items()
         if provider_name in {"mock", "mock_tool_provider"}
     }
-    if mock_names and not simulation_enabled:
-        raise ToolValidationError("mixed Mock routes require simulation_enabled=true")
+    if not simulation_enabled and (
+        mock_names or any(
+            adapter_by_name[name].simulated for name in routes.values() if name in adapter_by_name
+        )
+    ):
+        raise ToolValidationError("mixed simulated routes require simulation_enabled=true")
 
     unknown_providers = sorted(
         {

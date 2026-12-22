@@ -8,6 +8,7 @@ force conflict field sync.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import time
@@ -17,8 +18,10 @@ from typing import Any, Protocol, cast
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.adapters.ohos_probe.file_writer import CANDIDATES
 from app.agents.base import BaseAgent
 from app.agents.conflict_detector import ConflictDetector
 from app.agents.evidence_parser import (
@@ -34,6 +37,7 @@ from app.agents.rules.entity_validation import (
     is_ip_literal,
     validate_entity_set,
 )
+from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.models.agent_io import CollectionStatus, EvidenceAgentInput, EvidenceOutput, TriageResult
 from app.models.entities import (
@@ -593,6 +597,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
             event_bus=event_bus,
         )
         self.event_service = event_service
+        self._timeline_session_factory = session_factory
         if evidence_repository is not None:
             self.evidence_repository: EvidenceRepository | None = evidence_repository
         elif session_factory is not None:
@@ -656,7 +661,14 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         alert_text = input.alert_text.strip()
         if not alert_text:
             alert_text = await self._resolve_alert_text(input.event_id)
-        if _should_skip_all_queries(input.triage_result):
+        if not query_tools:
+            (
+                collected,
+                success_sources,
+                failed_sources,
+                gaps,
+            ) = await self._collect_probe_window_evidence(input)
+        elif _should_skip_all_queries(input.triage_result):
             (
                 collected,
                 success_sources,
@@ -680,6 +692,18 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 query_tools=query_tools,
             )
 
+        if query_tools and scope is not None and scope.source_product in PROBE_PRODUCTS:
+            (
+                probe_items,
+                probe_sources,
+                probe_failures,
+                probe_gaps,
+            ) = await self._collect_probe_window_evidence(input)
+            collected.extend(probe_items)
+            success_sources = list(dict.fromkeys([*success_sources, *probe_sources]))
+            failed_sources = list(dict.fromkeys([*failed_sources, *probe_failures]))
+            gaps.extend(probe_gaps)
+
         evidence_list = self._dedup_and_sort(collected)
         await self._persist_evidence(evidence_list)
 
@@ -695,6 +719,8 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         await self._sync_conflict_updates(evidence_list, conflicts)
 
         collection_status = self._collection_status(len(success_sources))
+        if not query_tools and success_sources and not gaps:
+            collection_status = CollectionStatus.COMPLETED
         overall_confidence = self._overall_confidence(evidence_list, collection_status)
 
         output = EvidenceOutput(
@@ -709,6 +735,97 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
 
         await self._write_context(input.event_id, output)
         return output
+
+    async def _collect_probe_window_evidence(
+        self,
+        input: EvidenceAgentInput,
+    ) -> tuple[list[Evidence], list[str], list[str], list[EvidenceGap]]:
+        from app.adapters.ohos_probe.timeline import read_probe_timeline
+
+        started = time.perf_counter()
+        gap_reason = None
+        try:
+            timeline = await read_probe_timeline(
+                input.event_id, session_factory=self._timeline_session_factory
+            )
+        except TimeoutError:
+            timeline, gap_reason = None, "probe_timeline_timeout"
+        except (OSError, SQLAlchemyError):
+            logger.warning("Probe timeline unavailable for event=%s", input.event_id, exc_info=True)
+            timeline, gap_reason = None, "probe_timeline_unavailable"
+        self.last_collection_elapsed_s = time.perf_counter() - started
+
+        if timeline is None or not timeline.entries:
+            gap = EvidenceGap(
+                event_id=input.event_id,
+                missing_source=EvidenceSource.ENDPOINT,
+                reason=gap_reason or "probe_timeline_anchor_missing",
+            )
+            return [], [], [EvidenceSource.ENDPOINT.value], [gap]
+
+        collected = []
+        for entry, ref in timeline.entries:
+            observation = entry.subject_observation or "unattributed"
+            confidence = {
+                "same_execution": 0.9,
+                "same_process": 0.75,
+                "parent_child": 0.75,
+                "anchor": 0.75,
+                "shared_context": 0.4,
+            }[entry.relationship]
+            if observation in CANDIDATES:
+                confidence = min(confidence, 0.35)
+            elif observation != "kernel_event" or entry.process_identity_timing == "live_lookup":
+                confidence = min(confidence, 0.55)
+            evidence_key = repr(
+                (
+                    input.event_id,
+                    ref.source_product,
+                    ref.source_tenant_id,
+                    ref.connector_id,
+                    ref.source_object_id,
+                )
+            )
+            note = (
+                "BMS install record only; runtime integrity unverified"
+                if entry.installation_certificate
+                else ""
+            )
+            collected.append(
+                Evidence(
+                    evidence_id=f"evd-probe-{hashlib.sha256(evidence_key.encode()).hexdigest()[:32]}",
+                    event_id=input.event_id,
+                    source=EvidenceSource.ENDPOINT,
+                    evidence_type=f"probe_{entry.event_type.lower()}",
+                    description=f"{entry.event_name} · {entry.relationship} · {observation}"
+                    + (f" · {note}" if note else ""),
+                    confidence=confidence,
+                    timestamp=entry.occurred_at,
+                    related_entities=list(entry.context.values()),
+                    source_ref=ref,
+                    raw_data={
+                        "action": entry.relationship,
+                        "result": observation,
+                        "note": note,
+                        "hostname": ref.connector_id,
+                        "process": entry.context.get("comm") or entry.context.get("exe_path"),
+                        "file_name": entry.context.get("file_path"),
+                        "dst_ip": entry.context.get("remote_ip") or entry.context.get("peer_ip"),
+                    },
+                )
+            )
+        from app.services.probe_review import GAP_LABELS, timeline_gaps
+
+        gaps = [
+            EvidenceGap(
+                event_id=input.event_id,
+                missing_source=EvidenceSource.ENDPOINT,
+                reason="probe_timeline_limit" if key == "limited" else f"probe_{key}",
+                detail={"description": GAP_LABELS[key]},
+            )
+            for key in timeline_gaps(timeline)
+        ]
+        return collected, [EvidenceSource.ENDPOINT.value], [], gaps
 
     async def _collect_sequential(
         self,
@@ -1633,14 +1750,24 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
 
     @staticmethod
     def _dedup_and_sort(items: list[Evidence]) -> list[Evidence]:
-        best: dict[tuple[str, str, datetime | None], Evidence] = {}
+        best: dict[tuple[Any, ...], Evidence] = {}
         for item in items:
-            ts = truncate_timestamp_to_second(item.timestamp)
-            key = (
-                item.source.value if isinstance(item.source, EvidenceSource) else str(item.source),
-                item.evidence_type,
-                ts,
-            )
+            ref = item.source_ref
+            if (
+                item.evidence_type.startswith("probe_")
+                and ref
+                and ref.source_product in PROBE_PRODUCTS
+            ):
+                ts = item.timestamp
+                key = (
+                    ref.source_product,
+                    ref.source_tenant_id,
+                    ref.connector_id,
+                    ref.source_object_id,
+                )
+            else:
+                ts = truncate_timestamp_to_second(item.timestamp)
+                key = (item.source.value, item.evidence_type, ts)
             existing = best.get(key)
             if existing is None or item.confidence > existing.confidence:
                 if ts != item.timestamp:

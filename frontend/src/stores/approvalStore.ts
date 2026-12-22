@@ -1,414 +1,245 @@
-/** Approval store — pending approvals with socket-driven updates (ISSUE-073). */
+/** Approval center: one server-side page per refresh, isolated deep-link state. */
 
 import { create } from "zustand";
 import { notification } from "antd";
 import type { Action, ActionOperationResponse } from "../types/action";
 import {
-  listActions,
-  listEvents,
-  approveAction,
-  rejectAction,
-} from "../services/eventApi";
+  APPROVAL_PAGE_SIZE,
+  listPendingApprovals,
+  type PendingApproval,
+} from "../services/approvalApi";
+import { approveAction, rejectAction } from "../services/eventApi";
 import { socketClient } from "../services/socketClient";
 import type { SocketEvent } from "../types/socket";
 
 export interface ApprovalDecisionBody {
+  approval_id?: string;
   comment?: string;
   decision_id: string;
 }
 
-/** Outcome of a queue (re)load — distinguishes total/partial success (ISSUE-207 review). */
-export type QueueRefreshResult = "ok" | "partial" | "failed";
+type QueueRefreshResult = "ok" | "failed";
+type LoadOptions = { page?: number; silent?: boolean; force?: boolean };
 
-interface ApprovalState {
-  /** Global queue across all events (global listener + polling). */
-  pendingApprovals: Action[];
+interface Queue {
+  items: PendingApproval[];
+  total: number;
+  page: number;
+  /** Keep the failed page as the retry target without relabeling old rows. */
+  requestedPage: number;
   loading: boolean;
   error: string | null;
-  unreadCount: number;
-  /** action_id -> ISO deadline from approval_required socket payload. */
-  approvalDeadlines: Record<string, string>;
-  /** Deep-link scoped queue (?event_id=) — isolated from the global queue so
-   *  polling / the global listener can never overwrite it (ISSUE-207 review). */
-  eventPendingApprovals: Action[];
-  /** Scoped loading/error — isolated from the global loading/error so a fast
-   *  global poll cannot end the scoped spinner early or leak scoped errors. */
-  eventLoading: boolean;
-  eventError: string | null;
+  request: Promise<QueueRefreshResult> | null;
+  invalidated: boolean;
+}
+
+function emptyQueue(): Queue {
+  return {
+    items: [], total: 0, page: 1, requestedPage: 1,
+    loading: false, error: null, request: null, invalidated: false,
+  };
+}
+
+interface ApprovalState {
+  globalQueue: Queue;
+  eventQueue: Queue;
   eventScope: string | null;
-  /** Monotonic generation for scoped loads — stale responses are dropped. */
-  _eventGen: number;
-  /** Monotonic generation for the global queue refresh — a slow poll response
-   *  must not overwrite a newer refresh / socket update (ISSUE-207 review). */
-  _queueGen: number;
-  /** First global fetch finished — later polls must not take over the page spinner. */
-  _queueHydrated: boolean;
-
+  unreadCount: number;
+  approvalDeadlines: Record<string, string>;
   _pollTimer: ReturnType<typeof setInterval> | null;
+  _refreshTimer: ReturnType<typeof setTimeout> | null;
   _globalSocketUnsub: (() => void) | null;
-  _eventIds: string[];
 
-  refreshEventIds: () => Promise<string[]>;
-  loadPendingApprovals: (
-    eventIds?: string[],
-    options?: { silent?: boolean },
-  ) => Promise<QueueRefreshResult>;
-  /** Load one event's waiting_approval actions into the scoped state (deep link).
-   *  Never touches the global queue / _eventIds. Resolves ok/failed. */
-  loadPendingApprovalsForEvent: (
-    eventId: string,
-    options?: { silent?: boolean },
-  ) => Promise<QueueRefreshResult>;
-  /** Clear the deep-link scope (call on page unmount); global queue untouched. */
-  clearEventScope: () => void;
-  /** Resolve to the backend ActionOperationResponse so callers can surface resume_status/degraded (ISSUE-207). */
+  setEventScope: (eventId: string | null) => void;
+  loadPendingApprovals: (options?: LoadOptions) => Promise<QueueRefreshResult>;
   approve: (actionId: string, body: ApprovalDecisionBody) => Promise<ActionOperationResponse>;
   reject: (actionId: string, body: ApprovalDecisionBody) => Promise<ActionOperationResponse>;
   initGlobalListener: () => void;
-  startPolling: (eventIds?: string[]) => void;
+  startPolling: () => void;
   stopPolling: () => void;
   clearUnread: () => void;
   _applySocketEvent: (event: SocketEvent) => void;
 }
 
-const APPROVAL_STATUSES = new Set(["waiting_approval", "approved", "rejected"]);
+function removeDecision(queue: Queue, id: string): Queue {
+  const found = queue.items.some((action) => action.action_id === id);
+  return {
+    ...queue,
+    items: queue.items.filter((action) => action.action_id !== id),
+    total: found ? Math.max(0, queue.total - 1) : queue.total,
+    loading: false,
+    invalidated: true,
+  };
+}
 
-/** Backend EventService.list_events caps page_size at 200 — page through all. */
-const EVENT_LIST_PAGE_SIZE = 200;
-/** Safety cap: 200 × 50 = 10_000 event ids (ISSUE-207 review). */
-const EVENT_LIST_MAX_PAGES = 50;
-
-async function fetchAllEventIds(): Promise<string[]> {
-  const ids: string[] = [];
-  let page = 1;
-  let total = Number.POSITIVE_INFINITY;
-  while (ids.length < total && page <= EVENT_LIST_MAX_PAGES) {
-    const res = await listEvents({ page, page_size: EVENT_LIST_PAGE_SIZE });
-    total = Number(res.data.total ?? 0);
-    const items = res.data.items ?? [];
-    for (const event of items) {
-      ids.push(event.event_id);
-    }
-    if (items.length === 0) break;
-    page += 1;
+export const useApprovalStore = create<ApprovalState>((set, get) => {
+  // Collapse a burst (including the socket echo of a local decision) into one
+  // re-read. A slow poll must settle before starting another background read.
+  function scheduleRefresh() {
+    if (get()._refreshTimer !== null) return;
+    const timer = setTimeout(async () => {
+      const state = get();
+      const queue = state.eventScope ? state.eventQueue : state.globalQueue;
+      if (queue.request) await queue.request;
+      if (get()._refreshTimer !== timer) return;
+      set({ _refreshTimer: null });
+      void get().loadPendingApprovals({ silent: true });
+    }, 250);
+    set({ _refreshTimer: timer });
   }
-  return ids;
-}
 
-async function fetchWaitingApprovals(
-  eventIds: string[],
-): Promise<{
-  perEvent: Array<{ eventId: string; items: Action[]; ok: boolean }>;
-  fulfilled: number;
-  total: number;
-}> {
-  if (eventIds.length === 0) return { perEvent: [], fulfilled: 0, total: 0 };
-  const results = await Promise.allSettled(
-    eventIds.map((id) =>
-      listActions(id, { page_size: 200, status: "waiting_approval" }).then(
-        (r) => ({ eventId: id, items: r.data.items }),
-      ),
-    ),
-  );
-  const perEvent: Array<{ eventId: string; items: Action[]; ok: boolean }> = [];
-  let fulfilled = 0;
-  for (let i = 0; i < results.length; i += 1) {
-    const r = results[i];
-    if (r.status === "fulfilled") {
-      fulfilled += 1;
-      perEvent.push({ eventId: eventIds[i], items: r.value.items, ok: true });
-    } else {
-      perEvent.push({ eventId: eventIds[i], items: [], ok: false });
-    }
+  function decided(id: string, eventId?: string) {
+    const { eventScope, approvalDeadlines, eventQueue, globalQueue } = get();
+    const affectsScope = !eventId || eventId === eventScope;
+    const deadlines = { ...approvalDeadlines };
+    delete deadlines[id];
+    set({
+      approvalDeadlines: deadlines,
+      globalQueue: removeDecision(globalQueue, id),
+      eventQueue: affectsScope ? removeDecision(eventQueue, id) : eventQueue,
+    });
+    if (!eventScope || affectsScope) scheduleRefresh();
   }
-  return { perEvent, fulfilled, total: results.length };
-}
 
-export const useApprovalStore = create<ApprovalState>((set, get) => ({
-  pendingApprovals: [],
-  loading: false,
-  error: null,
-  unreadCount: 0,
-  approvalDeadlines: {},
-  eventPendingApprovals: [],
-  eventLoading: false,
-  eventError: null,
-  eventScope: null,
-  _eventGen: 0,
-  _queueGen: 0,
-  _queueHydrated: false,
-  _pollTimer: null,
-  _globalSocketUnsub: null,
-  _eventIds: [],
+  return {
+    globalQueue: emptyQueue(),
+    eventQueue: emptyQueue(),
+    eventScope: null,
+    unreadCount: 0,
+    approvalDeadlines: {},
+    _pollTimer: null,
+    _refreshTimer: null,
+    _globalSocketUnsub: null,
 
-  async refreshEventIds() {
-    try {
-      const ids = await fetchAllEventIds();
-      set({ _eventIds: ids });
-      return ids;
-    } catch {
-      return get()._eventIds;
-    }
-  },
+    setEventScope(eventId) {
+      if (eventId === get().eventScope) return;
+      set({ eventScope: eventId, eventQueue: emptyQueue() });
+    },
 
-  async loadPendingApprovals(eventIds, options) {
-    const ids = eventIds ?? get()._eventIds;
-    if (ids.length === 0) {
-      // Invalidate any in-flight non-empty refresh before clearing the queue so
-      // a slow response cannot resurrect approvals for events that no longer
-      // exist, and clear _eventIds so the polling timer stops requesting old
-      // events (ISSUE-207 review).
-      set((s) => ({
-        _queueGen: s._queueGen + 1,
-        _eventIds: [],
-        pendingApprovals: [],
-        loading: false,
-        error: null,
-        _queueHydrated: true,
-      }));
-      return "ok";
-    }
-    const gen = get()._queueGen + 1;
-    const silent = options?.silent === true || get()._queueHydrated;
-    set({
-      _queueGen: gen,
-      loading: silent ? get().loading : true,
-      error: null,
-      _eventIds: ids,
-    });
-    const { perEvent, fulfilled, total } = await fetchWaitingApprovals(ids);
-    // A newer refresh (poll, socket or 409 handling) superseded this one — drop
-    // the stale result instead of overwriting newer state (ISSUE-207 review).
-    if (get()._queueGen !== gen) return "failed";
-    if (fulfilled === 0) {
-      // Total failure: keep the previous queue instead of wiping it, and
-      // report failure so callers (e.g. 409 handling) don't claim success.
-      set({
-        loading: false,
-        error: `审批队列加载失败（${total} 个事件全部请求失败）`,
-        _queueHydrated: true,
-      });
-      return "failed";
-    }
-    if (fulfilled < total) {
-      // Partial: successful events replace their data; failed events keep the
-      // old pending actions so no approval is silently lost (ISSUE-207 review).
-      const failedIds = new Set(perEvent.filter((e) => !e.ok).map((e) => e.eventId));
-      const fresh = perEvent.filter((e) => e.ok).flatMap((e) => e.items);
-      const kept = get().pendingApprovals.filter((a) => failedIds.has(a.event_id));
-      const merged = [...kept, ...fresh].sort((a, b) =>
-        (a.updated_at ?? "").localeCompare(b.updated_at ?? ""),
-      );
-      set({
-        pendingApprovals: merged,
-        loading: false,
-        error: `部分事件加载失败（${total - fulfilled}/${total}）`,
-        _queueHydrated: true,
-      });
-      return "partial";
-    }
-    const all = perEvent
-      .flatMap((e) => e.items)
-      .sort((a, b) => (a.updated_at ?? "").localeCompare(b.updated_at ?? ""));
-    set({ pendingApprovals: all, loading: false, error: null, _queueHydrated: true });
-    return "ok";
-  },
-
-  async loadPendingApprovalsForEvent(eventId, options) {
-    const gen = get()._eventGen + 1;
-    // Keep the previous scoped items on a re-load of the same event so a failed
-    // refresh does not wipe approvals the operator could still act on. A scope
-    // switch (different event) still clears the stale data (ISSUE-207 review).
-    const sameScope = get().eventScope === eventId;
-    const silent = options?.silent === true;
-    set({
-      _eventGen: gen,
-      eventScope: eventId,
-      eventPendingApprovals: sameScope ? get().eventPendingApprovals : [],
-      eventLoading: silent ? get().eventLoading : true,
-      eventError: null,
-    });
-    try {
-      const { data } = await listActions(eventId, {
-        page_size: 200,
-        status: "waiting_approval",
-      });
-      if (get()._eventGen !== gen) return "failed"; // superseded by a newer scope
-      set({ eventPendingApprovals: data.items, eventLoading: false });
-      return "ok";
-    } catch (err: unknown) {
-      if (get()._eventGen !== gen) return "failed";
-      // Keep previous scoped items on failure; surface the scoped error only.
-      set({ eventLoading: false, eventError: String(err) });
-      return "failed";
-    }
-  },
-
-  clearEventScope() {
-    set((s) => ({
-      eventScope: null,
-      eventPendingApprovals: [],
-      eventLoading: false,
-      eventError: null,
-      _eventGen: s._eventGen + 1,
-    }));
-  },
-
-  async approve(actionId, body) {
-    const { data } = await approveAction(actionId, body);
-    // Bump the queue generation like the socket path does, so an in-flight poll
-    // snapshot (taken before this decision) cannot resurrect the action; the
-    // decision is authoritative so the loading spinner ends too.
-    set((s) => ({
-      _queueGen: s._queueGen + 1,
-      loading: false,
-      pendingApprovals: s.pendingApprovals.filter((a) => a.action_id !== actionId),
-      eventPendingApprovals: s.eventPendingApprovals.filter((a) => a.action_id !== actionId),
-    }));
-    return data;
-  },
-
-  async reject(actionId, body) {
-    const { data } = await rejectAction(actionId, body);
-    set((s) => ({
-      _queueGen: s._queueGen + 1,
-      loading: false,
-      pendingApprovals: s.pendingApprovals.filter((a) => a.action_id !== actionId),
-      eventPendingApprovals: s.eventPendingApprovals.filter((a) => a.action_id !== actionId),
-    }));
-    return data;
-  },
-
-  initGlobalListener() {
-    socketClient.connect();
-
-    if (!get()._globalSocketUnsub) {
-      const unsub = socketClient.onEvent((event) => {
-        if (event.type === "approval_required" || event.type === "approval_updated") {
-          get()._applySocketEvent(event);
-        }
-      });
-      set({ _globalSocketUnsub: unsub });
-    }
-
-    void get()
-      .refreshEventIds()
-      .then((ids) => {
-        void get().loadPendingApprovals(ids);
-        get().startPolling(ids);
-      });
-  },
-
-  startPolling(eventIds) {
-    const { _pollTimer } = get();
-    if (_pollTimer) clearInterval(_pollTimer);
-    if (eventIds && eventIds.length > 0) {
-      set({ _eventIds: eventIds });
-    }
-
-    const timer = setInterval(() => {
-      const ids = get()._eventIds;
-      if (ids.length > 0) void get().loadPendingApprovals(ids, { silent: true });
-    }, 10_000);
-    set({ _pollTimer: timer });
-  },
-
-  stopPolling() {
-    const { _pollTimer } = get();
-    if (_pollTimer) clearInterval(_pollTimer);
-    set({ _pollTimer: null });
-  },
-
-  _applySocketEvent(event) {
-    if (event.type !== "approval_required" && event.type !== "approval_updated") return;
-    const action_id = event.payload?.action_id ?? "";
-    if (!action_id) return;
-
-    if (event.type === "approval_updated") {
-      // Bump the queue generation so an in-flight poll response cannot restore
-      // an action the socket just removed, and end the loading spinner since the
-      // socket state is authoritative (ISSUE-207 review).
-      set((s) => ({
-        _queueGen: s._queueGen + 1,
-        loading: false,
-        pendingApprovals: s.pendingApprovals.filter((a) => a.action_id !== action_id),
-        eventPendingApprovals: s.eventPendingApprovals.filter((a) => a.action_id !== action_id),
-        approvalDeadlines: Object.fromEntries(
-          Object.entries(s.approvalDeadlines).filter(([id]) => id !== action_id),
-        ),
-      }));
-      return;
-    }
-
-    const deadline = event.payload.deadline;
-    if (deadline) {
-      set((s) => ({
-        approvalDeadlines: { ...s.approvalDeadlines, [action_id]: deadline },
-      }));
-    }
-
-    set((s) => ({ unreadCount: s.unreadCount + 1 }));
-    const summary = event.payload.summary;
-    notification.info({
-      message: "新的审批请求",
-      description: summary ? `${action_id}: ${summary}` : `动作 ${action_id} 需要审批`,
-      placement: "topRight",
-    });
-
-    void get()
-      .refreshEventIds()
-      .then((ids) => get().loadPendingApprovals(ids));
-  },
-
-  clearUnread() {
-    set({ unreadCount: 0 });
-  },
-}));
-
-/** Revision progress for one event plan revision. */
-export interface RevisionProgress {
-  eventId: string;
-  planRevision: number;
-  decided: number;
-  total: number;
-}
-
-export function revisionProgressKey(eventId: string, planRevision: number): string {
-  return `${eventId}:${planRevision}`;
-}
-
-/** Compute decided/total approval counts per event revision. */
-export async function loadRevisionProgress(
-  pending: Action[],
-): Promise<Map<string, RevisionProgress>> {
-  const result = new Map<string, RevisionProgress>();
-  const eventIds = [...new Set(pending.map((a) => a.event_id))];
-
-  await Promise.all(
-    eventIds.map(async (eventId) => {
-      const { data } = await listActions(eventId, { page_size: 200 });
-      const revisions = new Set(
-        pending
-          .filter((a) => a.event_id === eventId)
-          .map((a) => a.plan_revision ?? 0),
-      );
-      for (const planRevision of revisions) {
-        const inRev = data.items.filter((a) => (a.plan_revision ?? 0) === planRevision);
-        const approvalSet = inRev.filter((a) => APPROVAL_STATUSES.has(a.status));
-        const total = approvalSet.length;
-        const decided = approvalSet.filter((a) => a.status !== "waiting_approval").length;
-        result.set(revisionProgressKey(eventId, planRevision), {
-          eventId,
-          planRevision,
-          decided,
-          total,
-        });
+    loadPendingApprovals({ page, silent = false, force = false } = {}) {
+      const eventId = get().eventScope;
+      const key = eventId ? "eventQueue" : "globalQueue";
+      const queue = get()[key];
+      const target = page ?? queue.requestedPage;
+      if (!force && !queue.invalidated && queue.request && target === queue.requestedPage) {
+        return queue.request;
       }
-    }),
-  );
+      // A newly issued read already covers all notifications received so far.
+      const timer = get()._refreshTimer;
+      if (timer !== null) clearTimeout(timer);
 
-  return result;
-}
+      // Identity distinguishes even A → B → A scope switches. A decision also
+      // invalidates a snapshot while the original request is still in flight.
+      const current = () => get()[key].request === request && !get()[key].invalidated;
+      async function readPage(): Promise<QueueRefreshResult> {
+        try {
+          if (!current()) return "failed";
+          let data = await listPendingApprovals(target, eventId);
+          if (!current()) return "failed";
+          const last = Math.max(1, Math.ceil(data.total / APPROVAL_PAGE_SIZE));
+          // A decision can remove the final row of the last page. Correct once,
+          // never walk backwards through the queue.
+          if (target > last && data.total > 0) {
+            data = await listPendingApprovals(last, eventId);
+            if (!current()) return "failed";
+          }
+          const actualPage = data.total ? data.page : 1;
+          const next: Queue = {
+            ...emptyQueue(), items: data.items, total: data.total,
+            page: actualPage, requestedPage: actualPage,
+          };
+          set({ [key]: next });
+          return "ok";
+        } catch (err) {
+          if (!current()) return "failed";
+          const error = `审批队列加载失败：${String(err)}`;
+          set({ [key]: { ...get()[key], request: null, loading: false, error } });
+          return "failed";
+        } finally {
+          if (get()[key].request === request) {
+            set({ [key]: { ...get()[key], request: null, loading: false } });
+          }
+        }
+      }
+      // Register before dispatch: StrictMode may clear/reopen the deep link in
+      // this same turn. Only the surviving request should reach the network.
+      const request = Promise.resolve().then(readPage);
+      const next: Queue = {
+        ...queue, requestedPage: target, request, invalidated: false,
+        loading: !silent || queue.loading, error: silent ? queue.error : null,
+      };
+      set({ [key]: next, _refreshTimer: null });
+      return request;
+    },
+
+    async approve(actionId, body) {
+      const { data } = await approveAction(actionId, body);
+      decided(actionId);
+      return data;
+    },
+
+    async reject(actionId, body) {
+      const { data } = await rejectAction(actionId, body);
+      decided(actionId);
+      return data;
+    },
+
+    initGlobalListener() {
+      socketClient.connect();
+      // The read-only lab keeps live events but loads approvals only on demand.
+      if (import.meta.env.DEV && import.meta.env.VITE_PROBE_SCOPED === "true" &&
+          import.meta.env.VITE_PROBE_READ_ONLY === "true") return;
+      if (!get()._globalSocketUnsub) {
+        set({ _globalSocketUnsub: socketClient.onEvent((event) => get()._applySocketEvent(event)) });
+      }
+      if (get()._pollTimer === null) {
+        void get().loadPendingApprovals();
+        get().startPolling();
+      }
+    },
+
+    startPolling() {
+      if (get()._pollTimer !== null) return;
+      const timer = setInterval(() => {
+        if (get()._refreshTimer === null) void get().loadPendingApprovals({ silent: true });
+      }, 10_000);
+      set({ _pollTimer: timer });
+    },
+
+    stopPolling() {
+      const { _pollTimer, _refreshTimer, _globalSocketUnsub } = get();
+      if (_pollTimer !== null) clearInterval(_pollTimer);
+      if (_refreshTimer !== null) clearTimeout(_refreshTimer);
+      _globalSocketUnsub?.();
+      set({ _pollTimer: null, _refreshTimer: null, _globalSocketUnsub: null });
+    },
+
+    _applySocketEvent(event) {
+      if (event.type !== "approval_required" && event.type !== "approval_updated") return;
+      const id = event.payload?.action_id;
+      if (!id) return;
+      if (event.type === "approval_updated") {
+        decided(id, event.event_id);
+        return;
+      }
+      const { deadline, summary } = event.payload;
+      set((s) => ({
+        unreadCount: s.unreadCount + 1,
+        approvalDeadlines: deadline ? { ...s.approvalDeadlines, [id]: deadline } : s.approvalDeadlines,
+      }));
+      notification.info({
+        message: "新的审批请求",
+        description: summary ? `${id}: ${summary}` : `动作 ${id} 需要审批`,
+        placement: "topRight",
+      });
+      if (!get().eventScope || get().eventScope === event.event_id) scheduleRefresh();
+    },
+
+    clearUnread() {
+      set({ unreadCount: 0 });
+    },
+  };
+});
 
 /** Dev/mock approver label shown in the approval modal (read-only). */
 export function currentApproverDisplay(): string {

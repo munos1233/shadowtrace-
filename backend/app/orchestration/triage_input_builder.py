@@ -45,6 +45,18 @@ def build_raw_summary_from_context(event_context: EventContext | None) -> str:
             f"type={event.event_type.value}",
             f"severity={event.severity.value}",
         ]
+        normalized = _normalized_dict_from_event(event)
+        probe_severity = normalized.get("probe_severity")
+        if isinstance(probe_severity, str) and probe_severity.strip():
+            parts.append(f"probe_severity={probe_severity.strip().lower()}")
+        chain_rule_id = normalized.get("chain_rule_id")
+        if isinstance(chain_rule_id, str) and chain_rule_id.strip():
+            parts.append(f"chain_rule_id={chain_rule_id.strip()}")
+        if normalized.get("ioc_matched") is True:
+            parts.append("ioc_matched=true")
+        event_name = normalized.get("source_event_name")
+        if isinstance(event_name, str) and event_name.strip():
+            parts.append(f"event_name={event_name.strip()}")
         return " | ".join(parts)
     return ""
 

@@ -507,6 +507,11 @@ async def _mark_graph_failed(
 ) -> None:
     event_id = str(state.get("event_id") or "")
     if not event_id:
+        logger.error(
+            "investigation graph failed without event_id: %s",
+            error,
+            exc_info=error,
+        )
         return
     # ISSUE-314: SoftTimeLimit terminal ownership belongs to task/intent apply.
     if isinstance(error, SoftTimeLimitExceeded):
@@ -571,6 +576,7 @@ async def _mark_graph_failed(
         )
     except Exception:
         logger.exception("failed to mark event=%s FAILED", event_id)
+    await _persist_failed_context(services, state)
 
 
 def _wrap_node(
@@ -582,6 +588,8 @@ def _wrap_node(
             return await fn(state)
         except SoftTimeLimitExceeded:
             # ISSUE-314: do not write EventStatus.FAILED; re-raise for task owner.
+            # The in-flight context is still saved so the task owner can recover it.
+            await _persist_run_context(services, state)
             raise
         except Exception as exc:
             await _mark_graph_failed(services, state, exc)
@@ -628,17 +636,69 @@ def _alert_text_from_state(state: InvestigationState) -> str:
     return alert_text_from_snapshot(state.get("source_snapshot"))
 
 
+def _coerce_event_type(raw: object) -> EventType | None:
+    if isinstance(raw, EventType):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return EventType(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _event_type_from_mapping(payload: object) -> EventType | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("event_type", "alert_type", "category"):
+        parsed = _coerce_event_type(payload.get(key))
+        if parsed is not None:
+            return parsed
+    normalized = payload.get("normalized")
+    if isinstance(normalized, dict):
+        for key in ("event_type", "alert_type", "category"):
+            parsed = _coerce_event_type(normalized.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def stored_event_type(state: InvestigationState) -> EventType | None:
+    """Read the type already stored on the triage result, state, or source snapshot."""
+    triage = state.get("triage_result")
+    if isinstance(triage, dict):
+        parsed = _coerce_event_type(triage.get("event_type"))
+        if parsed is not None:
+            return parsed
+    parsed = _coerce_event_type(state.get("event_type"))
+    if parsed is not None:
+        return parsed
+    return _event_type_from_mapping(state.get("source_snapshot"))
+
+
 def _event_context_from_state(state: InvestigationState) -> EventContext:
     policy = DispositionPolicy(
         state.get("disposition_policy", DispositionPolicy.NOT_REQUIRED.value)
     )
+    event_type = stored_event_type(state)
+    if event_type is None:
+        logger.warning(
+            "investigation state has no stored event_type event=%s",
+            state.get("event_id"),
+        )
+        event_type = EventType.A1_PROCESS
+    title = str(state.get("title") or "").strip() or event_type.value
+    try:
+        risk_score = int(state.get("risk_score") or 0)
+    except (TypeError, ValueError):
+        risk_score = 0
     summary = EventSummary(
         event_id=state["event_id"],
-        event_type=EventType.OTHER,
-        title="investigation",
+        event_type=event_type,
+        title=title,
         status=EventStatus(state.get("event_status", EventStatus.TRIAGING.value)),
         severity=Severity(state.get("severity", Severity.MEDIUM.value)),
-        risk_score=0,
+        risk_score=max(0, min(100, risk_score)),
         final_verdict=FinalVerdict(state.get("final_verdict") or FinalVerdict.NONE.value),
         writeback_required=policy is DispositionPolicy.REQUIRED,
         writeback_readiness=WritebackReadiness(
@@ -751,6 +811,10 @@ async def build_initial_investigation_state(
         "escalated": bool(event.escalated if event is not None else False),
         "disposition_policy": policy.value,
         "event_status": (event.status.value if event is not None else EventStatus.NEW.value),
+        "event_type": (event.event_type.value if event is not None else ""),
+        "title": (event.title if event is not None else ""),
+        "device_id": _device_id_from_context(context),
+        "risk_score": (int(event.risk_score) if event is not None else 0),
         "severity": (event.severity.value if event is not None else Severity.MEDIUM.value),
         "final_verdict": (
             event.final_verdict.value
@@ -1403,6 +1467,13 @@ def build_investigation_graph(
 
         escalated = bool(state.get("escalated", False))
         await _persist_analysis_only_complete_flag()
+        # 探针执行回执不能代替事件关单。调查完成后保留报告和人工确认入口。
+        current_event = await snapshot_svc.get_event(event_id) if snapshot_svc is not None else None
+        reference = getattr(current_event, "creation_source_ref", None)
+        if getattr(reference, "source_product", None) in ("ohos_edr_probe", "ohos_probe"):
+            return _patch_state(_trace(NODE_CLOSE), state, {
+                "report_generated": report_generated, "final_verdict": final_verdict,
+            })
         status = await _transition_status(
             services,
             state,
@@ -2131,7 +2202,18 @@ def build_investigation_graph(
                 state["event_id"],
                 plan_revision,
             )
-            execution_ok = False
+            status = await _transition_status(
+                services,
+                state,
+                EventStatus.FAILED,
+                reason="investigation:execute_plan_failed",
+            )
+            await _persist_failed_context(services, state)
+            return _patch_state(
+                _trace(NODE_EXECUTE),
+                status,
+                {"execution_ok": False, "halted": True, "error": "execute_plan_failed"},
+            )
 
         try:
             status = await _transition_status(
@@ -2801,13 +2883,83 @@ def build_investigation_graph(
     )
 
 
+def _device_id_from_context(context: EventContext) -> str:
+    snapshot = context.source_snapshot
+    if isinstance(snapshot, dict):
+        normalized = snapshot.get("normalized")
+        if isinstance(normalized, dict):
+            raw = normalized.get("device_id")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+            nested = normalized.get("attributes")
+            if isinstance(nested, dict):
+                raw = nested.get("device_id")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        creation = snapshot.get("creation_source_ref")
+        if isinstance(creation, dict):
+            raw = creation.get("connector_id")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+async def _persist_run_context(
+    services: dict[str, Any],
+    state: InvestigationState,
+    *,
+    status: EventStatus | None = None,
+) -> None:
+    """Write the stored investigation context. ``status`` is applied when given."""
+    event_id = str(state.get("event_id") or "")
+    store = services.get("context_store")
+    if not event_id or store is None:
+        return
+    getter = getattr(store, "get_full_context", None)
+    setter = getattr(store, "set_full_context", None)
+    if getter is None or setter is None:
+        return
+    try:
+        current = await getter(event_id)
+        if current is None or current.event is None:
+            return
+        updates: dict[str, Any] = {}
+        if status is not None:
+            updates["status"] = status
+        if updates:
+            current.event = current.event.model_copy(update=updates)
+        if not state.get("event_type"):
+            state["event_type"] = current.event.event_type.value
+        if not state.get("title"):
+            state["title"] = current.event.title
+        await setter(event_id, current)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        logger.exception("failed to persist investigation context event=%s", event_id)
+
+
+async def _persist_failed_context(services: dict[str, Any], state: InvestigationState) -> None:
+    """Keep the investigation context after a graph failure instead of dropping it."""
+    await _persist_run_context(services, state, status=EventStatus.FAILED)
+
+
 def _synthesized_fallback_triage(
     event_context: EventContext,
     *,
     reasoning: str,
 ) -> TriageResult:
+    event_type = event_context.event.event_type if event_context.event is not None else None
+    if event_type is None:
+        event_type = _event_type_from_mapping(event_context.source_snapshot)
+    if event_type is None:
+        logger.warning(
+            "planner fallback has no stored event_type event=%s",
+            event_context.event.event_id if event_context.event is not None else "",
+        )
+        event_type = EventType.A1_PROCESS
     return TriageResult(
-        event_type=EventType.OTHER,
+        event_type=event_type,
         severity=event_context.event.severity if event_context.event else Severity.MEDIUM,
         need_investigation=True,
         reasoning=reasoning,
@@ -2855,7 +3007,7 @@ async def planner_node(
         except Exception:
             logger.warning(
                 "planner_node: corrupt triage_result in EventContext for event=%s, "
-                "falling back to DEFAULT_PLANS (EventType.OTHER)",
+                "falling back to the event's stored type",
                 event_id,
                 exc_info=True,
             )

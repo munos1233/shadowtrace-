@@ -47,6 +47,16 @@ from app.services.evidence_projection import EvidenceProjection
 
 logger = logging.getLogger(__name__)
 
+
+def _schedule_cross_domain(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """Case and baseline work stay outside the source transaction."""
+    try:
+        from app.services.cross_domain_case import schedule_cross_domain
+
+        schedule_cross_domain(session_factory)
+    except Exception:
+        logger.exception("跨域案件未能排入，来源提交结果保持不变")
+
 SUPPORTED_SCHEMA_VERSIONS = frozenset({"1"})
 _EVENT_SOURCE_TYPES = (SourceIncident, SourceAlert)
 _SUPPORTING_SOURCE_TYPES = (SourceAsset, SourceLog)
@@ -718,12 +728,16 @@ class SourceIngester:
             source_to_ingestable(alert, source_type=source_type),
             fail_soft=True,
         )
+        if not result.accepted or not result.source_record_id:
+            return result
         if not await self._project_behavior_observation(result.source_record_id):
             logger.warning(
                 "behavior observation projection degraded after promotion ingest "
                 "source_record_id=%s",
                 result.source_record_id,
             )
+        elif not result.idempotent:
+            _schedule_cross_domain(self._session_factory)
         return result
 
     async def _ingest_one(self, item: Any, *, source_type: str) -> tuple[bool, bool]:
@@ -734,6 +748,8 @@ class SourceIngester:
             )
             if not await self._project_behavior_observation(result.source_record_id):
                 behavior_failed = True
+            elif not result.idempotent:
+                _schedule_cross_domain(self._session_factory)
             return result.idempotent, behavior_failed
         if isinstance(item, _SUPPORTING_SOURCE_TYPES):
             idempotent, supporting_failed = await self._persist_supporting_object(
@@ -925,7 +941,7 @@ class SourceIngester:
                 DispositionPolicy.NOT_REQUIRED.value
                 if source_type in {"file", "manual"}
                 else DispositionPolicy.REQUIRED.value
-                if ref.source_product == "mock_xdr"
+                if ref.source_product in {"mock_xdr", "ohos_edr_probe", "ohos_probe"}
                 else None
             ),
             connector_metadata={
@@ -1388,19 +1404,28 @@ def _event_type(normalized: dict[str, Any], item: SourceIncident | SourceAlert) 
     for candidate in candidates:
         if not candidate:
             continue
-        raw = str(candidate).lower()
+        raw = str(candidate).strip().upper()
         try:
             return EventType(raw)
         except ValueError:
-            if "insider" in raw:
-                return EventType.INSIDER_THREAT
-            if "exfil" in raw:
-                return EventType.DATA_EXFILTRATION
-            if "domain" in raw:
-                return EventType.SUSPICIOUS_DOMAIN
-            if "account" in raw or "login" in raw:
-                return EventType.ACCOUNT_ANOMALY
-    return EventType.OTHER
+            low = raw.lower()
+            if "inject" in low or "ptrace" in low:
+                return EventType.A4_MEM_INJECT
+            if "net" in low or "dns" in low or "domain" in low or "exfil" in low:
+                return EventType.A3_NETWORK
+            if "file" in low:
+                return EventType.A2_FILE
+            if "perm" in low or "camera" in low or "mic" in low:
+                return EventType.A8_HAP_PERM
+            if "softbus" in low or "dsoftbus" in low:
+                return EventType.B1_DSOFTBUS
+            if "persist" in low or "bundle" in low or "install" in low:
+                return EventType.A5_PERSISTENCE
+            if "baseline" in low:
+                return EventType.A7_BASELINE
+            if "sys" in low or "log" in low:
+                return EventType.A9_SYS_LOG
+    return EventType.A1_PROCESS
 
 
 def _severity(normalized: dict[str, Any], item: SourceIncident | SourceAlert) -> Severity:

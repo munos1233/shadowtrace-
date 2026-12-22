@@ -390,6 +390,7 @@ async def build_side_effect_convergence_summary(
     *,
     current_revision: int | None,
     disposition_policy: DispositionPolicy,
+    skip_vendor_terminal: bool = False,
 ) -> SideEffectConvergenceSummary:
     """Collect outstanding response/rollback side effects for CLOSED semantics."""
     if current_revision is None:
@@ -421,7 +422,11 @@ async def build_side_effect_convergence_summary(
     gate_count = 0
     background_count = 0
 
+    from app.models.tool_meta import TERMINAL_DISPOSITION_TOOL
+
     for action_row in action_rows:
+        if skip_vendor_terminal and action_row.tool_name == TERMINAL_DISPOSITION_TOOL:
+            continue
         if action_row.status == ActionStatus.REJECTED.value:
             continue
 

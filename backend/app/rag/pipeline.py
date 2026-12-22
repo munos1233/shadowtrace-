@@ -27,7 +27,6 @@ from app.rag.entity_rrf import (
     rank_entity_channel,
     reorder_fp_hits_first,
 )
-from app.rag.event_type_filter import playbook_empty_degraded_steps
 from app.rag.hybrid_retriever import HybridRetriever
 from app.rag.query_rewrite_policy import should_skip_query_rewrite
 from app.rag.query_rewriter import QueryRewriter
@@ -286,12 +285,7 @@ class RetrievalPipeline:
         if not any(result_lists):
             chunks = list(pending_exact_chunks)
             if not chunks:
-                await _tag_playbook_empty(
-                    kb_names,
-                    active_context,
-                    getattr(self._retriever, "_store", None),
-                    degraded,
-                )
+                _tag_playbook_empty(kb_names, degraded)
             citations = CitationTracer.generate(query, chunks) if chunks else []
             return RetrievalResult(
                 query=query,
@@ -345,12 +339,7 @@ class RetrievalPipeline:
             reranked = reranked[:effective_top_k]
         citations = CitationTracer.generate(query, reranked)
         if not reranked:
-            await _tag_playbook_empty(
-                kb_names,
-                active_context,
-                getattr(self._retriever, "_store", None),
-                degraded,
-            )
+            _tag_playbook_empty(kb_names, degraded)
         return RetrievalResult(
             query=query,
             rewritten_queries=rewritten,
@@ -484,18 +473,9 @@ def _with_retrieval_action(result: RetrievalResult, action: str) -> RetrievalRes
     )
 
 
-async def _tag_playbook_empty(
-    kb_names: list[str],
-    context: RetrievalContext,
-    store: Any,
-    degraded: list[str],
-) -> None:
-    if kb_names != ["playbook_kb"] or store is None:
-        return
-    tags = await playbook_empty_degraded_steps(store, context)
-    for tag in tags:
-        if tag not in degraded:
-            degraded.append(tag)
+def _tag_playbook_empty(kb_names: list[str], degraded: list[str]) -> None:
+    if kb_names == ["playbook_kb"] and "playbook_no_match" not in degraded:
+        degraded.append("playbook_no_match")
 
 
 def _empty_result(

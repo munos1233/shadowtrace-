@@ -1,0 +1,182 @@
+"""核对中控发行输入并冻结构建上下文。只读源码，无需读取站点配置和运行状态。"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = "infra/release-baseline.sha256"
+INPUTS = (
+    ".dockerignore",
+    ".gitignore",
+    "backend",
+    "contracts",
+    "scripts",
+    "frontend",
+    "infra/docker-compose.audit.yml",
+    "infra/docker-compose.production.yml",
+    "infra/nginx.probe.production.conf.template",
+    "infra/postgres/init-vector.sql",
+)
+ASSETS = (
+    "data/knowledge/attack_techniques.json",
+    "data/knowledge/fp_cases.json",
+    "data/knowledge/history_cases.json",
+    "data/knowledge/playbooks.json",
+    "data/knowledge/policy_controls.json",
+    "data/knowledge/stix/attack_enterprise_v15_1.bundle.json",
+    "data/governance/detection_governance_policy_v1.json",
+    "data/organization/change_windows.json",
+)
+REQUIRED = {
+    *ASSETS,
+    "backend/Dockerfile",
+    "backend/uv.lock",
+    "backend/alembic.ini",
+    "backend/migrations/env.py",
+    "backend/migrations/release-head",
+    "backend/app/db/release_migration.py",
+    "backend/app/adapters/ohos_probe/file_writer.py",
+    "backend/tests/unit/test_ohos_file_audit.py",
+    "backend/tests/unit/test_ohos_probe_writer_continuity.py",
+    "backend/tests/unit/test_ohos_probe_observations.py",
+    "backend/tests/unit/test_release_migration.py",
+    "backend/tests/release_legacy.sql",
+    "scripts/check_release_image.sh",
+    "scripts/check_migration_revisions.py",
+    "scripts/test_release_baseline.py",
+    "infra/docker-compose.production.yml",
+    "backend/migrations/versions/0064_cross_session.py",
+    "backend/migrations/versions/0065_probe_chain_verdict.py",
+    "backend/migrations/versions/0066_cross_identity_inventory.py",
+    "backend/migrations/versions/0067_cross_case_identity_scope.py",
+    "backend/migrations/versions/0068_cross_case_risk_projection.py",
+    "backend/migrations/versions/0069_investigation_queue.py",
+    "backend/app/services/incident_work.py",
+    "backend/app/services/case_risk.py",
+    "frontend/src/components/IncidentWorkPanel.tsx",
+    "frontend/tests/pages/IncidentPublication.test.tsx",
+    "backend/app/adapters/ohos_probe/execution_evidence.py",
+    "backend/tests/unit/test_probe_chain_verdict.py",
+    "backend/app/adapters/ohos_probe/event_clock.py",
+    "backend/app/adapters/ohos_probe/telemetry_rollup.py",
+    "backend/tests/unit/test_cross_session_regression.py",
+    "backend/tests/unit/test_p1_4_case_workbench.py",
+    "backend/tests/unit/test_ohos_probe_dual_calibration.py",
+    "backend/tests/unit/test_ohos_probe_fifth.py",
+    "backend/tests/unit/test_soc_unified_release.py",
+    "frontend/Dockerfile",
+    "frontend/pnpm-lock.yaml",
+    "frontend/src/components/fleet/CollectionCoveragePanel.tsx",
+}
+Manifest = dict[str, tuple[str, int]]
+
+
+def inventory(root: Path) -> Manifest:
+    # 两个工作树可能同一提交却含不同的未跟踪模块。删除项也必须反映在指纹里。
+    result = subprocess.run(
+        [
+            "git",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            *INPUTS,
+            *ASSETS,
+        ],
+        cwd=root,
+        check=True,
+        stdout=subprocess.PIPE,
+    )
+    files: Manifest = {}
+    for name in sorted(set(os.fsdecode(result.stdout).split("\0")) - {""}):
+        source = root / name
+        if source.is_symlink() or source.resolve() != source:
+            raise ValueError(f"发行输入不能使用符号链接 {name}")
+        if not source.exists():
+            continue
+        if (
+            not source.is_file()
+            or source.name.startswith(".env")
+            or source.suffix in {".pem", ".key", ".p12", ".pfx", ".jks", ".local"}
+        ):
+            raise ValueError(f"检查未预期的发行输入 {name}")
+        mode = 0o755 if source.stat().st_mode & stat.S_IXUSR else 0o644
+        files[name] = hashlib.sha256(source.read_bytes()).hexdigest(), mode
+    missing = REQUIRED - files.keys()
+    if missing:
+        raise ValueError(f"缺失发行文件 {sorted(missing)}")
+    return files
+
+
+def digest(files: Manifest) -> str:
+    payload = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compare(files: Manifest, peer: Manifest) -> None:
+    if files != peer:
+        diff = sorted(k for k in files.keys() | peer.keys() if files.get(k) != peer.get(k))
+        raise ValueError(f"{len(diff)} 项发行输入不同\n" + "\n".join(diff))
+
+
+def freeze(root: Path, files: Manifest, target: Path) -> None:
+    if target.exists() or target.is_symlink() or target.resolve().is_relative_to(root):
+        raise ValueError("选择源码树外尚不存在的暂存目录")
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        stage = Path(folder) / "soc"
+        for name, (expected, mode) in files.items():
+            src = root / name
+            data = src.read_bytes()
+            if src.resolve() != src or hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"冻结时源码变化 {name}")
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            dest.chmod(mode)
+        compare(files, inventory(root))
+        (stage / LOCK).write_text(digest(files) + "\n")
+        stage.rename(target)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--peer", type=Path, help="另一工作树的 soc 目录")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--candidate", action="store_true", help="只显示候选摘要，供审核")
+    mode.add_argument("--stage", type=Path, help="校验通过后生成干净构建目录")
+    args = parser.parse_args()
+    from check_migration_revisions import check_revisions
+
+    files = inventory(ROOT)
+    # 静态核对实际打包的脚本集合，旧目标或缺少祖先时不允许生成候选摘要。
+    check_revisions(ROOT, files)
+    value = digest(files)
+    roots = [ROOT]
+    if args.peer:
+        roots.append(args.peer.resolve())
+        compare(files, inventory(roots[-1]))
+    if not args.candidate:
+        for root in roots:
+            if (root / LOCK).read_text().strip() != value:
+                raise ValueError(f"源码与发行摘要不同 {root}，候选摘要 {value}")
+    if args.stage:
+        freeze(ROOT, files, args.stage.absolute())
+    print(value)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

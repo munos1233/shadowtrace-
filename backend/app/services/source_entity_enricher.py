@@ -93,6 +93,22 @@ def enrich_entities_from_source(
     return SourceEntityEnricher.enrich_from_sources(sources)
 
 
+def _nested_attr(normalized: dict[str, Any], key: str) -> Any:
+    nested = normalized.get("attributes")
+    if isinstance(nested, dict):
+        return nested.get(key)
+    return None
+
+
+def _device_id(normalized: dict[str, Any], ref: SourceReference) -> str:
+    for raw in (normalized.get("device_id"), _nested_attr(normalized, "device_id")):
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if ref.source_product in {"ohos_edr_probe", "ohos_probe"} and ref.connector_id.strip():
+        return ref.connector_id.strip()
+    return ""
+
+
 def _project_single(
     ref: SourceReference,
     normalized: dict[str, Any],
@@ -120,19 +136,23 @@ def _project_single(
             )
             break
 
-    hostname = normalized.get("hostname") or normalized.get("host")
+    device_id = _device_id(normalized, ref)
+    hostname = normalized.get("hostname") or normalized.get("host") or (device_id or None)
     secondary_host = normalized.get("secondary_host")
     host_ip = normalized.get("ip")
     host_ip_str = str(host_ip) if host_ip else None
-    if hostname or host_ip:
+    if hostname or host_ip or device_id:
         counters["hosts"] += 1
+        host_attrs = dict(attrs)
+        if device_id:
+            host_attrs["device_id"] = device_id
         hosts.append(
             HostEntity(
-                entity_id=f"src-host-{counters['hosts']}",
+                entity_id=f"host:{device_id}" if device_id else f"src-host-{counters['hosts']}",
                 hostname=str(hostname) if hostname else None,
                 ip=str(host_ip) if host_ip else None,
                 source_refs=[ref],
-                attributes=dict(attrs),
+                attributes=host_attrs,
             )
         )
     if secondary_host and str(secondary_host).strip():
@@ -186,12 +206,40 @@ def _project_single(
     process = normalized.get("process") or normalized.get("process_name")
     if process:
         counters["processes"] += 1
+        proc_attrs = dict(attrs)
+        bundle = normalized.get("bundle_name") or _nested_attr(normalized, "bundle_name")
+        if bundle:
+            proc_attrs["bundle_name"] = str(bundle)
+        probe_evidence = normalized.get("probe_policy_evidence")
+        if (
+            ref.source_product in {"ohos_probe", "ohos_edr_probe"}
+            and isinstance(probe_evidence, dict) and probe_evidence.get("complete") is True
+            and isinstance(probe_evidence.get("application"), dict)
+        ):
+            proc_attrs["probe_policy_application"] = probe_evidence["application"]
+        if device_id:
+            proc_attrs["device_id"] = device_id
+        uid = normalized.get("uid")
+        if uid in (None, ""):
+            uid = _nested_attr(normalized, "uid")
+        if uid not in (None, ""):
+            proc_attrs["uid"] = uid
+        pid_raw = normalized.get("pid")
+        if pid_raw in (None, ""):
+            pid_raw = _nested_attr(normalized, "pid")
+        pid_val = pid_raw if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw >= 0 else None
+        cmdline = normalized.get("cmdline") or normalized.get("command_line") or _nested_attr(normalized, "cmdline")
+        proc_key = str(pid_val) if pid_val is not None else str(process)
         processes.append(
             ProcessEntity(
-                entity_id=f"src-proc-{counters['processes']}",
+                entity_id=(
+                    f"process:{device_id}:{proc_key}" if device_id else f"src-proc-{counters['processes']}"
+                ),
                 name=str(process),
+                pid=pid_val,
+                command_line=str(cmdline) if cmdline else None,
                 source_refs=[ref],
-                attributes=dict(attrs),
+                attributes=proc_attrs,
             )
         )
 

@@ -1,8 +1,10 @@
+import MappingContext from "../components/event/MappingContext";
 import {
   Alert,
   Button,
   Card,
   Col,
+  Collapse,
   Descriptions,
   Modal,
   Result,
@@ -26,7 +28,11 @@ import { coerceInvestigationReport } from "../types/report";
 import type { ReportDisplayContext } from "../utils/reportDisplay";
 import { ApiError } from "../services/apiClient";
 import { generateReport } from "../services/eventApi";
+import ProbeGradePanel from "../components/event/ProbeGradePanel";
 import EventOverviewCard from "../components/event/EventOverviewCard";
+import ProbeExecutionPanel from "../components/event/ProbeExecutionPanel";
+import ProbeReviewPanel from "../components/event/ProbeReviewPanel";
+import EventActionDraftPanel from "../components/event/EventActionDraftPanel";
 import EventOperationalInsights from "../components/event/EventOperationalInsights";
 import ActionWritebackStatus from "../components/event/ActionWritebackStatus";
 import EventTodoBar from "../components/event/EventTodoBar";
@@ -37,6 +43,7 @@ import RiskScorePanel from "../components/event/RiskScorePanel";
 import AgentStatusPanel from "../components/agent/AgentStatusPanel";
 import EntityGraph from "../components/graph/EntityGraph";
 import StorylineTimeline from "../components/storyline/StorylineTimeline";
+import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
 import EventAuditPanel from "../components/audit/EventAuditPanel";
 import EventChatPanel from "../components/chat/EventChatPanel";
 import { isEventChatEnabled } from "../config/features";
@@ -191,7 +198,14 @@ function ActionsPanel({
       title: "动作",
       dataIndex: "action_name",
       width: 190,
-      render: (_name: string, action) => actionDisplayName(action),
+      render: (_name: string, action) => (
+        <div style={{ overflowWrap: "anywhere" }}>
+          {actionDisplayName(action)}
+          <div>{action.target}</div>
+          <div>{JSON.stringify(action.parameters)}</div>
+          <div>{action.reason}</div>
+        </div>
+      ),
     },
     { title: "工具", dataIndex: "tool_name", width: 210 },
     {
@@ -593,12 +607,13 @@ export default function EventDetailPage() {
   } = useEventDetail(eventId);
   const selectedTab = activeTab(location.hash);
   const tabsAnchorRef = useRef<HTMLDivElement>(null);
-  const pendingTabScrollRef = useRef(false);
+  const pendingTabScrollRef = useRef(selectedTab === "timeline" || selectedTab === "evidence");
   const [pendingMemoryReviewCount, setPendingMemoryReviewCount] = useState(0);
   const { approve, reject } = useApprovalStore();
   const [approvalModal, setApprovalModal] = useState<{
     open: boolean;
     actionId: string | null;
+    approvalId?: string | null;
     mode: "approve" | "reject";
   }>({ open: false, actionId: null, mode: "approve" });
   const [approvalSubmitting, setApprovalSubmitting] = useState(false);
@@ -609,7 +624,7 @@ export default function EventDetailPage() {
   const approvalDisabled = isApprovalUiDisabled();
 
   const openApprovalModal = (actionId: string, mode: "approve" | "reject") => {
-    setApprovalModal({ open: true, actionId, mode });
+    setApprovalModal({ open: true, actionId, approvalId: actions.find(a => a.action_id === actionId)?.approval_id, mode });
   };
 
   const handleApprovalCancel = () => {
@@ -618,6 +633,7 @@ export default function EventDetailPage() {
 
   const handleApprovalConfirm = async (actionId: string, body: ApprovalDecisionBody) => {
     const mode = approvalModal.mode;
+    if (approvalModal.approvalId) body = { ...body, approval_id: approvalModal.approvalId };
     // Close the confirm dialog immediately — last L2+ approve waits on
     // execute/verify and must not pin confirmLoading on the modal.
     setApprovalModal({ open: false, actionId: null, mode: "approve" });
@@ -756,15 +772,15 @@ export default function EventDetailPage() {
   );
 
   useEffect(() => {
-    if (!pendingTabScrollRef.current) return;
+    if (!pendingTabScrollRef.current || !tabsAnchorRef.current || loading) return;
     scrollTabsIntoView();
     pendingTabScrollRef.current = false;
-  }, [location.hash, selectedTab, scrollTabsIntoView]);
+  }, [event?.event.event_id, location.hash, selectedTab, loading, scrollTabsIntoView]);
 
   // Pending memory reviews: API has no event_id filter yet; client-side match only.
   // CLOSED consolidation is fire-and-forget, so poll briefly until candidates appear.
   useEffect(() => {
-    if (!eventId) return;
+    if (!eventId || import.meta.env.VITE_PROBE_SCOPED === "true") return;
     let cancelled = false;
     const timers: number[] = [];
     const delaysMs =
@@ -826,6 +842,8 @@ export default function EventDetailPage() {
   }
 
   const context = event.event.event_context_snapshot;
+  const probeDevice = ["ohos_edr_probe", "ohos_probe"].includes(event.event.creation_source_ref?.source_product)
+    && event.event.event_id === eventId ? event.event.creation_source_ref?.connector_id : null;
   const evidenceOutput = evidenceDetail ?? context?.evidence_output;
   const triageContext =
     evidenceDetail?.triage_context ?? triageContextFromSnapshot(context) ?? null;
@@ -943,14 +961,19 @@ export default function EventDetailPage() {
     { key: "source", label: "来源对象", children: sourceContent },
     {
       key: "timeline",
-      label: "攻击故事线",
+      label: probeDevice ? "进程树与时间线" : "攻击故事线",
       children: (
-        <StorylineTimeline
-          eventId={eventId}
-          evidence={evidenceOutput?.evidence_list ?? []}
-          conflicts={evidenceOutput?.conflicts ?? []}
-          refreshToken={event.event.updated_at}
-        />
+        <Space direction="vertical" style={{ width: "100%" }}>
+          {["ohos_edr_probe", "ohos_probe"].includes(event.event.creation_source_ref?.source_product) && (
+            <ProbeTimelinePanel key={eventId} eventId={eventId} />
+          )}
+          {(!probeDevice || event.event.status !== "new" || evidenceOutput) && <StorylineTimeline
+            eventId={eventId}
+            evidence={evidenceOutput?.evidence_list ?? []}
+            conflicts={evidenceOutput?.conflicts ?? []}
+            refreshToken={event.event.updated_at}
+          />}
+        </Space>
       ),
     },
     {
@@ -965,9 +988,12 @@ export default function EventDetailPage() {
     },
     {
       key: "evidence",
-      label: `证据（${evidenceOutput?.evidence_list?.length ?? 0}）`,
+      label: probeDevice ? "证据复核" : `证据（${evidenceOutput?.evidence_list?.length ?? 0}）`,
       children: (
-        <EvidenceList
+        <>
+        {probeDevice && <ProbeReviewPanel key={eventId} eventId={eventId} deviceId={probeDevice}
+          onNavigate={navigateTab} onCreated={() => void refresh("actions")} />}
+        {(!probeDevice || evidenceOutput) && <EvidenceList
           evidence={evidenceOutput?.evidence_list ?? []}
           conflicts={evidenceOutput?.conflicts ?? []}
           gaps={evidenceOutput?.gaps ?? []}
@@ -976,7 +1002,8 @@ export default function EventDetailPage() {
           failedSources={evidenceOutput?.failed_sources ?? []}
           querySummary={evidenceDetail?.query_summary ?? []}
           triageContext={triageContext}
-        />
+        />}
+        </>
       ),
     },
     {
@@ -994,6 +1021,14 @@ export default function EventDetailPage() {
               data-testid="approval-role-hint"
             />
           )}
+          {probeDevice && <Typography.Link
+            href={`/incidents?event_id=${encodeURIComponent(event.event.event_id)}`}>查看关联调查案件</Typography.Link>}
+          <EventActionDraftPanel
+            key={event.event.event_id + ":" + event.event.creation_source_ref?.connector_id}
+            onCreated={() => void refresh("actions")}
+            eventId={event.event.event_id}
+            deviceId={event.event.creation_source_ref?.connector_id}
+          />
           <ActionsPanel
             actions={actions}
             onApprove={(actionId) => openApprovalModal(actionId, "approve")}
@@ -1008,6 +1043,13 @@ export default function EventDetailPage() {
       key: "writeback",
       label: `外部写回（${writebacks.length}）`,
       children: (
+        <Space direction="vertical" style={{ width: "100%" }}>
+        {event.probe_execution && (
+          <ProbeExecutionPanel scheduling={event.probe_scheduling} receipts={event.probe_execution} eventStatus={event.event.status}
+            onRefresh={async () => {
+              if (!(await refresh("event")).eventOk) throw new Error("证据状态刷新失败");
+            }} />
+        )}
         <WritebackPanel
           dispositions={dispositions}
           writebacks={writebacks}
@@ -1017,6 +1059,7 @@ export default function EventDetailPage() {
           terminalWritebackId={writebackSummary?.terminal_event_writeback_id}
           closureCycle={writebackSummary?.closure_cycle}
         />
+        </Space>
       ),
     },
     {
@@ -1052,30 +1095,10 @@ export default function EventDetailPage() {
     },
   ];
 
-  return (
+  const idleProbe = probeDevice && event.event.status === "new" && !traces.length
+    && !actions.length && !writebacks.length && !context?.risk_assessment;
+  const investigationPanels = (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Space className="shadowtrace-event-toolbar">
-        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/events")}>
-          返回事件列表
-        </Button>
-        <Button
-          icon={<ReloadOutlined />}
-          loading={loading}
-          onClick={() => void refresh()}
-          data-testid="refresh-event-detail"
-        >
-          刷新
-        </Button>
-      </Space>
-      <EventOverviewCard
-        detail={event}
-        onRefresh={async () => {
-          await refresh("all");
-        }}
-        onNavigateTab={navigateTab}
-        primaryActionTool={primaryActionToolName(actions)}
-      />
-      <InvestigationPhaseBanner detail={event} />
       <Row gutter={[16, 16]}>
         <Col xs={24} xl={14}>
           <EventTodoBar
@@ -1115,6 +1138,43 @@ export default function EventDetailPage() {
           />
         </Col>
       </Row>
+    </Space>
+  );
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Space className="shadowtrace-event-toolbar">
+        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/events")}>
+          返回事件列表
+        </Button>
+        <Button
+          icon={<ReloadOutlined />}
+          loading={loading}
+          onClick={() => void refresh()}
+          data-testid="refresh-event-detail"
+        >
+          刷新
+        </Button>
+        {probeDevice && <>
+          <Button onClick={() => navigateTab("timeline")}>进程与时间线</Button>
+          <Button type="primary" onClick={() => navigateTab("evidence")}>核对证据</Button>
+        </>}
+      </Space>
+      <EventOverviewCard
+        detail={event}
+        onRefresh={async () => {
+          await refresh("all");
+        }}
+        onNavigateTab={navigateTab}
+        primaryActionTool={primaryActionToolName(actions)}
+      />
+      <MappingContext items={event.context_incidents} limited={event.context_limited} />
+      {event.probe_grade && <ProbeGradePanel grade={event.probe_grade} />}
+      <InvestigationPhaseBanner detail={event} />
+      {idleProbe ? <Collapse size="small" items={[{
+        key: "investigation", label: "尚未启动调查 · 查看关联实体、Agent 状态和处置进度",
+        children: investigationPanels,
+      }]} /> : investigationPanels}
       <div
         id="event-detail-tabs"
         ref={tabsAnchorRef}

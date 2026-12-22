@@ -79,6 +79,7 @@ from app.orchestration.workflow_graph import (
     alert_text_from_snapshot,
     planner_node,
     rag_node,
+    stored_event_type,
 )
 from app.services.analysis_only_complete_persistence import (
     persist_analysis_only_complete_authoritative,
@@ -561,6 +562,7 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
                         event_id,
                         exc_info=True,
                     )
+            await self._persist_soft_limit_context(event_id, event_context)
             raise
         except Exception as exc:
             if lifecycle_started:
@@ -568,6 +570,7 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
             await self._transition(
                 event_id, EventStatus.FAILED, reason="exception", ec=event_context
             )
+            await self._persist_failure_context(event_id, event_context)
             raise
         finally:
             if renewal_task is not None:
@@ -713,17 +716,11 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         ec: EventContext = state["event_context"]
         event_id = _event_id_from_context(ec)
 
-        triage_data = ec.triage_result
-        triage = (
-            TriageResult.model_validate(triage_data)
-            if triage_data is not None
-            else TriageResult(
-                event_type="other",  # type: ignore[arg-type]
-                severity="low",  # type: ignore[arg-type]
-                need_investigation=False,
-                reasoning="triage unavailable",
-                degraded=True,
-            )
+        triage = _triage_from_context(
+            ec,
+            need_investigation=False,
+            reasoning="triage unavailable",
+            default_severity=Severity.LOW,
         )
 
         placeholder_evidence = EvidenceOutput(
@@ -1074,17 +1071,11 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         if current_status in (EventStatus.NEW, EventStatus.TRIAGING):
             await self._transition(event_id, EventStatus.COLLECTING_EVIDENCE, ec=ec)
 
-        triage_data = ec.triage_result
-        triage = (
-            TriageResult.model_validate(triage_data)
-            if triage_data is not None
-            else TriageResult(
-                event_type="other",  # type: ignore[arg-type]
-                severity="medium",  # type: ignore[arg-type]
-                need_investigation=True,
-                reasoning="triage unavailable",
-                degraded=True,
-            )
+        triage = _triage_from_context(
+            ec,
+            need_investigation=True,
+            reasoning="triage unavailable",
+            default_severity=Severity.MEDIUM,
         )
 
         evidence_input = EvidenceAgentInput(
@@ -1158,21 +1149,15 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         ):
             await self._transition(event_id, EventStatus.SCORING, ec=ec)
 
-        triage_data = ec.triage_result
         evidence_data = ec.evidence_output
         rag_data = ec.rag_output
         graph_data = ec.graph_output
 
-        triage = (
-            TriageResult.model_validate(triage_data)
-            if triage_data is not None
-            else TriageResult(
-                event_type="other",  # type: ignore[arg-type]
-                severity="medium",  # type: ignore[arg-type]
-                need_investigation=True,
-                reasoning="triage unavailable",
-                degraded=True,
-            )
+        triage = _triage_from_context(
+            ec,
+            need_investigation=True,
+            reasoning="triage unavailable",
+            default_severity=Severity.MEDIUM,
         )
         evidence = (
             EvidenceOutput.model_validate(evidence_data)
@@ -1542,7 +1527,7 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         ec = EventContext()
         ec.event = EventSummary(
             event_id=event_id,
-            event_type=EventType.OTHER,
+            event_type=EventType.A1_PROCESS,
             title=f"Investigation {event_id}",
             status=EventStatus.NEW,
             severity=Severity.MEDIUM,
@@ -1562,6 +1547,62 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         """
         if ec.source_snapshot is None and ec.event is not None:
             ec.source_snapshot = {"frozen_at_event_id": ec.event.event_id}
+
+    async def _persist_soft_limit_context(
+        self,
+        event_id: str,
+        event_context: EventContext | None,
+    ) -> None:
+        """Write the context that existed when the soft time limit fired.
+
+        Does not mark the event FAILED. The task owner still chooses recovery
+        or a terminal status.
+        """
+        ec = event_context if event_context is not None and event_context.event is not None else None
+        if self.context_store is not None:
+            getter = getattr(self.context_store, "get_full_context", None)
+            if getter is not None:
+                try:
+                    loaded = await getter(event_id)
+                except SoftTimeLimitExceeded:
+                    raise
+                except Exception:
+                    loaded = None
+                if loaded is not None and loaded.event is not None:
+                    ec = loaded
+        if ec is None or ec.event is None:
+            return
+        try:
+            await self._persist_event_context(ec)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            logger.warning(
+                "SuperAgent: failed to persist context after soft time limit event=%s",
+                event_id,
+                exc_info=True,
+            )
+
+    async def _persist_failure_context(
+        self,
+        event_id: str,
+        event_context: EventContext | None,
+    ) -> None:
+        """Write the context that existed when the run failed."""
+        ec = event_context if event_context is not None and event_context.event is not None else None
+        if self._investigation_graph is not None and self.context_store is not None:
+            getter = getattr(self.context_store, "get_full_context", None)
+            if getter is not None:
+                try:
+                    loaded = await getter(event_id)
+                except Exception:
+                    loaded = None
+                if loaded is not None and loaded.event is not None:
+                    ec = loaded
+        if ec is None or ec.event is None:
+            return
+        ec.event = ec.event.model_copy(update={"status": EventStatus.FAILED})
+        await self._persist_event_context(ec)
 
     async def _persist_event_context(self, ec: EventContext) -> None:
         """Persist the final EventContext state after graph completion.
@@ -1771,6 +1812,45 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
 # --------------------------------------------------------------------------- #
 
 
+def _triage_from_context(
+    ec: EventContext,
+    *,
+    need_investigation: bool,
+    reasoning: str,
+    default_severity: Severity,
+) -> TriageResult:
+    """Use a stored triage result, otherwise the event's own type."""
+    data = ec.triage_result
+    if data is not None:
+        try:
+            return TriageResult.model_validate(data)
+        except Exception:
+            logger.warning(
+                "SuperAgent: stored triage_result failed validation event=%s",
+                ec.event.event_id if ec.event is not None else "",
+                exc_info=True,
+            )
+    event_type = ec.event.event_type if ec.event is not None else None
+    if event_type is None and isinstance(ec.source_snapshot, dict):
+        event_type = stored_event_type(
+            {"source_snapshot": ec.source_snapshot, "event_id": ec.event.event_id if ec.event else ""}
+        )
+    if event_type is None:
+        logger.warning(
+            "SuperAgent: triage fallback has no stored event_type event=%s",
+            ec.event.event_id if ec.event is not None else "",
+        )
+        event_type = EventType.A1_PROCESS
+    severity = ec.event.severity if ec.event is not None else default_severity
+    return TriageResult(
+        event_type=event_type,
+        severity=severity,
+        need_investigation=need_investigation,
+        reasoning=reasoning,
+        degraded=True,
+    )
+
+
 def _coerce_disposition_policy(value: object) -> DispositionPolicy:
     if isinstance(value, DispositionPolicy):
         return value
@@ -1786,7 +1866,7 @@ def _event_summary_from_record(event_id: str, event: Any) -> EventSummary:
         writeback_required = policy is DispositionPolicy.REQUIRED
         status_raw = event.get("status", EventStatus.NEW)
         status = status_raw if isinstance(status_raw, EventStatus) else EventStatus(str(status_raw))
-        type_raw = event.get("event_type", EventType.OTHER)
+        type_raw = event.get("event_type", EventType.A1_PROCESS)
         event_type = type_raw if isinstance(type_raw, EventType) else EventType(str(type_raw))
         sev_raw = event.get("severity", Severity.MEDIUM)
         severity = sev_raw if isinstance(sev_raw, Severity) else Severity(str(sev_raw))

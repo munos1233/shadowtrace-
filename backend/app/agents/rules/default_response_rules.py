@@ -1,7 +1,7 @@
-"""Conservative rule-based response actions per EventType (ISSUE-057).
+"""Conservative rule-based response actions per OpenHarmony Probe EventType.
 
 Used when playbook KB and LLM are unavailable. Each EventType maps severity bands
-to a ordered list of tool names (non-destructive defaults for ``other``).
+to an ordered list of OpenHarmony probe tool names per Section 6.3 action whitelist.
 """
 
 from __future__ import annotations
@@ -10,21 +10,18 @@ from dataclasses import dataclass
 
 from app.models.enums import EventType, Severity
 
-# Response tools only — query tools never appear here.
+# Only real OpenHarmony probe response opcodes + UPDATE_IOC_RULES
 RESPONSE_ONLY_TOOLS = frozenset(
     {
-        "notify_security_team",
-        "create_ticket",
-        "block_ip",
-        "block_domain",
-        "isolate_host",
-        "quarantine_file",
-        "block_process",
-        "scan_host_for_virus",
-        "disable_account",
-        "force_logout",
-        "reset_password",
-        "revoke_token",
+        "ADD_APP_RUNNING_CONTROL_RULE",
+        "DELETE_APP_RUNNING_CONTROL_RULE",
+        "ADD_APP_INSTALL_CONTROL_RULE",
+        "DELETE_APP_INSTALL_CONTROL_RULE",
+        "REVOKE_PERMISSION",
+        "SET_MUTE_POLICY",
+        "SET_DISABLE_POLICY",
+        "UPDATE_WATCH_DIRS",
+        "UPDATE_IOC_RULES",
     }
 )
 
@@ -37,14 +34,6 @@ class ResponseRuleAction:
     step_order: int = 0
 
 
-def _ticket(step: int = 99) -> ResponseRuleAction:
-    return ResponseRuleAction("create_ticket", step_order=step)
-
-
-def _notify(step: int = 100) -> ResponseRuleAction:
-    return ResponseRuleAction("notify_security_team", step_order=step)
-
-
 def _actions(*items: ResponseRuleAction) -> list[ResponseRuleAction]:
     for item in items:
         if item.tool_name not in RESPONSE_ONLY_TOOLS:
@@ -52,184 +41,90 @@ def _actions(*items: ResponseRuleAction) -> list[ResponseRuleAction]:
     return list(items)
 
 
-# Severity → ordered conservative tool list (action_level resolved from ToolMeta).
+# Severity → ordered conservative probe action list per Section 6.3 category whitelist.
 DEFAULT_RESPONSE_RULES: dict[EventType, dict[Severity, list[ResponseRuleAction]]] = {
-    EventType.ACCOUNT_ANOMALY: {
-        Severity.LOW: _actions(_ticket()),
+    EventType.A1_PROCESS: {
+        Severity.LOW: _actions(ResponseRuleAction("UPDATE_IOC_RULES", 1)),
         Severity.MEDIUM: _actions(
-            ResponseRuleAction("disable_account", 1),
-            _ticket(2),
-            _notify(3),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 1),
+            ResponseRuleAction("UPDATE_IOC_RULES", 2),
         ),
         Severity.HIGH: _actions(
-            ResponseRuleAction("disable_account", 1),
-            ResponseRuleAction("force_logout", 2),
-            ResponseRuleAction("block_ip", 3),
-            _ticket(4),
-            _notify(5),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 1),
+            ResponseRuleAction("UPDATE_IOC_RULES", 2),
         ),
         Severity.CRITICAL: _actions(
-            ResponseRuleAction("disable_account", 1),
-            ResponseRuleAction("force_logout", 2),
-            ResponseRuleAction("revoke_token", 3),
-            ResponseRuleAction("block_ip", 4),
-            _ticket(5),
-            _notify(6),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 1),
+            ResponseRuleAction("UPDATE_IOC_RULES", 2),
         ),
     },
-    EventType.HOST_COMPROMISE: {
-        Severity.LOW: _actions(_ticket()),
+    EventType.A2_FILE: {
+        Severity.LOW: [],
+        Severity.MEDIUM: _actions(ResponseRuleAction("UPDATE_WATCH_DIRS", 1)),
+        Severity.HIGH: _actions(ResponseRuleAction("UPDATE_WATCH_DIRS", 1)),
+        Severity.CRITICAL: _actions(ResponseRuleAction("UPDATE_WATCH_DIRS", 1)),
+    },
+    EventType.A3_NETWORK: {
+        Severity.LOW: _actions(ResponseRuleAction("UPDATE_IOC_RULES", 1)),
+        Severity.MEDIUM: _actions(ResponseRuleAction("UPDATE_IOC_RULES", 1)),
+        Severity.HIGH: _actions(ResponseRuleAction("UPDATE_IOC_RULES", 1)),
+        Severity.CRITICAL: _actions(ResponseRuleAction("UPDATE_IOC_RULES", 1)),
+    },
+    EventType.A4_MEM_INJECT: {
+        Severity.LOW: _actions(ResponseRuleAction("UPDATE_IOC_RULES", 1)),
         Severity.MEDIUM: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("scan_host_for_virus", 2),
-            _ticket(3),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 1),
+            ResponseRuleAction("UPDATE_IOC_RULES", 2),
         ),
         Severity.HIGH: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("block_ip", 2),
-            ResponseRuleAction("quarantine_file", 3),
-            _ticket(4),
-            _notify(5),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 1),
+            ResponseRuleAction("UPDATE_IOC_RULES", 2),
         ),
         Severity.CRITICAL: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("block_ip", 2),
-            ResponseRuleAction("quarantine_file", 3),
-            ResponseRuleAction("block_process", 4),
-            _ticket(5),
-            _notify(6),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 1),
+            ResponseRuleAction("UPDATE_IOC_RULES", 2),
         ),
     },
-    EventType.DATA_EXFILTRATION: {
-        Severity.LOW: _actions(_ticket()),
-        # Conservative MEDIUM plan has no L3. ISSUE-328 coverage still needs
-        # isolate_host / disable_account as a *pool* when containment is required;
-        # ResponseAgent lifts the fallback pool to HIGH in that case.
+    EventType.A5_PERSISTENCE: {
+        Severity.LOW: [],
+        Severity.MEDIUM: [],
+        Severity.HIGH: [],
+        Severity.CRITICAL: [],
+    },
+    EventType.A7_BASELINE: {
+        Severity.LOW: [],
+        Severity.MEDIUM: [],
+        Severity.HIGH: [],
+        Severity.CRITICAL: [],
+    },
+    EventType.A8_HAP_PERM: {
+        Severity.LOW: _actions(ResponseRuleAction("REVOKE_PERMISSION", 1)),
         Severity.MEDIUM: _actions(
-            ResponseRuleAction("block_ip", 1),
-            ResponseRuleAction("block_domain", 2),
-            _ticket(3),
+            ResponseRuleAction("REVOKE_PERMISSION", 1),
+            ResponseRuleAction("SET_MUTE_POLICY", 2),
         ),
         Severity.HIGH: _actions(
-            ResponseRuleAction("disable_account", 1),
-            ResponseRuleAction("isolate_host", 2),
-            ResponseRuleAction("block_ip", 3),
-            _ticket(4),
-            _notify(5),
+            ResponseRuleAction("REVOKE_PERMISSION", 1),
+            ResponseRuleAction("SET_MUTE_POLICY", 2),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 3),
         ),
         Severity.CRITICAL: _actions(
-            ResponseRuleAction("disable_account", 1),
-            ResponseRuleAction("isolate_host", 2),
-            ResponseRuleAction("block_ip", 3),
-            ResponseRuleAction("block_domain", 4),
-            _ticket(5),
-            _notify(6),
+            ResponseRuleAction("REVOKE_PERMISSION", 1),
+            ResponseRuleAction("SET_MUTE_POLICY", 2),
+            ResponseRuleAction("ADD_APP_RUNNING_CONTROL_RULE", 3),
         ),
     },
-    EventType.INSIDER_THREAT: {
-        Severity.LOW: _actions(_ticket()),
-        Severity.MEDIUM: _actions(
-            ResponseRuleAction("disable_account", 1),
-            _ticket(2),
-        ),
-        Severity.HIGH: _actions(
-            ResponseRuleAction("disable_account", 1),
-            ResponseRuleAction("revoke_token", 2),
-            ResponseRuleAction("block_ip", 3),
-            _ticket(4),
-            _notify(5),
-        ),
-        Severity.CRITICAL: _actions(
-            ResponseRuleAction("disable_account", 1),
-            ResponseRuleAction("revoke_token", 2),
-            ResponseRuleAction("force_logout", 3),
-            ResponseRuleAction("block_ip", 4),
-            _ticket(5),
-            _notify(6),
-        ),
+    EventType.A9_SYS_LOG: {
+        Severity.LOW: [],
+        Severity.MEDIUM: [],
+        Severity.HIGH: [],
+        Severity.CRITICAL: [],
     },
-    EventType.MALICIOUS_PROCESS: {
-        Severity.LOW: _actions(_ticket()),
-        Severity.MEDIUM: _actions(
-            ResponseRuleAction("block_process", 1),
-            ResponseRuleAction("isolate_host", 2),
-            _ticket(3),
-        ),
-        Severity.HIGH: _actions(
-            ResponseRuleAction("block_process", 1),
-            ResponseRuleAction("isolate_host", 2),
-            ResponseRuleAction("quarantine_file", 3),
-            _ticket(4),
-            _notify(5),
-        ),
-        Severity.CRITICAL: _actions(
-            ResponseRuleAction("block_process", 1),
-            ResponseRuleAction("isolate_host", 2),
-            ResponseRuleAction("quarantine_file", 3),
-            ResponseRuleAction("block_ip", 4),
-            _ticket(5),
-            _notify(6),
-        ),
-    },
-    EventType.SUSPICIOUS_DOMAIN: {
-        Severity.LOW: _actions(_ticket()),
-        Severity.MEDIUM: _actions(
-            ResponseRuleAction("block_domain", 1),
-            _ticket(2),
-        ),
-        Severity.HIGH: _actions(
-            ResponseRuleAction("block_domain", 1),
-            ResponseRuleAction("block_ip", 2),
-            _ticket(3),
-            _notify(4),
-        ),
-        Severity.CRITICAL: _actions(
-            ResponseRuleAction("block_domain", 1),
-            ResponseRuleAction("block_ip", 2),
-            ResponseRuleAction("isolate_host", 3),
-            _ticket(4),
-            _notify(5),
-        ),
-    },
-    EventType.LATERAL_MOVEMENT: {
-        Severity.LOW: _actions(_ticket()),
-        Severity.MEDIUM: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("block_ip", 2),
-            _ticket(3),
-        ),
-        Severity.HIGH: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("block_ip", 2),
-            ResponseRuleAction("disable_account", 3),
-            _ticket(4),
-            _notify(5),
-        ),
-        Severity.CRITICAL: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("block_ip", 2),
-            ResponseRuleAction("disable_account", 3),
-            ResponseRuleAction("quarantine_file", 4),
-            _ticket(5),
-            _notify(6),
-        ),
-    },
-    EventType.OTHER: {
-        Severity.LOW: _actions(_ticket()),
-        Severity.MEDIUM: _actions(_ticket(), _notify()),
-        # ISSUE-197: unresolved OTHER at high severity still needs conservative
-        # containment when triage heuristics/LLM fallback could not upgrade type.
-        Severity.HIGH: _actions(
-            ResponseRuleAction("block_ip", 1),
-            _ticket(2),
-            _notify(3),
-        ),
-        Severity.CRITICAL: _actions(
-            ResponseRuleAction("isolate_host", 1),
-            ResponseRuleAction("block_ip", 2),
-            _ticket(3),
-            _notify(4),
-        ),
+    EventType.B1_DSOFTBUS: {
+        Severity.LOW: [],
+        Severity.MEDIUM: [],
+        Severity.HIGH: [],
+        Severity.CRITICAL: [],
     },
 }
 
@@ -242,17 +137,14 @@ _SEVERITY_ORDER: tuple[Severity, ...] = (
 
 
 def get_rule_actions(event_type: EventType, severity: Severity) -> list[ResponseRuleAction]:
-    """Return the conservative rule action set for *event_type* at *severity*.
-
-    Falls back to the nearest lower severity band when an exact band is missing.
-    """
-    table = DEFAULT_RESPONSE_RULES.get(event_type) or DEFAULT_RESPONSE_RULES[EventType.OTHER]
+    """Return the conservative rule action set for *event_type* at *severity*."""
+    table = DEFAULT_RESPONSE_RULES.get(event_type) or DEFAULT_RESPONSE_RULES[EventType.A1_PROCESS]
     idx = _SEVERITY_ORDER.index(severity)
     for band in reversed(_SEVERITY_ORDER[: idx + 1]):
         actions = table.get(band)
-        if actions:
+        if actions is not None:
             return list(actions)
-    return list(table.get(Severity.LOW, [_ticket()]))
+    return list(table.get(Severity.LOW, []))
 
 
 __all__ = [

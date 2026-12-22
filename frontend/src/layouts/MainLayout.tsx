@@ -6,26 +6,35 @@ import { Layout, Menu, Badge, Space } from "antd";
 import type { MenuProps } from "antd";
 import {
   UnorderedListOutlined,
+  FileSearchOutlined,
   CheckCircleOutlined,
   ToolOutlined,
   BellOutlined,
   DashboardOutlined,
   BookOutlined,
   SafetyCertificateOutlined,
+  CloudServerOutlined,
+  SendOutlined,
 } from "@ant-design/icons";
 import { useApprovalStore } from "../stores/approvalStore";
 import GlobalSearchBox from "../components/search/GlobalSearchBox";
 
 const { Header, Sider, Content } = Layout;
 
-const menuItems: MenuProps["items"] = [
+const menuItems = [
   { key: "/events", icon: <UnorderedListOutlined />, label: "事件看板" },
+  { key: "/incidents", icon: <FileSearchOutlined />, label: "待调查案件" },
   { key: "/approvals", icon: <CheckCircleOutlined />, label: "审批中心" },
   { key: "/tools-audit", icon: <ToolOutlined />, label: "工具审计" },
+  { key: "/fleet", icon: <CloudServerOutlined />, label: "设备 Fleet" },
+  { key: "/commands", icon: <SendOutlined />, label: "命令回执" },
   { key: "/knowledge/reviews", icon: <BookOutlined />, label: "知识审核" },
   { key: "/detection/governance", icon: <SafetyCertificateOutlined />, label: "影子治理" },
   { key: "/dashboard", icon: <DashboardOutlined />, label: "SOC 大屏" },
-];
+] satisfies MenuProps["items"];
+
+const scopedMenu = import.meta.env.VITE_PROBE_SCOPED === "true";
+const probePages = new Set(["/events", "/incidents", "/approvals", "/fleet", "/commands"]);
 
 export default function MainLayout() {
   const [collapsed, setCollapsed] = useState(false);
@@ -47,20 +56,9 @@ export default function MainLayout() {
     return () => stopPolling();
   }, [initGlobalListener, stopPolling]);
 
-  // Determine selected key from current path
-  const selectedKey = location.pathname.startsWith("/events")
-    ? "/events"
-    : location.pathname.startsWith("/approvals")
-      ? "/approvals"
-      : location.pathname.startsWith("/tools-audit")
-        ? "/tools-audit"
-        : location.pathname.startsWith("/knowledge/reviews")
-          ? "/knowledge/reviews"
-          : location.pathname.startsWith("/detection/governance")
-            ? "/detection/governance"
-            : location.pathname.startsWith("/dashboard")
-              ? "/dashboard"
-              : "/events";
+  const selectedKey = menuItems.find(({ key }) =>
+    key === location.pathname || location.pathname.startsWith(`${key}/`),
+  )?.key ?? "/events";
 
   return (
     <Layout style={{ minHeight: "100vh" }}>
@@ -85,7 +83,7 @@ export default function MainLayout() {
           theme="dark"
           mode="inline"
           selectedKeys={[selectedKey]}
-          items={menuItems}
+          items={scopedMenu ? menuItems.filter(({ key }) => probePages.has(key)) : menuItems}
           onClick={({ key }) => navigate(key)}
         />
       </Sider>
@@ -104,7 +102,7 @@ export default function MainLayout() {
         >
           <span>ShadowTrace — 多 Agent 安全运营系统</span>
           <Space size="middle">
-            <GlobalSearchBox />
+            {!scopedMenu && <GlobalSearchBox />}
             <Badge count={unreadCount} overflowCount={99} onClick={handleBellClick}>
               <BellOutlined style={{ fontSize: 18, cursor: "pointer" }} />
             </Badge>

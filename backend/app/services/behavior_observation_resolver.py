@@ -32,6 +32,7 @@ from app.models.detection_scope import (
     DetectionScopeLifecycleState,
 )
 from app.models.enums import SourceObjectKind
+from app.services import parameter_view
 from app.services.detection_scope_resolver import build_detection_scope_id
 
 _RAW_PAYLOAD_KEY_PATTERN = re.compile(
@@ -81,7 +82,13 @@ def _optional_float(value: Any) -> float | None:
     return max(0.0, min(100.0, score))
 
 
-def _extract_entity_refs(normalized: dict[str, Any]) -> list[BehaviorEntityRef]:
+def _extract_entity_refs(
+    normalized: dict[str, Any], *, source_product: str = ""
+) -> list[BehaviorEntityRef]:
+    if source_product in {"ohos_edr_probe", "ohos_probe"}:
+        from app.ingestion.probe_telemetry import probe_entity_refs
+
+        return probe_entity_refs(normalized)
     refs: list[BehaviorEntityRef] = []
     seen: set[tuple[str, str, str | None]] = set()
 
@@ -307,6 +314,27 @@ def build_behavior_observation(
         raise ValidationError("connector source objects cannot produce behavior observations")
 
     normalized = dict(row.normalized or {})
+    if row.source_product in {"ohos_edr_probe", "ohos_probe"} and not (
+        normalized.get("action") or normalized.get("event_action")
+    ):
+        # 历史快照按当前词表投影副本，不改来源、原始报文、旧告警或其审批状态。
+        from app.ingestion.probe_telemetry import PROBE_EVENT_NAMES, apply_probe_semantics
+
+        if str(normalized.get("source_event_name") or "") in PROBE_EVENT_NAMES:
+            apply_probe_semantics(normalized)
+    if row.source_product in {"ohos_edr_probe", "ohos_probe"}:
+        # 仅清洗已映射的行为，动作缺失仍走原有失败与回填流程。
+        if normalized.get("action") or normalized.get("event_action"):
+            normalized = parameter_view.safe_fields(normalized)
+    audit_product = row.source_product in {"account_audit", "business_audit", "upload_audit"}
+    if audit_product:
+        from app.ingestion.audit_sources import project_audit_source
+
+        normalized = project_audit_source(
+            row.source_product, normalized,
+            verified=row.source_object_type == "trusted-audit-v1" and row.connector_id.startswith("ta-")
+            and row.source_kind == "log" and row.source_record_id.startswith("audit-"),
+        )
     source_ref = BehaviorObservationSourceRef(
         source_product=row.source_product,
         connector_id=row.connector_id,
@@ -325,9 +353,30 @@ def build_behavior_observation(
     observation_id = build_observation_id(idempotency_key=idempotency_key)
     observed_at = _observed_at_from_row(row)
     ingested_at = row.ingested_at or datetime.now(UTC)
-    entity_refs = _extract_entity_refs(normalized)
+    if audit_product:
+        from app.ingestion.audit_sources import audit_entity_refs
+
+        entity_refs = audit_entity_refs(normalized)
+    else:
+        entity_refs = _extract_entity_refs(normalized, source_product=row.source_product)
     action = normalized.get("action") or normalized.get("event_action")
     category = normalized.get("category") or normalized.get("channel")
+    if not isinstance(action, str) or not action.strip():
+        action = None
+    if not isinstance(category, str) or not category.strip():
+        category = None
+    if row.source_product in {"ohos_edr_probe", "ohos_probe"} and not (
+        isinstance(action, str) and action.strip()
+    ):
+        raise ValidationError(
+            "empty_probe_action",
+            details={
+                "reason": "empty_probe_action",
+                "source_event_name": str(normalized.get("source_event_name") or ""),
+                "source_revision": int(row.current_state_version),
+                "source_schema": str(getattr(row, "schema_version", "")),
+            },
+        )
     detection_score = _optional_float(normalized.get("detection_score"))
     if detection_score is None and normalized.get("risk_score") is not None:
         # Explicitly ignore risk_score for detection semantics.
@@ -339,6 +388,12 @@ def build_behavior_observation(
         source_concurrency_token=row.current_concurrency_token,
         scope_binding_unverified=scope_binding_unverified,
     )
+    # 新增事实只保留投影后的业务字段和来源证据。参数值还可能出现在旧聚合键中。
+    if row.source_product in {"ohos_edr_probe", "ohos_probe"} and normalized.get("semantic_confidence"):
+        from app.ingestion.probe_telemetry import compact_report
+
+        compact_report(normalized)
+    attributes = _sanitize_attributes(normalized)
     body = {
         "observation_id": observation_id,
         "source_tenant_id": row.source_tenant_id,
@@ -349,7 +404,7 @@ def build_behavior_observation(
         "entity_refs": [item.model_dump(mode="json") for item in entity_refs],
         "action": action,
         "category": category,
-        "normalized_attributes": _sanitize_attributes(normalized),
+        "normalized_attributes": attributes,
         "detection_score": detection_score,
         "schema_version": BEHAVIOR_OBSERVATION_SCHEMA_VERSION,
         "projection_schema_version": BEHAVIOR_OBSERVATION_PROJECTION_SCHEMA_VERSION,
@@ -368,7 +423,7 @@ def build_behavior_observation(
         entity_refs=entity_refs,
         action=str(action) if action is not None else None,
         category=str(category) if category is not None else None,
-        normalized_attributes=_sanitize_attributes(normalized),
+        normalized_attributes=attributes,
         detection_score=detection_score,
         content_hash=content_hash,
         observation_hash=observation_hash,

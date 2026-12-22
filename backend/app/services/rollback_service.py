@@ -41,6 +41,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
+from app.adapters.ohos_probe.command import (
+    ALL_PROBE_TOOL_NAMES,
+    ProbeCommandValidationError,
+    build_recovery_operation,
+)
 from app.agents.rules.rollback_mapping import (
     get_rollback_tool,
     get_rollback_verify_tool,
@@ -272,6 +277,24 @@ class RollbackService:
                 tool_index = baseline_tool_index()
                 tool_meta = tool_index.get(rollback_tool)
                 action_level = str(tool_meta.action_level.value) if tool_meta else "l2"
+                rb_parameters = _rollback_parameters(original)
+                if original.tool_name in ALL_PROBE_TOOL_NAMES and rb_parameters is None:
+                    await self._audit.log_transition_in_session(
+                        session,
+                        original.event_id,
+                        from_status=original.status.value,
+                        to_status=None,
+                        operator=operator,
+                        reason=(
+                            f"Rollback rejected for {action_id}: probe parameters "
+                            f"cannot be inverted — {reason}"
+                        ),
+                    )
+                    return RollbackResult(
+                        action_id=action_id,
+                        rolled_back=False,
+                        warning="probe_rollback_not_invertible",
+                    )
 
                 # Stable idempotency key: ensures retry safety across executions.
                 rb_idem_material = "|".join(
@@ -321,7 +344,7 @@ class RollbackService:
                     execution_phase=ActionExecutionPhase.IMMEDIATE.value,
                     target_type=original.target_type,
                     target=original.target,
-                    parameters=original.parameters,
+                    parameters=rb_parameters,
                     status=rb_status.value,
                     auto_execute=rb_auto_execute,
                     reason=f"Rollback of {action_id}: {reason}"[:4096],
@@ -698,7 +721,7 @@ class RollbackService:
                         orm.Action.status == ActionStatus.SUCCESS.value,
                         # Only rollback actions whose effect has been
                         # independently confirmed (ISSUE-061 §统一命名 point 7).
-                        orm.Action.effect_verification_status == "verified",
+                        orm.Action.effect_verification_status.in_(("verified", "readback_verified")),
                         orm.Action.source_action_id.is_(None),
                         orm.Action.superseded_by_revision.is_(None),
                     )
@@ -816,7 +839,7 @@ class RollbackService:
                         orm.Action.action_category == ActionCategory.RESPONSE.value,
                         orm.Action.execution_phase == ActionExecutionPhase.IMMEDIATE.value,
                         orm.Action.status == ActionStatus.SUCCESS.value,
-                        orm.Action.effect_verification_status == "verified",
+                        orm.Action.effect_verification_status.in_(("verified", "readback_verified")),
                         orm.Action.source_action_id.is_(None),
                         orm.Action.superseded_by_revision.is_(None),
                         orm.Action.action_id.not_in(failed_ids),
@@ -1249,18 +1272,35 @@ def _adapter_supports_xdr_compensation(
     )
 
 
+def _rollback_parameters(original: ActionModel) -> dict[str, Any] | None:
+    """Copy parameters, flipping probe flags so the inverse command is executable."""
+    raw = dict(original.parameters or {})
+    if original.tool_name not in ALL_PROBE_TOOL_NAMES:
+        return raw
+    try:
+        previous = raw.get("previousIocUpdate") if isinstance(raw.get("previousIocUpdate"), dict) else None
+        recovery = build_recovery_operation(
+            original.tool_name,
+            raw,
+            previous_ioc_snapshot=previous,
+        )
+    except ProbeCommandValidationError:
+        return None
+    if not isinstance(recovery, dict):
+        return None
+    params = recovery.get("params")
+    return dict(params) if isinstance(params, dict) else None
+
+
 def _resolve_rollback_owner_and_compensation(
     original: ActionModel,
     *,
     adapter_registry: Any | None,
 ) -> tuple[ExecutionOwner, bool]:
-    """Local effect rollback always uses DIRECT_TOOL; adapter gates compensation.
-
-    Issue §实现步骤 point 1: DIRECT_TOOL path executes the rollback tool locally;
-    XDR_MANAGED compensation entity sync is handled separately via
-    COMPENSATION_RECORD when the disposition adapter declares support.
-    """
+    """Probe rollback goes out on the probe channel. Other tools stay local."""
     adapter_supports = _adapter_supports_xdr_compensation(original, adapter_registry)
+    if original.tool_name in ALL_PROBE_TOOL_NAMES:
+        return ExecutionOwner.XDR_MANAGED, adapter_supports
     return ExecutionOwner.DIRECT_TOOL, adapter_supports
 
 

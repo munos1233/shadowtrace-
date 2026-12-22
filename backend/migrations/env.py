@@ -11,7 +11,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -49,8 +49,21 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         compare_type=True,
     )
+    target = config.attributes.get("release_target")
     with context.begin_transaction():
+        if target:
+            # 0044 含并发索引和自动提交段。使用会话锁跨越提交点，NullPool 关闭连接时释放。
+            if not connection.scalar(text("SELECT pg_try_advisory_lock(3599, 69)")):
+                raise RuntimeError("已有发行迁移正在执行")
+            heads = context.get_context().get_current_heads()
+            if len(heads) > 1:
+                raise RuntimeError(f"数据库存在多个迁移头 {heads}")
         context.run_migrations()
+        if target:
+            from app.db.release_migration import verify_schema
+
+            verify_schema(connection, context.get_context().get_current_heads(), target)
+            config.attributes["release_verified"] = True
 
 
 async def run_migrations_online() -> None:

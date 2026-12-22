@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Response
 from redis.asyncio import Redis
 
 from app.core.celery_health import build_celery_health
+from app.core.auth import ROLE_ADMIN, require_roles
 from app.core.config import Settings, get_settings
 from app.db.session_provider import peek_session_provider, ping_postgres_url
 from app.models.knowledge_release import KNOWLEDGE_QUERY_PLAN_SCHEMA_VERSION
@@ -132,7 +133,25 @@ def _component_summary(*, status: str, mode: str, capability: dict[str, str]) ->
     }
 
 
+@router.get("/live")
+async def live() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@router.get("/ready")
 @router.get("/health")
+async def ready(settings: Annotated[Settings, Depends(get_settings)], response: Response) -> dict[str, str]:
+    from app.adapters.ohos_probe.server import get_ohos_probe_server
+
+    listener = get_ohos_probe_server()
+    ok = (await check_postgres(settings.database_url) == "ok"
+          and await check_redis(settings.redis_url) == "ok"
+          and (not settings.ohos_probe_enabled or listener.is_running))
+    response.status_code = 200 if ok else 503
+    return {"status": "ok" if ok else "unavailable"}
+
+
+@router.get("/ops/health", dependencies=[require_roles(ROLE_ADMIN)])
 async def health(
     settings: Annotated[Settings, Depends(get_settings)],
     response: Response,
@@ -150,29 +169,72 @@ async def health(
     playbook_resources = await _check_playbook_resources(settings)
     change_window_baseline = await _check_change_window_baseline(settings)
 
-    # Adapter summaries: Mock stays ok; live reports actual mode and must not
-    # claim overall=ok after a 401 / missing Sangfor credential.
     from app.adapters.factory import (
         disposition_adapter_component,
-        live_auth_failed,
         source_adapter_component,
     )
+    from app.adapters.ohos_probe.server import get_ohos_probe_server
 
     source_adapter = source_adapter_component(settings)
     disposition_adapter = disposition_adapter_component(settings)
-    adapter_auth_failed = False
-    try:
-        adapter_auth_failed = await live_auth_failed(settings)
-    except Exception:  # noqa: BLE001 — health must never raise
-        logger.debug("adapter auth probe failed", exc_info=True)
-        live_source = (settings.source_mode or "").strip().lower() == "sangfor_xdr"
-        live_kind = (settings.disposition_adapter_kind or "").strip().lower() == "sangfor_xdr"
-        adapter_auth_failed = live_source or live_kind
-    if adapter_auth_failed:
-        if (settings.source_mode or "").strip().lower() == "sangfor_xdr":
-            source_adapter = {**source_adapter, "status": "error"}
-        if (settings.disposition_adapter_kind or "").strip().lower() == "sangfor_xdr":
-            disposition_adapter = {**disposition_adapter, "status": "error"}
+    probe_server = get_ohos_probe_server(
+        host=settings.ohos_probe_bind_host,
+        port=settings.ohos_probe_bind_port,
+    )
+    if not settings.ohos_probe_enabled:
+        probe_listener = {"status": "disabled"}
+    elif probe_server.bind_error:
+        probe_listener = {
+            "status": "error",
+            "detail": probe_server.bind_error,
+            "host": probe_server.host,
+            "port": probe_server.port,
+        }
+    elif probe_server.is_running:
+        probe_listener = {
+            "status": "ok",
+            "host": probe_server.host,
+            "port": probe_server.bound_port,
+        }
+    else:
+        probe_listener = {"status": "not_started"}
+    if settings.ohos_probe_enabled:
+        from app.core.probe_access import probe_access_policy
+
+        policy = probe_access_policy()
+        probe_listener["disposition_failures"] = [
+            failure for failure in probe_server.session_manager.disposition_failures()
+            if policy is None or failure["device_id"] in policy.devices
+        ]
+        probe_listener["devices"] = [
+            {
+                "device_id": session.device_id,
+                "connected": session.connected,
+                "last_command_id": str(session.disposition_json.get("lastCommandId") or ""),
+                "last_command_status": session.command_status,
+                "last_all_succeeded": session.disposition_json.get("lastAllSucceeded")
+                if session.command_status in ("succeeded", "failed") else None,
+                "uptime_sec": session.uptime_sec,
+                "desired": session.disposition_json.get("desired")
+                if isinstance(session.disposition_json.get("desired"), list)
+                else [],
+            }
+            for session in probe_server.session_manager.list_sessions()
+            if policy is None or session.device_id in policy.devices
+        ]
+        from app.db.session import get_session_factory
+        from app.services import probe_delivery_health
+        from app.ingestion import trusted_audit
+
+        try:
+            async with get_session_factory()() as db:
+                probe_listener["outbox"] = await probe_delivery_health.health(db, settings, policy)
+                probe_listener["trusted_audit"] = await trusted_audit.source_health(db, policy)
+        except Exception:
+            logger.warning("探针调度或受信源诊断不可用", exc_info=True)
+            probe_listener.setdefault("outbox", {"status": "unavailable"})
+            probe_listener.setdefault("trusted_audit", {"status": "unavailable"})
+    probe_listener_failed = probe_listener["status"] in {"error", "not_started"}
     tool_provider = _component_summary(
         status="ok" if settings.tool_mode == "mock" else "degraded",
         mode=settings.tool_mode,
@@ -240,7 +302,7 @@ async def health(
     overall = "ok"
     if not hard_deps_ok or not embedding_ok:
         overall = "degraded"
-    elif adapter_auth_failed:
+    elif probe_listener_failed or probe_listener.get("outbox", {}).get("status", "ok") != "ok":
         overall = "degraded"
     elif not loaded_ok:
         overall = "degraded"
@@ -271,6 +333,7 @@ async def health(
     if (
         not hard_deps_ok
         or not embedding_ok
+        or probe_listener_failed
         or (llm_required and not llm_ok)
         or (playbook_required and not playbook_ok)
         or (baseline_required and not baseline_ok)
@@ -291,6 +354,7 @@ async def health(
         "change_window_baseline": change_window_baseline,
         "llm": llm_provider,
         "celery": celery_health,
+        "probe_listener": probe_listener,
         "source_adapter": source_adapter,
         "disposition_adapter": disposition_adapter,
         "tool_provider": tool_provider,

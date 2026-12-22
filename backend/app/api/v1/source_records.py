@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,8 +16,20 @@ from app.core.errors import DependencyUnavailableError, ValidationError
 from app.db import models as orm
 from app.models.enums import EventType, Severity, SourceDisposition, SourceObjectKind
 from app.models.source import SourceReference
+from app.services import parameter_view
 
 router = APIRouter(tags=["source"])
+service_router = APIRouter(tags=["trusted-audit"])
+
+
+@service_router.post("/ingestion/trusted-audit", status_code=status.HTTP_202_ACCEPTED)
+async def trusted_audit(
+    request: Request,
+    factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+) -> dict[str, Any]:
+    from app.ingestion.trusted_audit import ingest
+
+    return await ingest(request, factory)
 
 
 def _optional_enum(value: Any, enum_cls: type[Any], *, field_name: str) -> Any | None:
@@ -81,6 +93,11 @@ async def ingest_source_record(
     from app.services.event_service import IngestableSource
 
     _ = principal
+    if (
+        body.reference.connector_id.startswith("ta-")
+        or body.reference.source_object_type == "trusted-audit-v1"
+    ):
+        raise HTTPException(403, "保留审计来源")
     normalized = dict(body.normalized or {})
     raw = dict(body.raw_payload or {})
     title = str(normalized.get("title") or raw.get("title") or "").strip() or None
@@ -112,6 +129,15 @@ async def ingest_source_record(
             source_type=source_product,
         )
     )
+    if result.accepted and result.source_record_id:
+        from app.services.behavior_observation_projection import BehaviorObservationProjection
+        from app.services.cross_domain_case import schedule_cross_domain
+
+        projected = await BehaviorObservationProjection(
+            event_service.session_factory
+        ).on_source_record_persisted(result.source_record_id)
+        if projected:
+            schedule_cross_domain(event_service.session_factory)
     return s.IngestSourceRecordResponse(
         source_record_id=result.source_record_id,
         event_id=result.event_id,
@@ -140,7 +166,7 @@ async def get_source_record(
                 return s.SourceRecordResponse(
                     source_record_id=obj.source_record_id,
                     reference=_reference_from_source_object(obj),
-                    normalized=dict(obj.normalized or {}),
+                    normalized=parameter_view.safe_fields(dict(obj.normalized or {})),
                     current_source_disposition=current_disposition,
                     source_sync_state=obj.source_sync_state,
                 )

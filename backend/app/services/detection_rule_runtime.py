@@ -34,6 +34,7 @@ from app.models.feature_snapshot import (
     FeatureWindowKind,
 )
 from app.services.behavior_observation_service import row_to_behavior_observation
+from app.services.cross_context import active, sequence_scope
 from app.services.detection_rule_resolver import (
     build_candidate_detection,
     build_runtime_error_id,
@@ -47,6 +48,7 @@ from app.services.feature_snapshot_resolver import (
     row_to_detection_baseline,
     row_to_feature_snapshot,
 )
+from app.services.incident_publication import current_candidate, current_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -101,14 +103,18 @@ class DetectionRuleRuntimeService:
         window_start: datetime,
         upper_bound: datetime,
         max_scan: int,
+        sequence: bool = False,
     ) -> list[BehaviorObservation]:
         rows = list(
             await session.scalars(
                 select(orm.BehaviorObservation)
                 .where(
                     and_(
+                        active(orm.BehaviorObservation),
                         orm.BehaviorObservation.source_tenant_id == source_tenant_id,
-                        orm.BehaviorObservation.detection_scope_id == detection_scope_id,
+                        sequence_scope(orm.BehaviorObservation, detection_scope_id)
+                        if sequence
+                        else orm.BehaviorObservation.detection_scope_id == detection_scope_id,
                         orm.BehaviorObservation.observed_at >= ensure_utc(window_start),
                         orm.BehaviorObservation.observed_at <= ensure_utc(upper_bound),
                     )
@@ -369,6 +375,7 @@ class DetectionRuleRuntimeService:
         }:
             observations = await self._load_observations(
                 session,
+                sequence=rule.operator is RuleOperatorKind.EVENT_SEQUENCE,
                 source_tenant_id=package.source_tenant_id,
                 detection_scope_id=rule.detection_scope_id,
                 window_start=window_start,
@@ -588,8 +595,14 @@ class DetectionRuleRuntimeService:
         candidate_detection_id: str,
     ) -> CandidateDetection | None:
         async with self._session_factory() as session:
-            row = await session.get(orm.CandidateDetection, candidate_detection_id)
-            if row is None or row.source_tenant_id != source_tenant_id:
+            row = await session.scalar(
+                select(orm.CandidateDetection).where(
+                    orm.CandidateDetection.candidate_detection_id == candidate_detection_id,
+                    orm.CandidateDetection.source_tenant_id == source_tenant_id,
+                    current_candidate(),
+                )
+            )
+            if row is None:
                 return None
             return row_to_candidate_detection(row)
 
@@ -597,7 +610,10 @@ class DetectionRuleRuntimeService:
         self,
         query: CandidateDetectionQuery,
     ) -> CandidateDetectionListResult:
-        filters = [orm.CandidateDetection.source_tenant_id == query.source_tenant_id]
+        filters = [
+            orm.CandidateDetection.source_tenant_id == query.source_tenant_id,
+            current_candidate(),
+        ]
         if query.detection_scope_id is not None:
             filters.append(orm.CandidateDetection.detection_scope_id == query.detection_scope_id)
         if query.package_id is not None:
@@ -625,3 +641,27 @@ class DetectionRuleRuntimeService:
             page_size=query.page_size,
             items=[row_to_candidate_detection(row) for row in rows],
         )
+
+    async def list_weak_contexts(self, source_tenant_id: str) -> list[dict[str, object]]:
+        async with self._session_factory() as session:
+            rows = list(
+                await session.scalars(
+                    select(orm.SequenceWeakContext)
+                    .where(
+                        orm.SequenceWeakContext.source_tenant_id == source_tenant_id,
+                        current_evidence(orm.SequenceWeakContext.observation_ids),
+                    )
+                    .order_by(orm.SequenceWeakContext.created_at.desc())
+                    .limit(50)
+                )
+            )
+        return [
+            {
+                "note_id": row.note_id,
+                "reason": row.reason,
+                "subject_strength": row.subject_strength,
+                "observation_ids": list(row.observation_ids or []),
+                "rule_id": row.rule_id,
+            }
+            for row in rows
+        ]

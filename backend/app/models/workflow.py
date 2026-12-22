@@ -597,6 +597,8 @@ class TransitionContext(BaseModel):
     has_entity_side_effect_actions: bool = False
     # CLOSED gate projection
     report_exists: bool = False
+    # 由状态机依据真实来源与人工身份设置。探针没有外部事件关单接口。
+    local_probe_close: bool = False
     force_close: bool = False
     applicable_required_actions: list[ClosedGateActionView] = Field(default_factory=list)
     terminal_event_writeback: TerminalEventWritebackView | None = None
@@ -979,6 +981,9 @@ def validate_closed_gate(ctx: TransitionContext) -> None:
     )
     if convergence_violation is not None:
         raise_side_effect_convergence_error(convergence_violation)
+
+    if ctx.local_probe_close:
+        return
 
     # disposition_policy=required — shared writeback predicate (ISSUE-171).
     violation = check_required_writeback_close_gate(ctx.applicable_required_actions)

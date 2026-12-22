@@ -39,8 +39,8 @@
         },
         "event_id": {
           "type": "string",
-          "pattern": "^evt-[0-9]{8}-[0-9a-f]{8}$",
-          "description": "Canonical event identifier (§4.7.1)."
+          "pattern": "^evt-[0-9]{8}-[0-9a-f]{8,32}$",
+          "description": "Canonical event identifier (§4.7.1). 128-bit (32 hex) internal id; legacy 8-hex ids accepted during migration. The 8-hex short number is display/search only."
         },
         "sequence": {
           "type": "integer",
@@ -248,7 +248,7 @@
       "properties": {
         "action_id": {
           "type": "string",
-          "pattern": "^act-[0-9a-f]{8}$"
+          "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$"
         },
         "action_name": {
           "type": "string"
@@ -287,7 +287,7 @@
       "properties": {
         "action_id": {
           "type": "string",
-          "pattern": "^act-[0-9a-f]{8}$"
+          "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$"
         },
         "decision": {
           "type": "string",
@@ -315,7 +315,7 @@
       "properties": {
         "action_id": {
           "type": "string",
-          "pattern": "^act-[0-9a-f]{8}$"
+          "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$"
         },
         "action_name": {
           "type": "string"
@@ -347,7 +347,7 @@
       "properties": {
         "action_id": {
           "type": "string",
-          "pattern": "^act-[0-9a-f]{8}$"
+          "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$"
         },
         "verification_result": {
           "type": "string",
@@ -482,7 +482,7 @@
         },
         "action_id": {
           "type": "string",
-          "pattern": "^act-[0-9a-f]{8}$"
+          "pattern": "^act-(?:[0-9a-f]{8}|[0-9a-f]{32})$"
         },
         "target_count": {
           "type": "integer",

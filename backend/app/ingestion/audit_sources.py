@@ -1,0 +1,299 @@
+"""Closed actions for account, business, and upload audits.
+
+Incomplete records keep their source object. They do not receive an action or a
+strong account subject, and probe events are not rewritten here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from app.audit_export.contract import EXCEPTIONS as _EXCEPTIONS
+from app.models.behavior_observation import BehaviorEntityRef
+
+ACCOUNT_AUDIT = "account_audit"
+BUSINESS_AUDIT = "business_audit"
+UPLOAD_AUDIT = "upload_audit"
+AUDIT_PRODUCTS = frozenset({ACCOUNT_AUDIT, BUSINESS_AUDIT, UPLOAD_AUDIT})
+
+_LOGIN = frozenset({"login", "anomalous_login"})
+_BUSINESS = frozenset({"sensitive_access", "bulk_read"})
+_RESULTS = frozenset({"success", "failure", "denied", "partial"})
+_DIRECTIONS = frozenset({"upload", "outbound"})
+_CATEGORIES = {
+    "login": "identity",
+    "anomalous_login": "identity",
+    "privilege_change": "identity",
+    "sensitive_access": "data_access",
+    "bulk_read": "data_access",
+    "egress": "data_exfiltration",
+}
+
+
+def process_key(device: str, attrs: dict[str, Any]) -> str | None:
+    """与签发声明使用完全相同的进程身份；不从包名或网络地址推导。"""
+    nested = attrs.get("attributes") if isinstance(attrs.get("attributes"), dict) else {}
+    data = {**nested, **attrs}
+    keys = (
+        "boot_id",
+        "process_observer_id",
+        "uid",
+        "pid",
+        "process_start_ticks",
+        "process_exec_generation",
+    )
+    values = [data.get(k) for k in keys]
+    if not device or not all(isinstance(v, str) and v for v in values[:2]):
+        return None
+    if not all(type(v) is int and v > 0 for v in values[2:]) or values[2] < 200000:
+        return None
+    return _fingerprint(json.dumps([device, *values], separators=(",", ":")))
+
+
+def project_audit_source(
+    product: str, normalized: dict[str, Any], *, verified=False
+) -> dict[str, Any]:
+    """Return observation attributes. Action stays absent until every required field is present."""
+    accounts = _accounts(normalized)
+    session = _text(normalized.get("session_id"))
+    exception = _exception(normalized)
+    if exception == "permission_revocation" and not verified:
+        exception = ""
+    requested = _requested_action(product, normalized)
+    projected: dict[str, Any] = {"source_class": product}
+    if len(accounts) == 1:
+        projected["account_id"] = accounts[0]
+    if session:
+        projected["session_id"] = session
+    if exception:
+        projected["audit_exception"] = exception
+    location = _coarse(normalized.get("coarse_location"))
+    if location:
+        projected["location_fingerprint"] = _fingerprint(location)
+    device = _text(normalized.get("trusted_device"))
+    if verified:
+        projected["audit_issuer"] = normalized["audit_issuer"]
+        if normalized.get("withdrawn"):
+            projected["withdrawn"] = True
+            return projected
+        for key in (
+            "baseline_samples",
+            "object_class",
+            "destination_trust",
+            "session_instance",
+            "audit_realm",
+        ):
+            if key in normalized:
+                projected[key] = normalized[key]
+        if normalized.get("binding"):
+            binding = normalized["binding"]
+            projected["binding_key"] = process_key(device, binding)
+            projected["binding"] = binding
+            projected["binding_start"] = normalized["occurred_at"]
+    if device and (product == ACCOUNT_AUDIT or verified):
+        projected["trusted_device_fingerprint"] = _fingerprint(device)
+        # 必须是账号审计显式提供的设备本地用户。业务账号、UID、包名均不换算。
+        local_user = normalized.get("ohos_user_id")
+        if type(local_user) is int and 0 <= local_user <= 2**31 - 1:
+            projected["ohos_user_id"] = local_user
+    destination = _text(normalized.get("destination"))
+    if destination and product == UPLOAD_AUDIT:
+        projected["destination_fingerprint"] = _fingerprint(destination)
+    quantity = _upload_quantity(normalized) if product == UPLOAD_AUDIT else _quantity(normalized)
+    if quantity is not None:
+        projected["quantity"] = quantity
+    direction = _text(normalized.get("direction"))
+    if direction in _DIRECTIONS:
+        projected["direction"] = direction
+    if normalized.get("new_device") is True:
+        projected["new_device"] = True
+    result = _text(normalized.get("result"))
+    if requested in _LOGIN:
+        result = _text(normalized.get("login_result"))
+    if result in _RESULTS:
+        projected["result"] = result
+    if product == UPLOAD_AUDIT:
+        for name in ("upload_bytes", "object_count"):
+            if type(normalized.get(name)) is int and normalized[name] >= 0:
+                projected[name] = normalized[name]
+        # 旧来源可能把读取统计塞进上传记录。没有传输计量字段时仅保留原观察，
+        # 不把读操作的成功结果晋升为上传线索。有独立传输证据时仍照常判定。
+        if (
+            not verified
+            and not {"upload_bytes", "object_count"}.intersection(projected)
+            and {"read_count", "read_object", "access_object"}.intersection(normalized)
+        ):
+            return projected
+        # 不完整结果及微量传输保留待核信号，不得完成外发规则。
+        if (
+            requested == "egress"
+            and not exception
+            and len(accounts) == 1
+            and session
+            and destination
+            and direction in _DIRECTIONS
+        ):
+            reason = None
+            if "result" in normalized and not isinstance(normalized["result"], str):
+                return projected
+            if result in ("failure", "denied"):
+                if verified:
+                    projected.update(action="egress_failed", category="transfer_attempt")
+                return projected
+            if not quantity and result in ("", "unknown"):
+                # 同时缺传输量和结果时只留观察，尚无证据支持一次上传尝试。
+                return projected
+            if result != "success":
+                reason = "result_unconfirmed"
+            elif not quantity:
+                reason = "quantity_unknown"
+            elif projected.get("upload_bytes", 0) <= 1 and projected.get("object_count", 0) <= 1:
+                reason = "minimal_volume"
+            if reason:
+                projected.update(
+                    action="egress_review", category="transfer_review", review_reason=reason
+                )
+                return projected
+    if verified and requested == "sensitive_access" and projected.get("object_class") == "ordinary":
+        # 上游动作与分类相矛盾。保留原始读取量，不能把普通对象写成敏感读取。
+        return projected
+    if _complete(product, normalized, accounts, session, requested) and not exception:
+        projected["action"] = requested
+        projected["category"] = _CATEGORIES[requested]
+    return projected
+
+
+def audit_entity_refs(projected: dict[str, Any]) -> list[BehaviorEntityRef]:
+    """One account plus its session. A trusted device is only an auxiliary entity."""
+    if "action" not in projected:
+        return []
+    account = projected.get("account_id")
+    session = projected.get("session_id")
+    if not isinstance(account, str) or not isinstance(session, str):
+        return []
+    refs = [
+        BehaviorEntityRef(entity_type="user", entity_id=account, role="subject"),
+        BehaviorEntityRef(entity_type="session", entity_id=session, role="session"),
+    ]
+    device = projected.get("trusted_device_fingerprint")
+    if isinstance(device, str) and device:
+        refs.append(BehaviorEntityRef(entity_type="device", entity_id=device, role="auxiliary"))
+    return refs
+
+
+def _complete(
+    product: str,
+    normalized: dict[str, Any],
+    accounts: list[str],
+    session: str,
+    requested: str,
+) -> bool:
+    if (
+        product not in AUDIT_PRODUCTS
+        or len(accounts) != 1
+        or not session
+        or requested not in _CATEGORIES
+    ):
+        return False
+    if product == ACCOUNT_AUDIT and requested in _LOGIN:
+        located = _coarse(normalized.get("coarse_location")) or normalized.get("new_device") is True
+        trusted = bool(_text(normalized.get("trusted_device")))
+        # 失败登录可以保留来源，但不能当作成功的异常登录步骤。
+        return _text(normalized.get("login_result")) == "success" and (
+            requested == "login" or (trusted and bool(located))
+        )
+    if product == ACCOUNT_AUDIT and requested == "privilege_change":
+        outcome = _text(normalized.get("result"))
+        return ("result" not in normalized or outcome == "success") and bool(
+            _text(normalized.get("privilege")) or _text(normalized.get("account_operation"))
+        )
+    if product == BUSINESS_AUDIT and requested in _BUSINESS:
+        return (
+            bool(_text(normalized.get("read_object")) or _text(normalized.get("access_object")))
+            and (_text(normalized.get("result")) == "success")
+            and _quantity(normalized) is not None
+        )
+    if product == UPLOAD_AUDIT and requested == "egress":
+        outcome = _text(normalized.get("result"))
+        return (
+            bool(_text(normalized.get("destination")))
+            and _text(normalized.get("direction")) in _DIRECTIONS
+            and (_upload_quantity(normalized) is not None)
+            and outcome == "success"
+        )
+    return False
+
+
+def _requested_action(product: str, normalized: dict[str, Any]) -> str:
+    raw = normalized.get("audit_action") or normalized.get("action")
+    if not isinstance(raw, str):
+        return ""
+    verb = raw.strip()
+    if product == ACCOUNT_AUDIT and verb in {"login", "anomalous_login", "privilege_change"}:
+        return verb
+    if product == BUSINESS_AUDIT and verb in _BUSINESS:
+        return verb
+    if product == UPLOAD_AUDIT and verb == "egress":
+        return verb
+    return ""
+
+
+def _accounts(normalized: dict[str, Any]) -> list[str]:
+    many = normalized.get("accounts")
+    if isinstance(many, list):
+        return [item.strip() for item in many if isinstance(item, str) and item.strip()]
+    one = normalized.get("account") or normalized.get("account_id")
+    if isinstance(one, str) and one.strip():
+        return [one.strip()]
+    return []
+
+
+def _exception(normalized: dict[str, Any]) -> str:
+    raw = normalized.get("audit_exception")
+    if isinstance(raw, str) and raw.strip() == "permission_revocation":
+        return (
+            "permission_revocation" if normalized.get("audit_action") == "privilege_change" else ""
+        )
+    if isinstance(raw, str) and raw.strip() in _EXCEPTIONS:
+        return raw.strip()
+    return ""
+
+
+def _quantity(normalized: dict[str, Any]) -> int | None:
+    return _number(normalized, "quantity", "read_count")
+
+
+def _upload_quantity(normalized: dict[str, Any]) -> int | None:
+    return _number(normalized, "upload_bytes", "object_count")
+
+
+def _number(normalized: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        value = normalized.get(key)
+        if type(value) is int and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def _coarse(value: Any) -> str:
+    text = _text(value)
+    if not text or _looks_precise(text):
+        return ""
+    return text
+
+
+def _looks_precise(value: str) -> bool:
+    if any(separator in value for separator in ("/", "\\", "@")):
+        return True
+    parts = value.split(".")
+    return len(parts) == 4 and all(part.isdigit() for part in parts)
+
+
+def _fingerprint(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""

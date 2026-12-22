@@ -12,7 +12,7 @@ import {
 function baseDetail(overrides: Partial<EventDetailResponse> = {}): EventDetailResponse {
   const event = {
     event_id: "evt-1",
-    event_type: "account_anomaly" as const,
+    event_type: "A9_SYS_LOG" as const,
     title: "test",
     description: "test",
     status: "reporting" as const,
@@ -29,12 +29,13 @@ function baseDetail(overrides: Partial<EventDetailResponse> = {}): EventDetailRe
       files: [],
     },
     creation_source_ref: {
-      source_id: "mock",
-      source_type: "xdr",
-      object_kind: "event",
-      object_id: "obj-1",
-      source_status_raw: "OPEN",
-    },
+        source_product: "xdr",
+        source_tenant_id: "tenant-test",
+        connector_id: "mock",
+        source_kind: "event",
+        source_object_id: "obj-1",
+        source_status_raw: "OPEN",
+      },
     source_reference_snapshots: [],
     current_primary_source_record_id: null,
     disposition_source_ref: null,

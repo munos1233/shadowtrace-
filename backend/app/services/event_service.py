@@ -57,6 +57,7 @@ from app.models.security_event import EventSummary, SecurityEvent
 from app.models.source import SourceReference
 from app.models.tool_meta import TERMINAL_DISPOSITION_TOOL
 from app.models.workflow import TransitionContext, validate_verdict_status
+from app.services import parameter_view
 from app.services.classification import (
     CLASSIFICATION_OVERRIDE_KEY,
     TRIAGE_RESULT_KEY,
@@ -262,7 +263,7 @@ def _failed_ingest_result(exc: ValidationError, source: IngestableSource) -> Ing
 def _ingest_result_from_bundle(bundle: _CreateBundle) -> IngestResult:
     return IngestResult(
         source_record_id=bundle.source_record_id,
-        event_id=bundle.event.event_id,
+        event_id=None if bundle.event is None else bundle.event.event_id,
         accepted=True,
         created=bundle.created,
         promoted=bundle.promoted,
@@ -271,7 +272,7 @@ def _ingest_result_from_bundle(bundle: _CreateBundle) -> IngestResult:
         source_object_id=bundle.source_object_id,
         source_revision=bundle.source_revision,
         correlation_outcome=_bundle_correlation_outcome(bundle),
-        event_revision=int(bundle.event.row_version or 1),
+        event_revision=None if bundle.event is None else int(bundle.event.row_version or 1),
         link_disposition=_link_role_to_disposition(bundle.link_role),
     )
 
@@ -286,7 +287,7 @@ class EventListResult:
 
 @dataclass
 class _CreateBundle:
-    event: orm.SecurityEvent
+    event: orm.SecurityEvent | None
     source_record_id: str
     created: bool
     promoted: bool = False
@@ -339,11 +340,21 @@ def _entities_from_source_ref(
     """Project validated structured source fields into SecurityEvent.entities JSON."""
     if not normalized:
         return {}
-    enrichment = enrich_entities_from_source([(ref, normalized)])
+    enrichment = enrich_entities_from_source([(ref, parameter_view.safe_fields(normalized))])
     validated = validate_entity_set(enrichment.entity_set, provenance="source")
     if validated.entity_set == EntitySet():
         return {}
     return validated.entity_set.model_dump(mode="json")
+
+
+_OHOS_USER_SESSION_FIELDS = (
+    "user_id", "previous_user_id", "user_context_source", "account_operation",
+    "account_operation_code", "previous_state", "new_state",
+)
+_OHOS_EXEC_EVIDENCE_FIELDS = (
+    "command_line_signal", "hap_signature", "executable_integrity", "signature_source_event_id",
+    "signature_evidence",
+)
 
 
 def _normalized_baseline_from_dict(
@@ -353,17 +364,55 @@ def _normalized_baseline_from_dict(
 ) -> dict[str, Any] | None:
     """Project immutable source baseline fields for ISSUE-102 risk floor."""
     baseline: dict[str, Any] = {}
+    normalized = parameter_view.safe_fields(normalized)
     if isinstance(normalized, dict):
+        if parameter_view.is_parameter(normalized):
+            baseline.update(normalized)
         raw_score = normalized.get("risk_score")
         if raw_score is not None:
             try:
                 baseline["risk_score"] = max(0, min(100, int(raw_score)))
             except (TypeError, ValueError):
                 pass
-        for key in ("event_type", "alert_type", "scenario"):
+        for key in (
+            "event_type",
+            "alert_type",
+            "scenario",
+            "probe_severity",
+            "chain_rule_id",
+            "ioc_rule_id",
+            "source_event_name",
+            "window_agg_count",
+            "ransomware_batch",
+            "command_candidate",
+            "command_generation",
+            "reported_probe_severity",
+            "agg_key",
+            "ioc_matched",
+            "rule_matched",
+            "rule_id",
+            "match_kind",
+            "priority_delivery",
+            "stage_reason",
+            "stage_outcome",
+            "reported_probe_severity",
+            "auto_investigate",
+            "explicit_alert",
+            "probe_policy_evidence",
+            "audit_only",
+            "pid",
+            "cmdline",
+            "bundle_name",
+            "process_name",
+            "device_id",
+            "uid",
+            *_OHOS_EXEC_EVIDENCE_FIELDS,
+        ):
             value = normalized.get(key)
-            if value is not None:
+            if value is not None and value != "":
                 baseline[key] = value
+        if normalized.get("user_context_source"):
+            baseline.update({key: normalized[key] for key in _OHOS_USER_SESSION_FIELDS if key in normalized})
     if event_type and "event_type" not in baseline:
         baseline["event_type"] = event_type
     return baseline or None
@@ -414,7 +463,35 @@ def _source_snapshot_from_row(row: orm.SecurityEvent) -> dict[str, Any]:
         fallback = _normalized_baseline_from_dict(None, event_type=row.event_type)
         if fallback:
             snapshot["normalized"] = fallback
-    return snapshot
+    return parameter_view.safe_snapshot(snapshot)
+
+
+def _attributes_from_event_row(row: orm.SecurityEvent, creation: SourceReference) -> dict[str, Any]:
+    """Project device identity from the frozen snapshot. The event table has no attributes column."""
+    attributes: dict[str, Any] = {}
+    raw = parameter_view.safe_snapshot(row.raw_alert_snapshot) if isinstance(row.raw_alert_snapshot, dict) else {}
+    normalized = raw.get("normalized") if isinstance(raw.get("normalized"), dict) else {}
+    nested = normalized.get("attributes") if isinstance(normalized.get("attributes"), dict) else {}
+    device_id = ""
+    for candidate in (normalized.get("device_id"), nested.get("device_id"), creation.connector_id):
+        if isinstance(candidate, str) and candidate.strip():
+            device_id = candidate.strip()
+            break
+    if device_id and creation.source_product in {"ohos_edr_probe", "ohos_probe"}:
+        attributes["device_id"] = device_id
+    elif isinstance(normalized.get("device_id"), str) and str(normalized.get("device_id")).strip():
+        attributes["device_id"] = str(normalized.get("device_id")).strip()
+    for key in ("uid", "pid", "bundle_name", "cmdline", "comm", "exe_path"):
+        value = normalized.get(key)
+        if value in (None, ""):
+            value = nested.get(key)
+        if value not in (None, ""):
+            attributes[key] = value
+    if creation.source_product in {"ohos_edr_probe", "ohos_probe"}:
+        if normalized.get("user_context_source"):
+            attributes.update({key: normalized[key] for key in _OHOS_USER_SESSION_FIELDS if key in normalized})
+        attributes.update({key: normalized[key] for key in _OHOS_EXEC_EVIDENCE_FIELDS if key in normalized})
+    return attributes
 
 
 def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
@@ -431,7 +508,12 @@ def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
             "security event source reference is not valid",
             details={"event_id": row.event_id, "error_count": len(exc.errors())},
         ) from exc
+    parameter = parameter_view.is_parameter(row.raw_alert_snapshot)
     entities_raw = row.entities or {}
+    if parameter:
+        # 保留已授权的主机维度，禁止把历史通知中的服务进程重新拼为操作主体。
+        device = creation.connector_id
+        entities_raw = {"hosts": [{"entity_id": f"host:{device}", "hostname": device}]}
     try:
         entities = EntitySet.model_validate(entities_raw)
     except Exception:  # noqa: BLE001 — tolerate sparse ORM JSON
@@ -439,8 +521,8 @@ def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
     return SecurityEvent(
         event_id=row.event_id,
         event_type=EventType(row.event_type),
-        title=row.title,
-        description=row.description or "",
+        title=parameter_view.TITLE if parameter else row.title,
+        description=parameter_view.DESCRIPTION if parameter else row.description or "",
         status=EventStatus(row.status),
         severity=Severity(row.severity),
         risk_score=int(row.risk_score or 0),
@@ -453,7 +535,7 @@ def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
         disposition_source_ref=disposition,
         disposition_policy=DispositionPolicy(row.disposition_policy),
         raw_alert_ids=list(row.raw_alert_ids or []),
-        raw_alert_snapshot=row.raw_alert_snapshot,
+        raw_alert_snapshot=parameter_view.safe_snapshot(row.raw_alert_snapshot),
         source_type=row.source_type,
         occurred_at=row.occurred_at,
         created_at=row.created_at,
@@ -463,7 +545,8 @@ def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
         degraded_flags=[str(f) for f in (row.degraded_flags or [])],
         escalated=bool(row.escalated),
         external_unsynced=bool(row.external_unsynced),
-        event_context_snapshot=row.event_context_snapshot,
+        event_context_snapshot=parameter_view.safe_context(row.event_context_snapshot),
+        attributes=_attributes_from_event_row(row, creation),
         row_version=int(row.row_version or 1),
         classification_source=derive_classification_source(
             degraded_flags=[str(f) for f in (row.degraded_flags or [])],
@@ -548,17 +631,18 @@ class EventService:
             if fail_soft:
                 return _failed_ingest_result(exc, source_object)
             raise
-        await self._post_create_side_effects(
-            bundle.event,
-            force_context_refresh=not bundle.idempotent,
-            publish_event=bundle.created or bundle.promoted,
-        )
-        if bundle.intent_ids and self._investigation_intent is not None:
-            self._investigation_intent.schedule_dispatch(
-                event_id=bundle.event.event_id,
-                intent_id=bundle.intent_ids[0] if len(bundle.intent_ids) == 1 else None,
-                trigger="ingest",
+        if bundle.event is not None:
+            await self._post_create_side_effects(
+                bundle.event,
+                force_context_refresh=not bundle.idempotent,
+                publish_event=bundle.created or bundle.promoted,
             )
+            if bundle.intent_ids and self._investigation_intent is not None:
+                self._investigation_intent.schedule_dispatch(
+                    event_id=bundle.event.event_id,
+                    intent_id=bundle.intent_ids[0] if len(bundle.intent_ids) == 1 else None,
+                    trigger="ingest",
+                )
         for merged_event_id in bundle.merged_event_ids:
             await self._store.delete_cached_context(merged_event_id)
         return _ingest_result_from_bundle(bundle)
@@ -590,7 +674,7 @@ class EventService:
         source_type: str = "file",
         *,
         title: str | None = None,
-        event_type: EventType = EventType.OTHER,
+        event_type: EventType = EventType.A1_PROCESS,
         severity: Severity = Severity.LOW,
         occurred_at: datetime | None = None,
         primary_entity: str | None = None,
@@ -936,6 +1020,7 @@ class EventService:
             source_tenant_id=tenant_id,
             connector_ids=connector_ids,
             source_object_id=(event.creation_source_ref.source_object_id or "").strip() or None,
+            source_product=event.creation_source_ref.source_product,
         )
 
     # Whitelist of columns allowed for sort_by in list_events.
@@ -963,10 +1048,15 @@ class EventService:
         page_size: int = 20,
         sort_by: str | None = None,
         sort_order: str | None = None,
+        probe_scope: tuple[str, frozenset[str]] | None = None,
     ) -> EventListResult:
         page = max(1, page)
         page_size = min(max(1, page_size), 200)
         filters: list[Any] = []
+        if probe_scope is not None:
+            from app.core.probe_access import event_scope_filter
+
+            filters.append(event_scope_filter(*probe_scope))
         if status is not None:
             filters.append(
                 orm.SecurityEvent.status
@@ -2091,13 +2181,24 @@ class EventService:
             from app.models.report import ReportSection
             from app.services.report_quality import report_quality_from_row
 
+            frozen = await session.scalar(
+                select(orm.SecurityEvent.raw_alert_snapshot).where(orm.SecurityEvent.event_id == row.event_id)
+            )
             sections = [ReportSection.model_validate(item) for item in (row.sections or [])]
+            title, summary = row.title, row.summary
+            if parameter_view.is_parameter(frozen):
+                title = parameter_view.safe_derived(title, frozen)
+                summary = parameter_view.safe_derived(summary, frozen)
+                for section in sections:
+                    section.title = parameter_view.safe_derived(section.title, frozen)
+                    section.content = parameter_view.safe_derived(section.content, frozen)
+                    section.data = parameter_view.safe_derived(section.data, frozen)
             warnings, error_detail = observability_from_sections(sections)
             return InvestigationReport(
                 report_id=row.report_id,
                 event_id=row.event_id,
-                title=row.title,
-                summary=row.summary,
+                title=title,
+                summary=summary,
                 sections=sections,
                 final_verdict=FinalVerdict(row.final_verdict),
                 risk_score=int(row.risk_score),
@@ -2378,14 +2479,19 @@ class EventService:
                 writer="EventService",
             )
         if self._bus is not None and publish_event:
+            payload = {
+                "event_id": row.event_id,
+                "event_type": row.event_type,
+                "severity": row.severity,
+                "created_at": row.created_at.isoformat(),
+            }
+            source = row.creation_source_ref
+            if isinstance(source, dict) and isinstance(source.get("source_product"), str):
+                payload["source_product"] = source["source_product"]
             await self._bus.publish_event(
                 row.event_id,
                 "event_created",
-                {
-                    "status": row.status,
-                    "event_type": row.event_type,
-                    "title": row.title,
-                },
+                payload,
             )
 
     async def _ensure_source_snapshot(
@@ -2539,7 +2645,7 @@ class EventService:
         async with self._session_factory() as session:
             async with session.begin():
                 await self._ensure_connector(session, source)
-                obj = await self._upsert_source_object(session, source, source_record_id)
+                obj, source_state = await self._upsert_source_object(session, source, source_record_id)
 
                 # Idempotent: same source object already linked.
                 existing_link = await session.scalar(
@@ -2561,7 +2667,10 @@ class EventService:
                         event=event,
                         source_record_id=source_record_id,
                         created=False,
-                        idempotent=True,
+                        # 已绑定告警仍可收到新的执行反证。只刷新证据，不重复建警或派任务。
+                        idempotent=not (
+                            source_state == "update" and (source.normalized or {}).get("exec_revision")
+                        ),
                         source_object_id=ref.source_object_id,
                         source_revision=int(obj.current_state_version),
                         link_role=existing_link.role,
@@ -2587,6 +2696,21 @@ class EventService:
                     if promoted is not None:
                         return promoted
 
+                # 探针遥测只保留来源。同一对象的后续版本出现告警条件时才提升一次。
+                from app.ingestion.probe_telemetry import is_probe_product, requires_security_event
+
+                if is_probe_product(ref.source_product, source.source_type):
+                    alert = requires_security_event(source.normalized or {})
+                    if not alert or source_state == "unchanged":
+                        return _CreateBundle(
+                            event=None,
+                            source_record_id=source_record_id,
+                            created=source_state == "insert" and not alert,
+                            idempotent=source_state == "unchanged",
+                            source_object_id=ref.source_object_id,
+                            source_revision=int(obj.current_state_version),
+                        )
+
                 # Fresh event (provisional for orphan alert; primary for incident/other).
                 event = await self._create_new_event(
                     session, source, obj, source_record_id, occurred
@@ -2603,10 +2727,12 @@ class EventService:
                     link_role=link_role,
                     created_or_promoted=True,
                 )
+                probe_update = is_probe_product(ref.source_product, source.source_type) and source_state == "update"
                 return _CreateBundle(
                     event=event,
                     source_record_id=source_record_id,
-                    created=True,
+                    created=not probe_update,
+                    promoted=probe_update,
                     intent_ids=(intent_id,) if intent_id else (),
                     source_object_id=ref.source_object_id,
                     source_revision=int(obj.current_state_version),
@@ -2665,6 +2791,10 @@ class EventService:
             return connector
         settings = get_settings()
         is_mock = ref.source_product == "mock_xdr" or settings.source_mode == "mock_xdr"
+        is_ohos = (
+            ref.source_product in {"ohos_edr_probe", "ohos_probe"}
+            or settings.source_mode in {"ohos_edr_probe", "ohos_probe"}
+        )
         is_file_or_manual = (source.source_type or "").strip().lower() in {
             "file",
             "manual",
@@ -2674,7 +2804,7 @@ class EventService:
             source_product=ref.source_product,
             source_mode=settings.source_mode,
         )
-        if is_live:
+        if is_live and not is_ohos:
             raise ValidationError(
                 "live connector must be provisioned with explicit disposition_policy_default",
                 error_code="adapter_validation_error",
@@ -2689,7 +2819,7 @@ class EventService:
             display_name=ref.connector_id,
             disposition_policy_default=(
                 DispositionPolicy.REQUIRED.value
-                if is_mock
+                if is_mock or is_ohos
                 else DispositionPolicy.NOT_REQUIRED.value
                 if is_file_or_manual
                 else None
@@ -2710,7 +2840,7 @@ class EventService:
         session: AsyncSession,
         source: IngestableSource,
         source_record_id: str,
-    ) -> orm.SourceObject:
+    ) -> tuple[orm.SourceObject, str]:
         ref = source.reference
         existing = await session.scalar(
             select(orm.SourceObject)
@@ -2724,13 +2854,18 @@ class EventService:
             .with_for_update()
         )
         if existing is not None:
-            if not should_apply_source_update(
+            apply_revision = None
+            if ref.source_product == "ohos_edr_probe" and ref.source_kind == SourceObjectKind.ALERT:
+                from app.adapters.ohos_probe.exec_revision import revision_update
+
+                apply_revision = revision_update(existing, source)
+            if apply_revision is False or (apply_revision is None and not should_apply_source_update(
                 stored_updated_at=existing.current_source_updated_at,
                 stored_token=existing.current_concurrency_token,
                 incoming_updated_at=ref.source_updated_at,
                 incoming_token=ref.source_concurrency_token,
-            ):
-                return existing
+            )):
+                return existing, "unchanged"
             # Mutable current_* only — never overwrite investigation snapshot.
             existing.current_source_status_raw = ref.source_status_raw
             existing.current_source_disposition = ref.source_disposition.value
@@ -2740,7 +2875,7 @@ class EventService:
             if source.normalized:
                 existing.normalized = source.normalized
             await session.flush()
-            return existing
+            return existing, "update"
 
         obj = orm.SourceObject(
             source_record_id=source_record_id,
@@ -2768,7 +2903,7 @@ class EventService:
         )
         session.add(obj)
         await session.flush()
-        return obj
+        return obj, "insert"
 
     async def _resolve_policy(
         self, session: AsyncSession, source: IngestableSource
@@ -2822,19 +2957,36 @@ class EventService:
             source_object_id=ref.source_object_id,
         )
         event_id = new_event_id(identity, occurred)
-        existing = await session.get(orm.SecurityEvent, event_id)
-        if existing is not None:
-            # Rare: event_id collision with different source — attach related link.
-            session.add(
-                orm.SourceEventLink(
-                    source_record_id=source_record_id,
-                    event_id=event_id,
-                    role=LINK_ROLE_RELATED,
-                    promotion_status=PROMOTION_NONE,
-                )
+        collision_salt = 0
+        while True:
+            existing = await session.get(orm.SecurityEvent, event_id)
+            if existing is None:
+                break
+            existing_ref = existing.creation_source_ref or {}
+            existing_identity = canonical_source_identity(
+                source_product=existing_ref.get("source_product", ""),
+                source_tenant_id=existing_ref.get("source_tenant_id", ""),
+                connector_id=existing_ref.get("connector_id", ""),
+                source_kind=existing_ref.get("source_kind", ""),
+                source_object_id=existing_ref.get("source_object_id", ""),
             )
-            await session.flush()
-            return existing
+            if existing_identity == identity:
+                # Idempotent re-ingest of the SAME source identity — attach related link.
+                session.add(
+                    orm.SourceEventLink(
+                        source_record_id=source_record_id,
+                        event_id=event_id,
+                        role=LINK_ROLE_RELATED,
+                        promotion_status=PROMOTION_NONE,
+                    )
+                )
+                await session.flush()
+                return existing
+            # cross-1: same id but DIFFERENT full source identity — never merge into
+            # the existing case. Deterministically disambiguate (idempotent for the
+            # colliding identity) and create a distinct event.
+            collision_salt += 1
+            event_id = new_event_id(identity, occurred, collision_salt=collision_salt)
 
         policy = await self._resolve_policy(session, source)
         role = (
@@ -2851,7 +3003,7 @@ class EventService:
             disposition_ref = None
 
         title = source.title or f"{ref.source_kind.value}:{ref.source_object_id}"
-        event_type = source.event_type or EventType.OTHER
+        event_type = source.event_type or EventType.A1_PROCESS
         severity = source.severity or Severity.LOW
         raw_alert_ids = [ref.source_object_id] if ref.source_kind is SourceObjectKind.ALERT else []
         raw_alert_snapshot: dict[str, Any] | None = None
@@ -2871,6 +3023,9 @@ class EventService:
             raw_alert_snapshot = dict(fp_meta)
             if normalized_baseline:
                 raw_alert_snapshot["normalized"] = normalized_baseline
+                probe_severity = normalized_baseline.get("probe_severity")
+                if isinstance(probe_severity, str) and probe_severity:
+                    raw_alert_snapshot["severity"] = probe_severity
 
         row = orm.SecurityEvent(
             event_id=event_id,
@@ -3302,7 +3457,7 @@ class EventService:
             seen.add(ref.identity)
             obj = await self._find_source_by_ref(session, ref)
             if obj is not None and obj.normalized:
-                sources.append((ref, dict(obj.normalized)))
+                sources.append((ref, parameter_view.safe_fields(dict(obj.normalized))))
 
         for child_ref, child_normalized in await self._supporting_sources_for_refs(session, refs):
             if child_ref.identity in seen:
@@ -3357,7 +3512,7 @@ class EventService:
         resolved: list[tuple[SourceReference, dict[str, Any]]] = []
         for obj in children:
             if obj.normalized:
-                resolved.append((_ref_from_source_object(obj), dict(obj.normalized)))
+                resolved.append((_ref_from_source_object(obj), parameter_view.safe_fields(dict(obj.normalized))))
         return resolved
 
     @staticmethod
