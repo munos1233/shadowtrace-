@@ -83,11 +83,11 @@ it("reloads outbox receipts after download and ignores a late completion after s
   vi.mocked(listConnectors).mockResolvedValue(["one", "two"].map(id => ({
     connector_id: id, display_name: id, source_product: "ohos_probe", status: "connected", capabilities: {},
   })));
-  vi.mocked(getReceipts).mockImplementation(async id => [{
+  vi.mocked(getReceipts).mockImplementation(async id => ({ total: 1, first: "head", next: null, receipts: [{
     device_id: id, command_id: `command-${id}`, timestamp_ms: 1, verified: true, all_succeeded: true,
     results: [{ ...step, evidence: { ...step.evidence, sha256: "b".repeat(64) },
       evidence_state: vi.mocked(getReceipts).mock.calls.length > 1 ? "downloaded" : "registered" }],
-  }]);
+  }] }));
   render(<CommandOutboxPage />);
   fireEvent.click(await screen.findByText("下载取证"));
   expect(await screen.findByText("已下载")).toBeVisible();
@@ -135,4 +135,24 @@ it("shows the verified copy identity and separate recovery id only after verific
   expect(screen.getByText(quarantine)).toBeVisible();
   expect(screen.getByText("副本设备号 42 · inode 101")).toBeVisible();
   expect(screen.getByText("仅 inbox 副本")).toBeVisible();
+});
+
+it("离线命令按服务端游标翻页，冲突时清空旧页并提示刷新", async () => {
+  vi.mocked(listConnectors).mockResolvedValue([{ connector_id: "board", source_product: "ohos_probe",
+    display_name: "board", status: "offline", capabilities: {} }]);
+  const row = { device_id: "board", command_id: "old", timestamp_ms: 1000, verified: true, all_succeeded: true,
+    results: [{ op: "ISOLATE_HOST", success: true, latest_readback: {
+      status: "unknown", checked_at_ms: 800, clock_quality: "before_execution" } }] };
+  vi.mocked(getReceipts).mockResolvedValueOnce({ receipts: [row], total: 21, first: "head", next: "cursor" })
+    .mockResolvedValueOnce({ receipts: [{ ...row, command_id: "tail" }], total: 21, first: "head", next: null })
+    .mockRejectedValueOnce(new Error("409"));
+  render(<CommandOutboxPage />);
+  expect(await screen.findByText(/早于执行/)).toBeVisible();
+  fireEvent.click(screen.getByText("下一页"));
+  expect(await screen.findByText("tail")).toBeVisible();
+  expect(getReceipts).toHaveBeenLastCalledWith("board", "cursor");
+  fireEvent.click(screen.getByText("上一页"));
+  expect(getReceipts).toHaveBeenLastCalledWith("board", "head");
+  expect(await screen.findByText(/归档已更新/)).toBeVisible();
+  expect(screen.queryByText("tail")).toBeNull();
 });

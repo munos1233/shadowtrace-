@@ -26,9 +26,9 @@ from app.adapters.ohos_probe.command import (
     message_mac,
     verify_command_receipt,
 )
-from app.adapters.ohos_probe.runtime import apply_probe_receipt
 from app.adapters.ohos_probe.evidence_transfer import CHUNK_BYTES, EvidenceTransferError
 from app.adapters.ohos_probe.receipt_view import receipt_view
+from app.adapters.ohos_probe.runtime import apply_probe_receipt
 from app.api.v1 import connectors
 from app.core.auth import Principal
 from app.db import models as orm
@@ -342,6 +342,9 @@ def test_receipt_scope_and_live_status_are_separate():
         step = row["results"][0]
         assert step["object_scope"] == "inbox_staged" and step["original_object_verified"] is False
         return step["latest_readback"]["status"]
+
+    assert view(readbacks, True, 1000) == "unknown"
+    archived["timestamp_ms"] = 900
     assert view({}, True, 1000) == "unknown"
     assert view(readbacks, True, 1000) == "effective"
     assert view(readbacks, False, 1000) == "stale"
@@ -364,6 +367,7 @@ async def test_evidence_download_requires_approver_before_accessing_archive(monk
     import httpx
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
+
     from app.core.auth import AuthorizationError, get_principal
 
     app = FastAPI()

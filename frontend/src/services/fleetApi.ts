@@ -24,6 +24,7 @@ export interface SchedulingItem {
 }
 
 export interface ReceiptItem {
+  archived_at?: string; delivery_count?: number;
   command_id: string;
   device_id: string;
   timestamp_ms: number;
@@ -56,6 +57,8 @@ export interface ReceiptStep {
   object_scope?: "inbox_staged" | "host_network" | "watch_root";
   latest_readback?: {
     status: string; checked_at_ms: number | null;
+    execution_at_ms?: number | null; clock_quality?: string; review_sequence?: number | null;
+    network_state?: string | null; network_checked_at_ms?: number | null; reason?: string;
     expected_present?: boolean; actual_present?: boolean | null;
     root_version?: string; root_count?: number;
     target_count?: number; listed_count?: number; live_count?: number;
@@ -511,9 +514,10 @@ export async function getCollectionCoverage(deviceId: string, signal?: AbortSign
   return view && { ...view, alert_ingest: data.alert_ingest, detection_counts: data.detection_counts };
 }
 
-export async function getReceipts(deviceId: string): Promise<ReceiptItem[]> {
-  const { data } = await apiClient.get(`/connectors/${encodeURIComponent(deviceId)}/receipts`);
-  return (data.receipts ?? []) as ReceiptItem[];
+export async function getReceipts(deviceId: string, cursor?: string) {
+  const { data } = await apiClient.get<{receipts: ReceiptItem[]; total: number; first: string; next: string | null}>(
+    `/connectors/${encodeURIComponent(deviceId)}/receipts`, { params: { limit: 20, cursor } });
+  return data;
 }
 
 export async function getVerification(

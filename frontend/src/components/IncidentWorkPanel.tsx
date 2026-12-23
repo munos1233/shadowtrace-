@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { App, Button, Card, Input, Space, Tag, Typography } from "antd";
-import { statusText, updateIncidentWork, type CaseWork, type Operation } from "../services/incidentApi";
+import { App, Button, Card, Input, Select, Space, Tag, Typography } from "antd";
+import { statusText, updateIncidentWork, workHistory, type WorkEntry, type WorkOutcome, type CaseWork, type Operation } from "../services/incidentApi";
 
 const actionText: Record<Operation, string> = {
   claim: "领取调查", release: "退回队列", review: "记录复核", escalate: "升级调查",
@@ -25,13 +25,62 @@ export function WorkStatus({ task }: { task?: CaseWork }) {
   if (!task) return <>待同步</>;
   return <Space wrap size={4}>
     <Tag color={task.state === "resolved" ? "green" : "blue"}>{statusText[task.state]}</Tag>
-    {task.owner ?? "未分配"}{task.overdue && <Tag color="red">已超时</Tag>}
+    {task.owner ?? (task.assignee ? `待 ${task.assignee} 接手` : "未分配")}
+    {task.response_required && <Tag color="orange">等待处置复核</Tag>}{task.overdue && <Tag color="red">已超时</Tag>}
   </Space>;
+}
+
+const outcomes = { no_action: "无需处置", response_required: "要求处置", risk_accepted: "风险接受" };
+
+export function WorkHistory({ id, version, initial }: { id: string; version: number; initial?: WorkEntry[] }) {
+  const [items, setItems] = useState(initial ?? []);
+  const [more, setMore] = useState(!initial || (initial.length === 20 && initial[19].revision > 1));
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function load() {
+    setBusy(true);
+    try {
+      const page = await workHistory(id, version, items[items.length - 1]?.revision);
+      setItems([...items, ...page.history]);
+      setMore(Boolean(page.before));
+      setFailed(false);
+    } catch {
+      setItems([]);
+      setFailed(true);
+    } finally { setBusy(false); }
+  }
+  return <>
+    {items.map(entry => {
+      const info = entry.details;
+      const proof = info?.response;
+      return <Typography.Paragraph key={entry.revision} style={{ marginBlock: 8 }}>
+        {new Date(entry.at).toLocaleString()} · {entry.actor} · {actionText[entry.operation]}
+        {entry.operation === "escalate" && ` → ${info?.assignee ?? "升级队列"}`}
+        {info?.outcome && outcomes[info.outcome] && ` · ${outcomes[info.outcome]}`}
+        {info?.reviewer && ` · 原复核人 ${info.reviewer}`} · {entry.reason}
+        {proof && <div>
+          记录时 · {proof.device_id} · {proof.operations.join(" / ")} · 命令 {proof.command_id}
+          {" · "}审批 {proof.approval_id} 第 {proof.approval_cycle} 轮 · 执行 {proof.execution}
+          {" · "}{proof.effective ? "后续复核有效" : "未证实持续生效"}
+          {proof.readbacks.map((r, i) => r.checked_at_ms && <span key={i}> · {new Date(r.checked_at_ms).toLocaleString()}</span>)}
+          {proof.evidence.length > 0 && ` · 取证 ${proof.evidence.join(" / ")}`}
+          {" · "}<a href={`/events/${encodeURIComponent(proof.event_id)}#writeback`}>核对最新回执</a>
+        </div>}
+      </Typography.Paragraph>;
+    })}
+    {failed && <Typography.Text type="danger">调查记录不可访问，请刷新核对权限</Typography.Text>}
+    {more && <Button size="small" loading={busy} onClick={() => void load()}>
+      {items.length ? "更早调查记录" : "查看调查记录"}
+    </Button>}
+  </>;
 }
 
 export default function IncidentWorkPanel({ id, version, task, reload }: {
   id: string; version?: number; task?: CaseWork; reload: () => void;
 }) {
+  const [assignee, setAssignee] = useState("");
+  const [outcome, setOutcome] = useState<WorkOutcome>();
+  const [command, setCommand] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const { message } = App.useApp();
@@ -41,7 +90,8 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
     if (task.state === "resolved") operations.push("reopen");
     else {
       if (!task.owner) operations.push("claim");
-      if (task.mine) operations.push(task.state === "reviewed" ? "resolve" : "review", "release");
+      if (task.state === "reviewed" && (task.independent_review ? !task.mine : task.mine)) operations.push("resolve");
+      if (task.mine) operations.push("review", "release");
       if (task.state !== "escalated") operations.push("escalate");
     }
   }
@@ -50,11 +100,15 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
     setBusy(true);
     try {
       await updateIncidentWork(id, { publication_version: version, revision: task.revision,
-        operation, reason: reason.trim() });
+        operation, reason: reason.trim(),
+        ...(operation === "escalate" && assignee.trim() ? { assignee: assignee.trim() } : {}),
+        ...(operation === "review" ? { outcome, command_id: command.trim() || undefined } : {}),
+      });
       message.success("调查记录已更新");
     } catch {
       message.error("调查提交未确认，正在重新核对证据和权限");
     } finally {
+      setBusy(false);
       reload();
     }
   };
@@ -63,16 +117,25 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
       调查时限 {new Date(task.due_at).toLocaleString()} · 办结仅适用于当前证据版本，不会下发命令或关闭关联事件。
     </Typography.Paragraph>
     {operations.length > 0 && <Space direction="vertical" style={{ width: "100%" }}>
+      {task.independent_review && <Typography.Text>此案需由其他获授权的调查人办结</Typography.Text>}
+      {task.history?.[0]?.details?.response_required && <Tag color="orange">要求处置 · 办结时重新校验执行和持续效果</Tag>}
+      {operations.includes("escalate") && <Input placeholder="升级接手人，留空转升级队列" value={assignee}
+        maxLength={256} onChange={e => setAssignee(e.target.value)} />}
+      {operations.includes("review") && <Space wrap>
+        <Select placeholder="选择复核结论" style={{ width: 170 }} value={outcome} onChange={setOutcome}
+          options={Object.entries(outcomes).map(([value, label]) => ({ value, label }))} />
+        <Input placeholder={outcome === "response_required" ? "必填 · 对应处置命令 ID" : "关联命令 ID（可选）"}
+          value={command} maxLength={256} onChange={e => setCommand(e.target.value)} />
+      </Space>}
       <Input.TextArea value={reason} maxLength={500} onChange={e => setReason(e.target.value)}
         placeholder="填写复核依据、处置结果或无需处置的原因。请勿填入凭据。" />
       <Space wrap>
         {operations.map((op, i) => <Button key={op} type={i === 0 ? "primary" : "default"}
-          disabled={busy || (op !== "claim" && !reason.trim())}
+          disabled={busy || (op !== "claim" && (reason.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 4)
+            || (op === "review" && (!outcome || (outcome === "response_required" && !command.trim())))}
           onClick={() => void submit(op)}>{actionText[op]}</Button>)}
       </Space>
     </Space>}
-    {task.history?.map(entry => <Typography.Paragraph key={entry.revision} style={{ marginBlock: 8 }}>
-      {new Date(entry.at).toLocaleString()} · {entry.actor} · {actionText[entry.operation]} {entry.reason}
-    </Typography.Paragraph>)}
+    <WorkHistory key={`${id}-${version}-${task.revision}`} id={id} version={version} initial={task.history} />
   </Card>;
 }

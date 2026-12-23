@@ -10,7 +10,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased
 
@@ -31,6 +31,12 @@ from app.adapters.ohos_probe.dispatch_policy import (
     requires_device_capability,
 )
 from app.adapters.ohos_probe.evidence_transfer import EVIDENCE_RETENTION_MS, EvidenceTransferError
+from app.adapters.ohos_probe.receipt_consensus import CONFLICT, command_consensus, delivery_variant
+from app.adapters.ohos_probe.receipt_correction import (
+    invalidate_ioc,
+    recheck_work,
+    retract_projection,
+)
 from app.adapters.ohos_probe.receipt_validation import assess_receipt
 from app.adapters.ohos_probe.server import CommandReceiptRecord, OhosProbeSessionManager
 from app.core.config import get_settings, is_mock_tool_mode
@@ -54,8 +60,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _RECORD_ONLY = frozenset(
-    {"GET_HOST_ISOLATION", "COLLECT_EVIDENCE", "QUARANTINE_FILE", "RESTORE_QUARANTINED_FILE",
-     "UPDATE_WATCH_DIRS"}
+    {
+        "GET_HOST_ISOLATION",
+        "COLLECT_EVIDENCE",
+        "QUARANTINE_FILE",
+        "RESTORE_QUARANTINED_FILE",
+        "UPDATE_WATCH_DIRS",
+    }
 )
 _MAX_BATCH = 16
 _DB_WRITER_BATCH = 256
@@ -80,6 +91,8 @@ async def archive_probe_receipt(
             delivery_id=delivery_id,
             command_id=receipt.command_id,
             receipt=receipt.to_dict(),
+            # 事务起点可能早于另一写者。以取得命令锁后的归档时刻排序。
+            committed_at=func.clock_timestamp(),
         )
         .on_conflict_do_nothing(index_elements=[table.device_id, table.delivery_id])
         .returning(table.delivery_id)
@@ -370,7 +383,11 @@ class ProbeCommandDispatcher:
                     if previous:
                         body["previousIocUpdate"] = previous
                     body["approval"] = stored["approval"]
-                    await advance_target(session, device_id, action.tool_name)
+                    epoch = await advance_target(session, device_id, action.tool_name)
+                    if action.tool_name in ("ISOLATE_HOST", "RELEASE_HOST_ISOLATION"):
+                        # 仅作网关复核依据，下面重新组帧时不会下发。
+                        body["networkEpoch"] = epoch
+                        body["claimBootId"] = getattr(manager.get_session(device_id), "boot_id", "")
                     row.probe_command_body = body
                     row.probe_claimed_at = datetime.now(UTC)
                     row.probe_dispatch_state = "in_flight"
@@ -474,6 +491,9 @@ class ProbeCommandDispatcher:
                 .limit(1)
             )
             if record:
+                group = await command_consensus(db, device_id, command_id)
+                if not group or group.conflict:
+                    return
                 ledger.register_receipt(record.receipt, int(record.committed_at.timestamp() * 1000))
 
     async def receive(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -504,32 +524,63 @@ class ProbeCommandDispatcher:
             verified = assessment is WritebackStatus.CONFIRMED
             if not row.probe_claimed_at:
                 assessment, verified, reason = WritebackStatus.UNKNOWN, False, "command_not_claimed"
-            if "iocUpdate" in body and row.probe_dispatch_state in ("in_flight", "unknown"):
-                # 先查重，避免重复投递先碰触基线；同一命令的写者已持有 outbox 行锁。
-                if await session.get(orm.ProbeUplinkReceipt, (device_id, delivery_id)):
-                    return {"status": "duplicate", "command_id": command_id}
-                assessment, reason = await ioc_state.apply_receipt(
-                    session, row, assessment, reason, results
-                )
-                verified = assessment is WritebackStatus.CONFIRMED
             timestamp = msg.get("timestampMs")
             record = CommandReceiptRecord(
                 command_id=command_id,
                 device_id=device_id,
                 event_id=row.event_id,
-                timestamp_ms=timestamp
-                if type(timestamp) is int
-                else int(datetime.now(UTC).timestamp() * 1000),
+                # 接收时间由 received_at 单独记录，不能伪造设备执行时钟。
+                timestamp_ms=timestamp if type(timestamp) is int and timestamp > 0 else 0,
                 all_succeeded=claims_success,
                 results=results,
                 verified=verified,
                 verification_reason=reason,
                 execution_status=assessment.value,
             )
+            existing = await session.get(orm.ProbeUplinkReceipt, (device_id, delivery_id))
+            if existing:
+                if existing.command_id != command_id:
+                    return {
+                        "status": "ignored",
+                        "reason": "delivery_identity_mismatch",
+                        "command_id": command_id,
+                    }
+                variant = delivery_variant(existing.receipt, record.to_dict(), delivery_id)
+                if not variant or await session.get(orm.ProbeUplinkReceipt, (device_id, variant)):
+                    return {"status": "duplicate", "command_id": command_id}
+                delivery_id = variant
+            if (
+                "iocUpdate" in body
+                and row.probe_claimed_at
+                and row.probe_dispatch_state in ("in_flight", "unknown")
+            ):
+                # 先用冻结目标预判，防止冲突终态短暂提升 IOC 基线。
+                incoming = orm.ProbeUplinkReceipt(
+                    device_id=device_id,
+                    command_id=command_id,
+                    delivery_id=delivery_id,
+                    receipt=record.to_dict(),
+                    committed_at=record.received_at,
+                )
+                preview = await command_consensus(
+                    session, device_id, command_id, row.event_id, incoming=incoming
+                )
+                if not preview.conflict:
+                    assessment, reason = await ioc_state.apply_receipt(
+                        session, row, assessment, reason, results
+                    )
+                    verified = assessment is WritebackStatus.CONFIRMED
+                    record.verified, record.verification_reason = verified, reason
+                    record.execution_status = assessment.value
             if not await archive_probe_receipt(session, record, delivery_id):
                 await session.rollback()
                 return {"status": "duplicate", "command_id": command_id}
-            if row.probe_dispatch_state == "in_flight" or (
+            group = await command_consensus(session, device_id, command_id, row.event_id)
+            if group.conflict:
+                verified, reason = False, CONFLICT
+                if row.probe_claimed_at and await self.correct_conflict(session, row):
+                    status = WritebackStatus.UNKNOWN
+            elif row.probe_dispatch_state == "in_flight" or (
                 row.probe_dispatch_state == "unknown" and assessment is not WritebackStatus.UNKNOWN
             ):
                 action = await self._sync._lock_action_after_execution_job(session, row.action_id)
@@ -542,7 +593,9 @@ class ProbeCommandDispatcher:
             )
             await self._notify(event_id, writeback_id, status, advance=advance)
         return {
-            "status": "verified" if verified else "failed",
+            # accepted 只表示已归档，可以回入库 ACK。冲突不能变成执行失败。
+            "status": "accepted" if reason == CONFLICT else "verified" if verified else "failed",
+            "execution_status": "unknown" if reason == CONFLICT else assessment.value,
             "command_id": command_id,
             "event_id": event_id,
             "verified": verified,
@@ -553,6 +606,31 @@ class ProbeCommandDispatcher:
                 else None
             ),
         }
+
+    async def correct_conflict(self, session, row, *, apply=True):
+        """调用方持有事件、命令行锁。自动裁决可撤信，人工结果只补调查依据。"""
+        if row.last_error_code == CONFLICT:
+            return False
+        table = orm.DispositionReceipt
+        previous = await session.scalar(
+            select(table)
+            .where(table.writeback_id == row.writeback_id)
+            .order_by(table.sequence.desc())
+            .limit(1)
+        )
+        if previous and (
+            previous.provider_code == CONFLICT
+            or previous.confirmation_evidence == ConfirmationEvidence.MANUAL_CONFIRMED.value
+            or (not previous.provider_job_id and previous.status in ("confirmed", "failed"))
+        ):
+            return False
+        if not apply:
+            return True
+        action = await self._sync._lock_action_after_execution_job(session, row.action_id)
+        if "iocUpdate" in (row.probe_command_body or {}):
+            await invalidate_ioc(session, row)
+        await self._project(session, row, action, WritebackStatus.UNKNOWN, CONFLICT)
+        return True
 
     async def _project(
         self,
@@ -589,6 +667,14 @@ class ProbeCommandDispatcher:
         row.probe_dispatch_state = "unknown" if status is WritebackStatus.UNKNOWN else "settled"
         row.latest_writeback_status = status.value
         row.last_error_code = None if status is WritebackStatus.CONFIRMED else reason
+        if reason == CONFLICT:
+            # 投递已终止，执行结论未知。迟到报文只能增加证据，不能重启发送。
+            row.probe_dispatch_state = "settled"
+            row.delivery_status = "delivered"
+            row.next_retry_at = None
+            await retract_projection(session, row, action)
+            await recheck_work(session, row, conflict=True, apply=True)
+            return
         if action is None or action.status not in (
             ActionStatus.EXECUTING.value,
             ActionStatus.UNKNOWN.value,

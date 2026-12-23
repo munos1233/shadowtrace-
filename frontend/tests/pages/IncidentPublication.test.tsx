@@ -279,3 +279,114 @@ it("审计时效按案件设备单独加载，迟到入库不会掩盖过期，�
   await screen.findByText(/跨域案件不可用/);
   expect(screen.queryByText(/超过预期周期|迟到数据|审计回放/)).toBeNull();
 });
+
+it("跨域历史保留原评分和有序来源修订，缺失旧依据明确标记且只读", async () => {
+  const { IncidentHistory } = await import("../../src/pages/IncidentListPage");
+  vi.resetAllMocks();
+  get.mockResolvedValueOnce({ data: { before: null, history: [{
+    revision: 3, current: false, reason: "replaced", retired_at: "2026-12-23T02:00:00Z",
+    observation_ids: ["obs1", "obs2", "obs3"], candidate_ids: ["a", "b"],
+    risk_level: "critical", risk_score: 90, risk_reasons: ["large_read", "large_upload"],
+    unavailable_candidate_ids: ["b"],
+    candidate_evidence: { a: {
+      rule_id: "account-exfil-v1", rule_version: 1, execution_policy: { version: 3 },
+      ordered_steps: [{ observation_id: "obs1", source_revision: 1 }, { observation_id: "obs3", source_revision: 2 }],
+      trigger_refs: [{ observation_id: "obs1", source_revision: 1 }, { observation_id: "obs2", source_revision: 1 }],
+    } },
+  }] } });
+  render(<IncidentHistory incidentId="old" />);
+  fireEvent.click(screen.getByText("查看历史版本"));
+  fireEvent.click(await screen.findByText(/查看原判依据 · 紧急 90 分/));
+  expect(screen.getByText("大批读取、大额上传")).toBeVisible();
+  expect(screen.getByText(/有序引用 obs1@1 → obs3@2/)).toBeVisible();
+  expect(screen.getByText(/最早触发 obs1@1 → obs2@1/)).toBeVisible();
+  expect(screen.getByText(/旧版缺少 1 条候选依据/)).toBeVisible();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
+it("单事件可领取，翻页携带快照，升级提示与撤权失败不保留旧资料", async () => {
+  const { default: IncidentListPage } = await import("../../src/pages/IncidentListPage");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { App } = await import("antd");
+  vi.resetAllMocks();
+  const first = {
+    queue_order: ["alert-e1"], queue_snapshot: "s".repeat(32), alert_total: 21,
+    incidents: [], pending: [], alerts: [{
+      incident_id: "alert-e1", event_id: "e1", title: "金丝雀变动", device_id: "board",
+      publication_version: 2, work: { revision: 0, risk_level: "critical", risk_score: 95,
+        state: "open", can_work: true, due_at: "2026-12-22T13:00:00Z" },
+    }],
+  };
+  get.mockResolvedValueOnce({ data: first }).mockResolvedValueOnce({ data: {
+    ...first, queue_changed: true, queue_order: ["alert-e2"], alerts: [
+      { ...first.alerts[0], incident_id: "alert-e2", event_id: "e2", title: "升级的执行告警" }],
+  } }).mockResolvedValueOnce({ data: {
+    alerts: [{ ...first.alerts[0], incident_id: "alert-e2", event_id: "e2", title: "升级的执行告警" }],
+  } }).mockRejectedValueOnce(new Error("revoked"));
+  vi.mocked(apiClient.post).mockResolvedValueOnce({ data: {} });
+  render(<App><MemoryRouter><IncidentListPage /></MemoryRouter></App>);
+  expect(await screen.findByText("金丝雀变动")).toBeInTheDocument();
+  fireEvent.click(screen.getByTitle("2"));
+  const urgent = await screen.findByText("升级的执行告警");
+  expect(get).toHaveBeenLastCalledWith("/incidents", { params: {
+    priority: true, page: 2, page_size: 20, queue_snapshot: first.queue_snapshot,
+  } });
+  expect(screen.getByText("查看最新排序")).toBeInTheDocument();
+  fireEvent.click(urgent);
+  expect((await screen.findByText("e2")).getAttribute("href")).toBe("/events/e2");
+  expect(get).toHaveBeenLastCalledWith("/incidents", { params: {
+    page: 1, page_size: 20, priority: true, event_id: "e2",
+  } });
+  fireEvent.click(await screen.findByText("领取调查"));
+  expect(apiClient.post).toHaveBeenCalledWith("/incidents/alert-e2/work",
+    { operation: "claim", reason: "", publication_version: 2, revision: 0 });
+  await screen.findByText("案件列表加载失败");
+  expect(screen.queryByText("升级的执行告警")).toBeNull();
+  expect(screen.queryByText("e2")).toBeNull();
+});
+
+it("背景分页单独校验版本，失败清空业务详情", async () => {
+  const { CrossDomainDetailPage } = await import("../../src/pages/IncidentDetailPage");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  vi.resetAllMocks();
+  get.mockResolvedValueOnce({ data: {
+    incident_id: "cdinc-bg", title: "主证据保持", account_id: "alice", sequence_ids: [],
+    publication_version: 1, background: { version: 4, total: 40, page: 1,
+      summary: [{ action: "egress_failed", count: 40, first_seen: "2026-12-22T01:00:00Z",
+        last_seen: "2026-12-22T01:10:00Z" }],
+      items: [{ source_id: "attempt-1", action: "egress_failed", statement: "上传失败" }] },
+  } }).mockRejectedValueOnce(new Error("context changed"));
+  render(<MemoryRouter initialEntries={["/cases/cdinc-bg"]}>
+    <Routes><Route path="/cases/:incidentId" element={<CrossDomainDetailPage />} /></Routes>
+  </MemoryRouter>);
+  expect(await screen.findByText(/attempt-1/)).toBeInTheDocument();
+  fireEvent.click(screen.getByText("下一页背景"));
+  expect(await screen.findByText(/跨域案件不可用/)).toBeInTheDocument();
+  expect(get).toHaveBeenLastCalledWith("/cross-domain-incidents/cdinc-bg",
+    { params: { background_page: 2, context_version: 4 } });
+  expect(screen.queryByText(/attempt-1|主证据保持/)).toBeNull();
+});
+
+it("区分累计读取、签发例外与目的地信任，不从计数推断内容一致", async () => {
+  const { CrossDomainDetailPage } = await import("../../src/pages/IncidentDetailPage");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  vi.resetAllMocks();
+  get.mockResolvedValueOnce({ data: {
+    incident_id: "cd-2", account_id: "u", title: "传输待核", publication_version: 1,
+    sequence_ids: ["cumulative-transfer-review-v1"], risk_reasons: ["untrusted_destination"],
+    baseline_state: { review_only: true },
+    timeline: [
+      { source_id: "r", statement: "读取", action: "bulk_read", evidence: { resource_alias: "resource-abc",
+        read_window: { seconds: 1800, read_count: 2, reported_quantity: 1200, distinct_resources: 1 } } },
+      { source_id: "u", statement: "上传", action: "egress", evidence: { destination_new: true,
+        destination_trust: "untrusted", exception_declared: "vpn", exception_reason: "action_mismatch" } },
+    ],
+  } });
+  render(<MemoryRouter initialEntries={["/cross-domain-incidents/cd-2"]}>
+    <Routes><Route path="/cross-domain-incidents/:incidentId" element={<CrossDomainDetailPage />} /></Routes>
+  </MemoryRouter>);
+  expect(await screen.findByText(/resource-abc.*2 次读取.*1200 项.*1 个资源别名，计数可能重复/)).toBeInTheDocument();
+  expect(screen.getByText(/非信任目的地.*首次观察.*未应用例外 vpn.*动作不符/)).toBeInTheDocument();
+  expect(screen.getByText(/尚未确认上传内容/)).toBeInTheDocument();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});

@@ -1,5 +1,6 @@
 import { Card, Descriptions, Space, Tag, Typography } from "antd";
 import StagedDelivery from "./StagedDelivery";
+import { ReviewClock, receiptReason } from "./ReviewClock";
 import WatchReadback from "./WatchReadback";
 import type { ReceiptItem, SchedulingItem } from "../../services/fleetApi";
 import ProbeEvidenceStatus from "./ProbeEvidenceStatus";
@@ -46,11 +47,14 @@ export default function ProbeExecutionPanel({ receipts, eventStatus, onRefresh, 
         {receipts.map((receipt) => (
           <Card key={receipt.command_id} size="small" title={receipt.command_id}>
             <Tag>{executionLabels[receipt.execution_status ?? "unknown"] ?? receipt.execution_status}</Tag>
+            {receipt.verification_reason === "conflicting_receipts" && (
+              <Tag color="orange">{receiptReason(receipt.verification_reason)}</Tag>
+            )}
             {receipt.results.map((step, index) => (
               <Descriptions key={`${step.op}-${index}`} size="small" column={1} title={step.op}>
                 <Descriptions.Item label="执行结果">
                   {executionLabels[step.execution_status ?? (step.readback_verified ? "verified" : "unverified")]}
-                  {step.verification_reason && step.verification_reason !== "verified" && (
+                  {step.verification_reason && step.verification_reason !== "verified" && step.verification_reason !== "conflicting_receipts" && (
                     <Typography.Text type="secondary"> {step.verification_reason}</Typography.Text>
                   )}
                   {step.object_scope === "inbox_staged" && <Tag>仅 inbox 副本</Tag>}
@@ -61,6 +65,7 @@ export default function ProbeExecutionPanel({ receipts, eventStatus, onRefresh, 
                   {readbackLabels[step.latest_readback?.status ?? "not_applicable"]}
                   {step.latest_readback?.checked_at_ms
                     ? ` · ${new Date(step.latest_readback.checked_at_ms).toLocaleString()}` : ""}
+                  <ReviewClock sample={step.latest_readback} />
                   <WatchReadback step={step} />
                 </Descriptions.Item>
                 <Descriptions.Item label="证据可用性">

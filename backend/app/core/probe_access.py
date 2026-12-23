@@ -40,6 +40,7 @@ class ProbeAccessPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     tenant_id: str = Field(min_length=1, max_length=128)
     devices: frozenset[str] = Field(min_length=1, max_length=10000)
+    independent_review: bool = Field(default=False, strict=True)
     subjects: dict[str, DeviceGrants] = Field(min_length=1, max_length=10000)
 
     @model_validator(mode="after")
@@ -116,6 +117,8 @@ def _policy_digest(path, version):
          *([sorted(g.investigate)] if g.investigate else [])]
         for key, g in sorted(policy.subjects.items())
     ]]
+    if policy.independent_review:
+        body.append("independent_review")
     return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
 
 

@@ -24,7 +24,10 @@ from .contract import (
     Binding,
     Closed,
     Count,
+    ExceptionScope,
     Identifier,
+    PrivilegeDirection,
+    PrivilegeLevel,
     Record,
     object_digest,
     unique_fields,
@@ -49,6 +52,8 @@ class Completed(Closed):
     revision: int = Field(strict=True, ge=1, le=2**31 - 1)
     completed_at: AwareDatetime
     exception: Identifier | None = None
+    task_id: Identifier | None = None
+    exception_scope: ExceptionScope | None = None
 
 
 class Login(Completed):
@@ -65,6 +70,8 @@ class Login(Completed):
 class PrivilegeChange(Completed):
     kind: Literal["privilege"]
     privilege: Identifier
+    privilege_direction: PrivilegeDirection | None = None
+    privilege_level: PrivilegeLevel | None = None
     outcome: Outcome
 
 
@@ -90,6 +97,7 @@ class Upload(Completed):
     kind: Literal["upload"]
     transfer_id: Identifier
     destination: Identifier
+    destination_new: bool | None = Field(default=None, strict=True)
     destination_trust: Literal["new", "trusted", "untrusted", "unknown"]
     sent_bytes: Count
     sha256: Digest
@@ -115,6 +123,8 @@ def adapt(event: Event) -> Record:
         version=event.revision,
         occurred_at=event.completed_at,
         exception=event.exception,
+        task_id=event.task_id,
+        exception_scope=event.exception_scope,
     )
     if isinstance(event, Withdrawal):
         if event.revision <= 1:
@@ -143,6 +153,8 @@ def adapt(event: Event) -> Record:
             product="account_audit",
             action="privilege_change",
             privilege=event.privilege,
+            privilege_direction=event.privilege_direction,
+            privilege_level=event.privilege_level,
             result=event.outcome,
         )
     elif isinstance(event, Read):
@@ -178,6 +190,7 @@ def adapt(event: Event) -> Record:
             result=outcome,
             destination=event.destination,
             destination_trust=event.destination_trust,
+            destination_new=event.destination_new,
             upload_bytes=receipt.committed_bytes if receipt else None,
         )
     return Record.model_validate(fields)

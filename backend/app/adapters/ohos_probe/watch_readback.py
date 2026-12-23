@@ -128,10 +128,12 @@ def watch_review(step, operations, snapshot, roots, desired, executed, now, fres
         if not proof_valid(proof, operation):
             return result
         executed = max(executed, proof["checkedAtMs"])
-    if type(at) is not int or at < executed:
+    if type(at) is not int:
         return result
     result.update(checked_at_ms=at, root_version=snapshot["rootVersion"], root_count=len(roots))
-    if not fresh or not -60_000 <= now - at <= 90_000:
+    if at <= executed or at > now:
+        return result
+    if not fresh or now - at > 90_000:
         return {**result, "status": "stale"}
     present = dirs.intersection(roots)
     active = sum(roots[path] for path in present)

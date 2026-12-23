@@ -80,6 +80,30 @@
         }
       }
     },
+    "/api/v1/ops/correlation": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Correlation",
+        "description": "按需读取，不等待模型、Redis 或其他健康探测。",
+        "operationId": "correlation_api_v1_ops_correlation_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Correlation Api V1 Ops Correlation Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ops/health": {
       "get": {
         "tags": [
@@ -2089,6 +2113,35 @@
               ],
               "title": "Event Id"
             }
+          },
+          {
+            "name": "queue_snapshot",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 32,
+                  "maxLength": 32,
+                  "pattern": "^[A-Za-z0-9_-]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Queue Snapshot"
+            }
+          },
+          {
+            "name": "export_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Export Page"
+            }
           }
         ],
         "responses": {
@@ -2272,6 +2325,36 @@
               "default": 50,
               "title": "Weak Limit"
             }
+          },
+          {
+            "name": "background_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 2147483647,
+              "minimum": 1,
+              "default": 1,
+              "title": "Background Page"
+            }
+          },
+          {
+            "name": "context_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 9223372036854775807,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Context Version"
+            }
           }
         ],
         "responses": {
@@ -2322,6 +2405,88 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/IncidentDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/incidents/{incident_id}/work-history": {
+      "get": {
+        "summary": "Get Work History",
+        "operationId": "get_work_history_api_v1_incidents__incident_id__work_history_get",
+        "parameters": [
+          {
+            "name": "incident_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Incident Id"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "Version"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 2147483647,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Work History Api V1 Incidents  Incident Id  Work History Get"
                 }
               }
             }
@@ -4214,6 +4379,36 @@
             "schema": {
               "type": "string",
               "title": "Device Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 128,
+              "minimum": 1,
+              "default": 128,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           }
         ],
@@ -6183,6 +6378,32 @@
             "type": "integer",
             "title": "Event Count"
           },
+          "boot_count": {
+            "type": "integer",
+            "title": "Boot Count",
+            "default": 0
+          },
+          "process_instance_count": {
+            "type": "integer",
+            "title": "Process Instance Count",
+            "default": 0
+          },
+          "open_count": {
+            "type": "integer",
+            "title": "Open Count",
+            "default": 0
+          },
+          "representative_event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Representative Event Id"
+          },
           "occurrence_count": {
             "type": "integer",
             "title": "Occurrence Count"
@@ -7328,6 +7549,48 @@
             "maxLength": 500,
             "title": "Reason",
             "default": ""
+          },
+          "assignee": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "no_action",
+                  "risk_accepted",
+                  "response_required"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command Id"
           }
         },
         "additionalProperties": false,
@@ -10783,6 +11046,43 @@
       },
       "IncidentListResponse": {
         "properties": {
+          "queue_snapshot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Snapshot"
+          },
+          "queue_changed": {
+            "type": "boolean",
+            "title": "Queue Changed",
+            "default": false
+          },
+          "alerts": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Alerts"
+          },
+          "alert_total": {
+            "type": "integer",
+            "title": "Alert Total",
+            "default": 0
+          },
+          "export_rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Export Rows"
+          },
           "queue_order": {
             "items": {
               "type": "string"

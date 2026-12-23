@@ -2,7 +2,7 @@ import IncidentWorkPanel, { EventReferences } from "../components/IncidentWorkPa
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Alert, Button, Card, Tag, Typography } from "antd";
-import { getCaseCoverage, getCrossDomainIncident, type AuditCoverage, type BusinessStep, type CrossDomainCase } from "../services/incidentApi";
+import { riskReasons, getCaseCoverage, getCrossDomainIncident, type AuditCoverage, type BusinessStep, type CrossDomainCase } from "../services/incidentApi";
 import { IncidentHistory, IncidentTimeline } from "./IncidentListPage";
 
 export default function IncidentDetailPage() {
@@ -15,15 +15,6 @@ export function CrossDomainDetailPage() {
   return <CrossDomainView key={incidentId} incidentId={incidentId} />;
 }
 
-const reasons: Record<string, string> = {
-  trusted_audit_partition: "受信签发", anomalous_login: "异常登录", new_device_review: "新设备待核",
-  restricted_object: "受限对象", sensitive_object: "敏感对象", large_read: "大批读取",
-  above_read_baseline: "达到历史读取中位数四倍", privilege_change: "权限变更",
-  new_destination: "新目的地", egress_confirmed: "审计记录上传成功", large_upload: "大额上传",
-  bound_endpoint: "端侧进程已绑定", trusted_minimal_transfer: "可信目的地微量传输",
-  transfer_unconfirmed: "上传待核", content_link_unconfirmed: "未证明上传内容来自本次读取",
-  baseline_cold_start: "登录历史样本不足",
-};
 const destinations: Record<string, string> = {
   new: "新目的地", trusted: "可信目的地", untrusted: "非信任目的地", unknown: "目的地信任未知",
 };
@@ -31,7 +22,16 @@ const objects: Record<string, string> = {
   sensitive: "敏感对象", restricted: "受限对象", ordinary: "普通对象", unknown: "对象未分类",
 };
 
-function AuditStep({ step }: { step: BusinessStep }) {
+const exceptions: Record<string, string> = {
+  approved_task: "任务、目标与审批时段吻合", signed_record: "签发方仅豁免本条操作",
+  device_shared: "只解释共享设备", result_not_success: "操作未成功",
+  login_location: "仅解释登录位置", revocation: "正常收权", action_mismatch: "动作不符",
+  task_mismatch: "任务不符", target_mismatch: "目标不符", outside_window: "不在审批时段", scope_missing: "缺少审批范围",
+};
+const directions: Record<string, string> = { grant: "授予", elevate: "提升", reduce: "降低", revoke: "撤销" };
+const levels: Record<string, string> = { read: "读取", write: "写入", admin: "管理" };
+
+function AuditStep({ step, scored }: { step: BusinessStep; scored: boolean }) {
   const evidence = step.evidence ?? {};
   const details: string[] = [];
   if (evidence.audit_issuer) details.push(`签发方 ${evidence.audit_issuer}`);
@@ -42,12 +42,27 @@ function AuditStep({ step }: { step: BusinessStep }) {
     details.push(`读取 ${evidence.quantity} 项`);
   }
   if (evidence.destination_trust) details.push(destinations[evidence.destination_trust] ?? "目的地信任未知");
+  if (evidence.destination_new && evidence.destination_trust !== "new") details.push("首次观察到此目的地");
+  if (evidence.destination_trust === "new" && evidence.destination_confidence === "unknown") details.push("信任待核");
+  if (evidence.privilege_direction) details.push(
+    `权限方向 ${directions[evidence.privilege_direction] ?? "未知"} · 级别 ${levels[evidence.privilege_level ?? ""] ?? "未知"}`);
+  if (evidence.exception_declared) details.push(
+    `${evidence.audit_exception || evidence.location_exception || evidence.device_exception ? "已应用" : "未应用"}例外 ${evidence.exception_declared} · ${exceptions[evidence.exception_reason ?? ""] ?? "范围待核"}`);
+  if (evidence.excepted_action) details.push(`适用动作 ${evidence.excepted_action}`);
+  for (const alias of [evidence.resource_alias, evidence.destination_alias, evidence.task_alias, evidence.approval_alias, evidence.privilege_alias]) {
+    if (alias) details.push(alias);
+  }
+  const window = evidence.read_window;
+  if (window) details.push(
+    `上传前 ${window.seconds / 60} 分钟内${window.lower_bound ? "至少" : ""} ${window.read_count} 次读取，合计 ${window.reported_quantity} 项，` +
+    `涉及 ${window.distinct_resources} 个资源别名，计数可能重复`);
   if (evidence.device_fingerprint) details.push(`设备指纹 ${evidence.device_fingerprint.slice(0, 12)}`);
   if (evidence.upload_bytes !== undefined) details.push(`记录量 ${evidence.upload_bytes} 字节`);
   if (evidence.object_count !== undefined) details.push(`对象 ${evidence.object_count} 个`);
   const color = step.action === "egress_review" ? "gold" : step.action === "egress_failed" ? "red" : "blue";
   return <div style={{ marginBlock: 16 }}>
     <Tag color={color}>{step.relation}</Tag>
+    {scored && <Tag color="purple">本版评分依据</Tag>}
     <Typography.Text strong>{step.statement}</Typography.Text>
     {step.observed_at && <Typography.Text type="secondary"> · {new Date(step.observed_at).toLocaleString()}</Typography.Text>}
     {details.length > 0 && <div>{details.join(" · ")}</div>}
@@ -106,6 +121,7 @@ function CaseCoverage({ id, version, devices, reload }: {
 
 function CrossDomainView({ incidentId }: { incidentId: string }) {
   const [after, setAfter] = useState<string>();
+  const [background, setBackground] = useState<{page: number; version: number}>();
   const [detail, setDetail] = useState<CrossDomainCase | null>(null);
   const [failed, setFailed] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -113,7 +129,7 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
     const controller = new AbortController();
     setFailed("");
     setDetail(null);
-    const request = after ? getCrossDomainIncident(incidentId, after) : getCrossDomainIncident(incidentId);
+    const request = getCrossDomainIncident(incidentId, after, background);
     request
       .then((response) => {
         if (!controller.signal.aborted) setDetail(response.data);
@@ -122,9 +138,10 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
         if (!controller.signal.aborted) setFailed("跨域案件不可用。请重新核对案件版本和设备权限。");
       });
     return () => controller.abort();
-  }, [incidentId, attempt, after]);
+  }, [incidentId, attempt, after, background]);
   const reload = () => {
     setAfter(undefined);
+    setBackground(undefined);
     setAttempt((value) => value + 1);
   };
   if (failed) {
@@ -135,6 +152,7 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
   }
   if (!detail || detail.incident_id !== incidentId) return <Alert type="info" message="正在读取跨域案件" />;
   const scope = detail.identity_scope ?? {};
+  const bg = detail.background;
   return (
     <Card title={detail.title}>
       <Typography.Paragraph>{detail.publication_version ? `版本 ${detail.publication_version} · ` : ""}账号 {detail.account_id} · {(detail.sequence_ids ?? []).join("，") || "无序列"}</Typography.Paragraph>
@@ -148,7 +166,7 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
         {` · 基线 ${detail.baseline_state?.status === "established" ? "已建立" : "冷启动"}`}
         {` · 签发方登录样本 ${detail.baseline_state?.sample_count ?? 0} · 历史读取样本 ${detail.baseline_state?.read_samples ?? 0}`}
         {detail.baseline_state?.median_read_quantity != null && ` · 读取中位数 ${detail.baseline_state.median_read_quantity}`}
-        {detail.risk_reasons?.length ? ` · ${detail.risk_reasons.map(key => reasons[key] ?? key).join("、")}` : ""}
+        {detail.risk_reasons?.length ? ` · ${detail.risk_reasons.map(key => riskReasons[key] ?? key).join("、")}` : ""}
       </Typography.Paragraph>
       {detail.publication_version && !!scope.device_ids?.length &&
         <CaseCoverage id={incidentId} version={detail.publication_version} devices={scope.device_ids} reload={reload} />}
@@ -156,8 +174,8 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
       <IncidentWorkPanel id={incidentId} version={detail.publication_version} task={detail.work} reload={reload} />
       <Typography.Paragraph>
         授权设备 {scope.device_ids?.join("、") || scope.device_fingerprints?.map(key => key.slice(0, 12)).join("、") || "未标注"}
-        {detail.baseline_state?.unique_facts && ` · 独立命中证据 ${detail.baseline_state.unique_facts} 条`}
-        {detail.baseline_state?.review_only && " · 新设备组合待人工核实，未判定为异地登录"}
+        {detail.baseline_state?.unique_facts && ` · 评分证据 ${detail.baseline_state.unique_facts} 条`}
+        {detail.baseline_state?.review_only && " · 传输组合待人工核实，尚未确认上传内容与读取对象一致"}
       </Typography.Paragraph>
       <Alert type="info" showIcon
         message={detail.timeline?.some(step => step.relation === "端侧同会话")
@@ -170,8 +188,22 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
         跨域线索供人工研判。此规则不下发处置，不自动关单。
       </Typography.Paragraph>
       {(detail.timeline ?? []).map((step, index) => (
-        <AuditStep key={step.source_id ?? `${step.relation}-${index}`} step={step} />
+        <AuditStep key={step.source_id ?? `${step.relation}-${index}`} step={step}
+          scored={!!step.source_id && !!detail.baseline_state?.scored_observation_ids?.includes(step.source_id)} />
       ))}
+      {bg && bg.total > 0 && <Card size="small" style={{ marginTop: 16 }}
+        title={`同会话背景 · ${bg.total} 条 · 背景版本 ${bg.version}`}>
+        <Typography.Paragraph type="secondary">仅供调查参考，未计入命中或风险评分。</Typography.Paragraph>
+        {bg.summary.map(item => <div key={item.action}>
+          {item.action === "login" ? "普通登录" : item.action === "audit_exception" ? "已应用例外" : "上传失败或被拒绝"} {item.count} 条 ·
+          {new Date(item.first_seen).toLocaleString()} 至 {new Date(item.last_seen).toLocaleString()}
+        </div>)}
+        {bg.items.map(step => <AuditStep key={step.source_id} step={step} scored={false} />)}
+        <Button size="small" disabled={bg.page === 1}
+          onClick={() => setBackground({ page: bg.page-1, version: bg.version })}>上一页背景</Button>
+        <Button size="small" disabled={bg.page * 10 >= bg.total}
+          onClick={() => setBackground({ page: bg.page+1, version: bg.version })}>下一页背景</Button>
+      </Card>}
       {((detail.weak_context ?? []).length > 0 || after) && (
         <Alert style={{ marginTop: 12 }} type="warning" showIcon message="弱上下文不是案件步骤"
           description={<>

@@ -10,8 +10,9 @@ from app.adapters.ohos_probe.command import (
     IOC_UPDATE_OPERATION,
 )
 
+from .network_evidence import RECENT_SAMPLE_MS, network_snapshot
+
 OPERATIONS = ALLOWED_PROBE_OPERATIONS | {IOC_UPDATE_OPERATION}
-RECENT_SAMPLE_MS = 150_000
 APP_OPERATIONS = {
     "ADD_APP_RUNNING_CONTROL_RULE",
     "DELETE_APP_RUNNING_CONTROL_RULE",
@@ -70,10 +71,24 @@ def _directory_checks(endpoint: dict) -> list[dict]:
     for item in checks[:8]:
         row = mapping(item)
         directory, stage, code = row.get("directory"), row.get("stage"), row.get("errno")
-        if (directory in ("root", "inbox", "quarantine", "evidence")
-                and stage in ("open", "stat", "dac", "label", "search", "open_private",
-                              "write", "quota", "enumerate", "filesystem")
-                and type(code) is int and 0 < code <= 4095):
+        if (
+            directory in ("root", "inbox", "quarantine", "evidence")
+            and stage
+            in (
+                "open",
+                "stat",
+                "dac",
+                "label",
+                "search",
+                "open_private",
+                "write",
+                "quota",
+                "enumerate",
+                "filesystem",
+            )
+            and type(code) is int
+            and 0 < code <= 4095
+        ):
             result.append({"directory": directory, "stage": stage, "errno": code})
     return result
 
@@ -85,7 +100,11 @@ def target_capability_denial(catalog: dict, op: str, parameters: Any) -> str | N
         return denial
     params = mapping(parameters)
     params = mapping(params.get("parameters", params))
-    if op == "COLLECT_EVIDENCE" and params.get("kind") == "file" and catalog.get("evidence_inbox") is not True:
+    if (
+        op == "COLLECT_EVIDENCE"
+        and params.get("kind") == "file"
+        and catalog.get("evidence_inbox") is not True
+    ):
         return "probe_capability_evidence_inbox_unavailable"
     if "stagingId" in params and catalog.get("staging_proof_v1") is not True:
         return "probe_capability_staging_proof_unavailable"
@@ -95,10 +114,15 @@ def target_capability_denial(catalog: dict, op: str, parameters: Any) -> str | N
             return "probe_capability_app_control_unreported"
     if op in {"ADD_APP_RUNNING_CONTROL_RULE", "DELETE_APP_RUNNING_CONTROL_RULE"}:
         token = params.get("tokenId")
-        if type(token) is not int or not 0 < token < 2**32 or not all(
-            isinstance(v, str) and v.strip() for v in (
-                params.get("bundleName", params.get("bundle_name")),
-                params.get("appId", params.get("app_id")),
+        if (
+            type(token) is not int
+            or not 0 < token < 2**32
+            or not all(
+                isinstance(v, str) and v.strip()
+                for v in (
+                    params.get("bundleName", params.get("bundle_name")),
+                    params.get("appId", params.get("app_id")),
+                )
             )
         ):
             return "probe_application_identity_mismatch"
@@ -159,25 +183,11 @@ def operation_catalog(device, *, now: datetime | None = None) -> dict:
         if isinstance(controls, list)
         else []
     )
+    proof = network_snapshot(
+        caps, now_ms, boot=device.boot_id, readbacks=disposition.get("latestReadbacks")
+    )
     for op in HOST_ISOLATION_OPERATIONS:
-        if not recent_sample(network, now_ms):
-            reason = "probe_isolation_readback_stale"
-        elif network.get("dualStack") is not True:
-            reason = "probe_dual_stack_unavailable"
-        elif op == "GET_HOST_ISOLATION":
-            reason = None
-        elif caps.get("socTlsChannel") is not True:
-            reason = "probe_soc_tls_unverified"
-        elif caps.get("recoveryPending") is not False or network.get("state") not in {
-            "released",
-            "isolated",
-        }:
-            reason = "probe_isolation_state_unverified"
-        elif op == "RELEASE_HOST_ISOLATION" and network.get("state") == "released":
-            reason = "probe_already_released"
-        else:
-            reason = None
-        reasons[op] = reason
+        reasons[op] = proof.operation_reason(op)
     for op in ENDPOINT_RESPONSE_OPERATIONS:
         if not recent_sample(endpoint, now_ms):
             reasons[op] = "probe_endpoint_capability_stale"
@@ -202,7 +212,8 @@ def operation_catalog(device, *, now: datetime | None = None) -> dict:
         active = live.get("activeAppUsers")
         users = (
             {u for u in active if type(u) is int and 0 <= u < 2**31}
-            if isinstance(active, list) else set()
+            if isinstance(active, list)
+            else set()
         )
         app_users = [user for user in app_users if user in users]
     elif app_user_source not in (None, "policy_readback"):
@@ -213,7 +224,9 @@ def operation_catalog(device, *, now: datetime | None = None) -> dict:
     for op in ("ADD_APP_RUNNING_CONTROL_RULE", "DELETE_APP_RUNNING_CONTROL_RULE"):
         if app_users:
             reasons[op] = (
-                None if live.get("appTokenBinding") is True else "probe_application_generation_unavailable"
+                None
+                if live.get("appTokenBinding") is True
+                else "probe_application_generation_unavailable"
             )
         elif app_user_source == "unknown":
             reasons[op] = "probe_capability_app_users_unknown"

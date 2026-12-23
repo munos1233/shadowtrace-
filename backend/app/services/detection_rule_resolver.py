@@ -12,7 +12,9 @@ from app.core.errors import ValidationError
 from app.detection.operators import default_operator_registry
 from app.detection.scoring.release import MOCK_ACCOUNT_MAD_RELEASE, MOCK_ACCOUNT_MAD_RELEASE_ID
 from app.detection.sequences.releases import (
-    SEQUENCES,
+    ALL_SEQUENCES as SEQUENCES,
+)
+from app.detection.sequences.releases import (
     sequence_match_threshold,
 )
 from app.models.detection_rule import (
@@ -379,10 +381,23 @@ def build_candidate_idempotency_key(
             f"{item['observation_id']}@{item['source_revision']}"
             for item in ordered_observation_refs
         )
-        return (
+        key = (
             f"{source_tenant_id}|{detection_scope_id}|{rule_id}|v{rule_version}|"
             f"{sequence_hash}|{group_material}|{ref_material}"
         )
+        # 兼容旧短键，长窗口以完整结构生成定长键，正文仍保留全部选证引用。
+        if len(key) > 512:
+            material = [
+                source_tenant_id,
+                detection_scope_id,
+                rule_id,
+                rule_version,
+                sequence_hash,
+                group_key,
+                ordered_observation_refs,
+            ]
+            return "sequence:" + hashlib.sha256(_canonical_bytes(material)).hexdigest()
+        return key
     cutoff_iso = ensure_utc(cutoff_at).isoformat()
     base = (
         f"{source_tenant_id}:{package_id}:{rule_id}:v{rule_version}:{cutoff_iso}:{group_material}"
@@ -403,6 +418,8 @@ def _sequence_observation_refs(
         return None
     refs: list[dict[str, int | str]] = []
     for record in provenance.sequence_step_matches:
+        if window := record.get("read_window"):
+            refs.extend(window["refs"][:-1])
         obs_id = record.get("observation_id")
         revision = record.get("source_revision")
         if isinstance(obs_id, str) and isinstance(revision, int):

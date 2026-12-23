@@ -107,6 +107,7 @@ async def dispatch_db(monkeypatch, tmp_path):
                         orm.DispositionOutbox,
                         orm.DispositionReceipt,
                         orm.ProbeUplinkReceipt,
+                        orm.IncidentWorkLog,
                         orm.EventContextJournal,
                         orm.EventContextFieldVersion,
                         orm.ApprovalRecordORM,
@@ -1187,6 +1188,32 @@ async def test_ioc_candidate_supplement_and_rollback(dispatch_db, certificates):
 
 
 @pytest.mark.asyncio
+async def test_ioc_different_target_is_not_a_version_supplement(dispatch_db, certificates):
+    # 旧回归把异目标和缺读回放在一个命令中，导致基线确认而回执查询仍显示冲突。
+    db = dispatch_db
+    await _queue_ioc(db, "first", "192.0.2.1", "v1")
+    async with _gateway(db, certificates, heartbeat={"iocVersion": "builtin-2026.11"}) as (reader, writer):
+        a = json.loads(await asyncio.wait_for(reader.readline(), 4))
+        invalid = _ioc_receipt(a, "v1", "wrong-target")
+        invalid["results"][0]["targetDigest"] = "a" * 64
+        await _ioc_ack(reader, writer, invalid)
+        assert "confirmed" not in await _ioc_state(db)
+        await _ioc_ack(reader, writer, _ioc_receipt(a, "", "no-version"))
+    async with _gateway(db, certificates, heartbeat={"iocVersion": "v1"}) as (reader, writer):
+        await _ioc_ack(reader, writer, _ioc_receipt(a, "v0", "wrong"))
+        await _ioc_ack(reader, writer, _ioc_receipt(a, "v1"))
+    state = await _ioc_state(db)
+    assert not state.get("confirmed") and state["drift"] == "conflicting_receipts"
+    outbox, action, job = await _snapshot(db, "first")
+    assert outbox.latest_writeback_status == action.status == job.status == "unknown"
+    await _queue_ioc(db, "replacement", "192.0.2.2", "v2", full=True)
+    async with _gateway(db, certificates, heartbeat={"iocVersion": "v1"}) as (reader, writer):
+        replacement = json.loads(await asyncio.wait_for(reader.readline(), 4))
+        await _ioc_ack(reader, writer, _ioc_receipt(replacement, "v2"))
+    assert (await _ioc_state(db))["confirmed"] == replacement["iocUpdate"]
+
+
+@pytest.mark.asyncio
 async def test_ioc_real_outbox_restart_and_drift(dispatch_db, certificates):
     db = dispatch_db
     await _queue_ioc(db, "first", "192.0.2.1", "v1")
@@ -1197,10 +1224,6 @@ async def test_ioc_real_outbox_restart_and_drift(dispatch_db, certificates):
         a = json.loads(await asyncio.wait_for(reader.readline(), 4))
         assert list(a["iocUpdate"]["ipBlacklist"]) == ["192.0.2.1"]
         assert (await _ioc_state(db))["command_id"] == a["commandId"]
-        invalid = _ioc_receipt(a, "v1", "wrong-target")
-        invalid["results"][0]["targetDigest"] = "a" * 64
-        await _ioc_ack(reader, writer, invalid)
-        assert "confirmed" not in await _ioc_state(db)
         missing = _ioc_receipt(a, "", "no-version")
         await _ioc_ack(reader, writer, missing)
         assert "confirmed" not in await _ioc_state(db)

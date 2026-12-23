@@ -1,131 +1,128 @@
 """可回放的调查优先级。所有分数仅用于排序，不能生成处置或批准模型调用。"""
 
 from datetime import timedelta
-from statistics import median
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db import models as orm
-from app.detection.sequences.releases import BULK_MINIMUM, DEVICE_REVIEWS
+from app.detection.sequences.releases import ACCOUNT_EXFIL_SEQUENCE_V1, GEO_SENSITIVE_SEQUENCE_V1
+from app.detection.sequences.risk import HISTORY_DAYS, score_chain
+from app.detection.sequences.selection import paired_paths
 from app.services import cross_context
 
-HISTORY_DAYS = 30
 HISTORY_LIMIT = 32
 
 
 async def historical_reads(db, match, first):
     """只看本案之前同域、同账号、同设备的其他会话。无可信分区时不借用历史。"""
-    kind, authority, _, device = match["partition"]
+    kind, authority, instance, device = match["partition"]
     if kind != "trusted" or not device:
         return []
     row = orm.BehaviorObservation
     attrs = row.normalized_attributes
     realm = attrs["audit_realm"].astext
+    # 旧来源缺实例号时不能证明是另一会话。同号只有两侧实例均明确且不同才可用。
+    other = attrs["session_id"].astext != match["session"]
+    if instance:
+        previous = attrs["session_instance"].astext
+        other |= (previous != "") & (previous != instance)
     query = (
-        select(attrs["quantity"])
+        select(
+            attrs["quantity"].label("amount"),
+            row.observed_at,
+            row.observation_id,
+            func.row_number()
+            .over(
+                partition_by=(attrs["session_id"].astext, attrs["session_instance"].astext),
+                order_by=(row.observed_at.desc(), row.observation_id.desc()),
+            )
+            .label("position"),
+        )
         .where(
             row.source_tenant_id == match["tenant"],
             row.source_product == "business_audit",
             row.action.in_(["sensitive_access", "bulk_read"]),
             attrs["account_id"].astext == match["account"],
-            attrs["session_id"].astext != match["session"],
+            attrs["session_id"].astext.is_not(None),
+            other,
             attrs["trusted_device_fingerprint"].astext == device,
             realm == authority[6:]
             if authority.startswith("realm/")
             else realm.is_(None) & (attrs["audit_issuer"].astext == authority[7:]),
             attrs["result"].astext == "success",
+            attrs["withdrawn"].astext.is_distinct_from("true"),
             attrs["audit_exception"].astext.is_(None),
             row.observed_at < first,
             row.observed_at >= first - timedelta(days=HISTORY_DAYS),
             cross_context.active(row),
         )
-        .order_by(row.observed_at.desc(), row.observation_id.desc())
+        .subquery()
+    )
+    query = (
+        select(query.c.amount)
+        .where(query.c.position == 1)
+        .order_by(query.c.observed_at.desc(), query.c.observation_id.desc())
         .limit(HISTORY_LIMIT)
     )
     return [n for n in await db.scalars(query) if type(n) is int and n > 0]
 
 
+def _chains(matches):
+    # 两条短规则可共享同一次异常登录。保留原先的有序组合能力，即便目的地并非
+    # 新地址，也不能遗漏读后外发。分别发生在不同会话或读晚于上传的不能拼接。
+    geo = None
+    account = None
+    for item in matches:
+        yield item, item["observations"]
+        if item["release"] == GEO_SENSITIVE_SEQUENCE_V1:
+            geo = item
+        if item["release"] == ACCOUNT_EXFIL_SEQUENCE_V1:
+            account = item
+    if geo and account:
+        # 发布端传入同一已校验分区，直接单测或无分区上下文时只用原有完整链。
+        if geo.get("context") is not None and geo["context"] is account.get("context"):
+            for path in paired_paths(geo["context"]):
+                yield account, path
+
+
 def project(
     matches: list[dict[str, Any]], *, prior=(), bound=False
 ) -> tuple[int, str, list[str], dict[str, Any]]:
-    # 多规则共享证据只能贡献一次。相邻但没有被引用的行为不能抬高案情。
-    facts = {o.observation_id: o for m in matches for o in m["observations"]}
-    grouped = {}
-    for fact in facts.values():
-        grouped.setdefault(fact.action, []).append(fact.normalized_attributes)
-    logins = grouped.get("login", []) + grouped.get("anomalous_login", [])
-    reads = grouped.get("sensitive_access", []) + grouped.get("bulk_read", [])
-    uploads = grouped.get("egress", [])
-    samples = max(
-        (
-            a["baseline_samples"]
-            for a in logins
-            if a.get("audit_issuer") and type(a.get("baseline_samples")) is int
-        ),
-        default=0,
-    )
-    trusted = matches[0]["partition"][0] == "trusted"
-    restricted = any(a.get("object_class") == "restricted" for a in reads)
-    amount = max((a["quantity"] for a in reads if type(a.get("quantity")) is int), default=0)
-    typical = median(prior) if len(prior) >= 3 else None
-    anomaly = "anomalous_login" in grouped
-    review = any(m["release"] in DEVICE_REVIEWS for m in matches)
-    new = any(a.get("destination_trust") == "new" for a in uploads)
-    success = any(a.get("result") == "success" for a in uploads)
-    tiny = (
-        bool(uploads)
-        and not reads
-        and all(
-            a.get("destination_trust") == "trusted"
-            and 0 < (a.get("upload_bytes") or 0) <= 1024
-            and (a.get("object_count") or 0) <= 1
-            for a in uploads
-        )
-    )
-    reasons = []
-    score = 15
-    for condition, reason, points in (
-        (trusted, "trusted_audit_partition", 5),
-        (anomaly, "anomalous_login", 16),
-        (review, "new_device_review", 6),
-        (restricted, "restricted_object", 13),
-        (
-            not restricted and any(a.get("object_class") == "sensitive" for a in reads),
-            "sensitive_object",
-            8,
-        ),
-        (amount >= BULK_MINIMUM, "large_read", 10),
-        (typical and amount >= 4 * typical, "above_read_baseline", 7),
-        ("privilege_change" in grouped, "privilege_change", 12),
-        (new, "new_destination", 12),
-        (success, "egress_confirmed", 12),
-        (
-            success and any((a.get("upload_bytes") or 0) >= 1048576 for a in uploads),
-            "large_upload",
-            7,
-        ),
-        (bound, "bound_endpoint", 4),
-        (tiny, "trusted_minimal_transfer", -22),
-        ("egress_review" in grouped, "transfer_unconfirmed", 0),
-        (success and reads, "content_link_unconfirmed", 0),
-        (samples < 2, "baseline_cold_start", 0),
-    ):
-        if condition:
-            score += points
-            reasons.append(reason)
-    baseline = {
-        "policy_version": 1,
-        "sample_count": samples,
-        "status": "established" if samples >= 2 else "cold_start",
-        "read_samples": len(prior),
-        "median_read_quantity": typical,
-        "history_days": HISTORY_DAYS,
-        "unique_facts": len(facts),
-        "review_only": review and not anomaly,
-    }
-    score = max(0, min(100, score))
-    level = (
-        "critical" if score >= 90 else "high" if score >= 70 else "medium" if score >= 40 else "low"
-    )
-    return score, level, reasons, baseline
+    def scored():
+        for item, steps in _chains(matches):
+            score, level, reasons, baseline = score_chain(
+                steps,
+                item["release"],
+                trusted=item["partition"][0] == "trusted",
+                prior=prior,
+                bound=bound,
+            )
+            refs = []
+            for o in steps:
+                if window := o.normalized_attributes.get("read_window"):
+                    refs.extend(window["refs"])
+                else:
+                    refs.append(
+                        dict(
+                            observation_id=o.observation_id,
+                            source_revision=getattr(
+                                getattr(o, "source_ref", None), "source_revision", None
+                            ),
+                        )
+                    )
+            ids = [r["observation_id"] for r in refs]
+            baseline["scored_observation_ids"] = ids
+            baseline["scored_source_revisions"] = [r["source_revision"] for r in refs]
+            baseline["scored_rules"] = (
+                [GEO_SENSITIVE_SEQUENCE_V1.sequence_id, ACCOUNT_EXFIL_SEQUENCE_V1.sequence_id]
+                if item["release"] == ACCOUNT_EXFIL_SEQUENCE_V1 and len(steps) == 3
+                else [item["release"].sequence_id]
+            )
+            # 同分选步骤完整的链，再以有序引用稳定破平。独立命中保留各自候选。
+            yield (
+                (-score, -len(ids), len(baseline["scored_rules"]), ids),
+                (score, level, reasons, baseline),
+            )
+
+    return min(scored(), key=lambda entry: entry[0])[1]

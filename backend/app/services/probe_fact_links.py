@@ -10,8 +10,10 @@ from operator import itemgetter
 from typing import Any
 
 from app.adapters.ohos_probe.execution_evidence import projection_denial
+from app.adapters.ohos_probe.file_scope import TMP_ROOT
 
 WINDOW = timedelta(seconds=60)
+OBJECT_WINDOW = timedelta(minutes=5)
 
 
 def _token(value, pattern):
@@ -186,9 +188,13 @@ def object_chain(execution, peers, paths=None, conflicts=None):
         age = execution["observed_at"] - item["observed_at"]
         if age < timedelta(0):
             continue
-        if age > WINDOW:
+        if age > OBJECT_WINDOW:
             break
         if item["path"] != path or item["kind"] not in ("write", "rename", "attribute"):
+            continue
+        if (age > WINDOW or not execution["path"].startswith(TMP_ROOT)) and not execution[
+            "observer"
+        ]:
             continue
         if item["observer"] != execution["observer"]:
             continue

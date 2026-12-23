@@ -125,7 +125,8 @@ SELECT (SELECT count(*) FROM behavior_observation),
        (SELECT count(*) FROM correlation_entry WHERE observation_id='old-a'
             AND ready_at IS NOT NULL AND attempts=0),
        (SELECT count(*) FROM sequence_shadow_cursor WHERE cursor_id='old'
-            AND consumed_ingested_at IS NULL AND consumed_observation_id IS NULL),
+            AND consumed_ingested_at IS NULL AND consumed_observation_id IS NULL
+            AND event_watermark IS NULL AND late_watermark IS NULL),
        (SELECT count(*) FROM probe_uplink_receipt WHERE command_id='old-cmd'
             AND receipt='{"evidence":"retained","rollbackSupported":false}'::jsonb),
        (SELECT count(*) FROM action), (SELECT count(*) FROM disposition_outbox);
@@ -139,17 +140,32 @@ SQL
 migrate alembic upgrade 0063_probe_file_path
 check_version 0063_probe_file_path
 migration_sql < "$work/src/backend/tests/release_legacy.sql"
-for revision in 0064_cross_session 0065_probe_chain_verdict; do
+for revision in 0064_cross_session 0065_probe_chain_verdict 0069_investigation_queue; do
   migrate alembic upgrade "$revision"
   check_version "$revision"
 done
-migration_sql -c "UPDATE correlation_entry SET attempts=3, ready_at=NULL"
+migration_sql -c "UPDATE correlation_entry SET attempts=3, ready_at=NULL;
+UPDATE sequence_shadow_cursor SET consumed_ingested_at=now(), consumed_observation_id='old-b',
+event_watermark=now(),late_watermark=now() WHERE cursor_id='old'"
 # 只在一次性数据库做结构回退。生产回退必须恢复同一时间点的备份。
+migrate alembic upgrade 0070_ordered_evidence
+check_version 0070_ordered_evidence
+migrate alembic upgrade 0071_case_continuity
+check_version 0071_case_continuity
+migration_sql -c "UPDATE correlation_entry SET attempts=3, ready_at=NULL"
+migrate alembic upgrade 0072_behavior_coverage
+check_version 0072_behavior_coverage
+migrate alembic upgrade 0073_soc_operations
+check_version 0073_soc_operations
 check_upgrade
 check_upgrade
 migrate alembic downgrade 0063_probe_file_path
 check_version 0063_probe_file_path
 check_upgrade
+# 旧档只有孤立回执，单独运行预览及纠正都不得制造动作或发件箱。
+migrate app.adapters.ohos_probe.repair_receipts --all
+migrate app.adapters.ohos_probe.repair_receipts --all --apply
+require_equal receipt.repair "0|0|1" "$(migration_sql -c 'SELECT (SELECT count(*) FROM action), (SELECT count(*) FROM disposition_outbox), (SELECT count(*) FROM probe_uplink_receipt)')"
 url=$uri/release_test
 "${run[@]}" -e DATABASE_URL="$url" -e EDR_PROBE_TIMELINE_PG_URL="$url" \
   -e EDR_OBSERVATION_PG_URL="$url" -e EDR_PROBE_DISPATCH_PG_URL="$url" \
@@ -158,7 +174,7 @@ url=$uri/release_test
   "$backend" -B -m pytest --rootdir=/qa -p no:cacheprovider --asyncio-mode=auto -q -rs --tb=short \
   /qa/tests/unit/test_{cross_session_regression,soc_unified_release,event_alert_groups,probe_chain_verdict}.py \
   /qa/tests/unit/test_ohos_probe_{coverage,dual_calibration,fifth,observations}.py \
-  /qa/tests/unit/test_{release_migration,p1_3_sequence_shadow,p1_4_case_workbench,p1_4_incidents,p2_cross_domain}.py \
+  /qa/tests/unit/test_{receipt_consensus,soc_operations,behavior_coverage,case_continuity,ordered_evidence,release_migration,p1_3_sequence_shadow,p1_4_case_workbench,p1_4_incidents,p2_cross_domain}.py \
   /qa/tests/unit/test_ohos_file_audit.py \
   --deselect=tests/unit/test_ohos_probe_observations.py::test_inventory_host_restart_tls_api \
   --deselect=tests/unit/test_ohos_file_audit.py::test_file_audit_replay \

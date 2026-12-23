@@ -7,10 +7,11 @@ import logging
 import threading
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from typing import Any
 
 from sqlalchemy import String, delete, func, literal_column, select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy.dialects.postgresql import array, insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnClause
@@ -23,6 +24,7 @@ from app.services import cross_domain_case as cross
 from app.services import incident_publication as publication
 from app.services import probe_fact_links as links
 from app.services import probe_incident_assembler as probe
+from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.sequence_shadow_follow import advance_shadow
 
@@ -84,6 +86,7 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
     # 先由对象找到执行者，再按出生实例补齐其余步骤。只再扩一次，禁止递归跨进程遍历。
     selected = {}
     loaded: set[tuple[Any, int, int]] = set()
+    file_minutes = int(links.OBJECT_WINDOW.total_seconds() // 60)
 
     async def join_links(inputs: list[dict[str, Any]]) -> None:
         # 以发生时间分桶，晚到或跨重启补传也能命中。首跳和第二跳分别加载所需窗口。
@@ -91,7 +94,7 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
             (
                 k,
                 int(row["observed_at"].timestamp()) // 60,
-                1 if row["kind"] in ("connect", "owner", "closed") else 2,
+                1 if row["kind"] in ("connect", "owner", "closed") else file_minutes + 1,
             )
             for row in inputs
             if (k := links.key(row))
@@ -99,7 +102,7 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
         if not wanted:
             return
         loaded.update(wanted)
-        # 改名冲突与执行可能分别在配对事实两侧各 60 秒。按分钟分组，不跨补传空档。
+        # 对象长窗之外补一档改名冲突窗口。按分钟分组，不跨补传空档。
         buckets = defaultdict(list)
         for key, minute, radius in wanted:
             buckets[minute, radius].append(key)
@@ -157,7 +160,7 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
                 seen_paths.add((minute, key))
                 buckets[minute].add(key)
         for minute, group in buckets.items():
-            start = datetime.fromtimestamp((minute - 1) * 60, tz=UTC)
+            start = datetime.fromtimestamp((minute - file_minutes) * 60, tz=UTC)
             keys = sorted(group)
             for offset in range(0, len(keys), 256):
                 stmt = probe.fact_query().where(
@@ -165,7 +168,9 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
                     tuple_(
                         Observation.source_tenant_id, Observation.connector_id, _BOOT, _FILE_PATH
                     ).in_(keys[offset : offset + 256]),
-                    Observation.observed_at.between(start, start + timedelta(minutes=3)),
+                    Observation.observed_at.between(
+                        start, start + timedelta(minutes=2 * file_minutes + 1)
+                    ),
                 )
                 for row in await db.scalars(stmt):
                     if (fact := probe._fact(row)) and fact["kind"] in (
@@ -413,6 +418,7 @@ async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]
         )
         rows = await db.stream_scalars(query.execution_options(yield_per=256))
         inputs = [row_to_behavior_observation(row) async for row in rows]
+        await interpret(db, inputs)
         matches = cross._matches(inputs)
         plan = await cross._candidates(db, matches)
         await cross._cases(
@@ -457,7 +463,9 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
             return 0
         batch = (
             await db.execute(
-                select(Entry.observation_id, Entry.attempts)
+                select(
+                    Entry.observation_id, Entry.attempts, Entry.source_tenant_id, Entry.queued_at
+                )
                 .where(Entry.ready_at <= func.now())
                 .order_by(Entry.ready_at, Entry.observation_id)
                 .limit(BATCH)
@@ -466,12 +474,44 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
         ).all()
         if not batch and not tick:
             return 0
-        # 影子序列与案件共享事务锁，先产候选，再挂案件引用。失败保留游标、按周期补算。
+        retry = orm.ShadowRetry
+        retries = (
+            await db.execute(
+                select(retry.observation_id, retry.source_tenant_id)
+                .order_by(retry.queued_at, retry.observation_id)
+                .limit(BATCH)
+            )
+        ).all()
+        pending = {row.observation_id: row.source_tenant_id for row in [*retries, *batch]}
+        progress = {}
+        shadow_start = perf_counter()
+        shadow_failed = False
         try:
             async with db.begin_nested():
-                await advance_shadow(db, factory, datetime.now(UTC))
+                await advance_shadow(
+                    db, factory, datetime.now(UTC), tuple(pending), progress=progress
+                )
+                if retries:
+                    await db.execute(delete(retry).where(retry.observation_id.in_(pending)))
         except Exception:
-            logger.exception("影子序列推进失败，保留游标")
+            logger.exception("影子序列推进失败，保留游标和本批晚到引用")
+            shadow_failed = True
+            if batch:
+                await db.execute(
+                    insert(retry)
+                    .values(
+                        [
+                            dict(
+                                observation_id=item.observation_id,
+                                source_tenant_id=item.source_tenant_id,
+                            )
+                            for item in batch
+                        ]
+                    )
+                    .on_conflict_do_nothing()
+                )
+        online_start = perf_counter()
+        failed = set()
 
         # 出错时二分隔离，保留失败项和退避时间，不让单条坏数据阻塞后续批次。
         async def consume(items: Any) -> None:
@@ -492,6 +532,7 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                     await consume(items[middle:])
                     return
                 item = items[0]
+                failed.add(item.observation_id)
                 delay = min(300, 2 ** min(9, item.attempts))
                 logger.exception("关联组装失败，%d 秒后重试，观察 %s", delay, item.observation_id)
                 await db.execute(
@@ -505,6 +546,34 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
 
         if batch:
             await consume(batch)
+        online_ms = round((perf_counter() - online_start) * 1000, 2)
+        now = datetime.now(UTC)
+        for tenant in set(pending.values()) | set(progress):
+            done = [
+                row
+                for row in batch
+                if row.source_tenant_id == tenant and row.observation_id not in failed
+            ]
+            count = sum(row.source_tenant_id == tenant for row in batch)
+            current = await db.get(orm.CorrelationProgress, tenant)
+            if current is None:
+                current = orm.CorrelationProgress(source_tenant_id=tenant)
+                db.add(current)
+            current.sampled_at = now
+            stats = dict(current.stats or {})
+            stats.update(
+                shadow_failed=shadow_failed,
+                shadow_ms=round((online_start - shadow_start) * 1000, 2),
+                shadow=progress.get(tenant, {}),
+            )
+            if count:
+                stats.update(online_ms=online_ms, processed=len(done), failed=count - len(done))
+            if done:
+                current.completed_at = now
+                stats["max_queue_to_completion_ms"] = max(
+                    0, round((now - min(r.queued_at for r in done)).total_seconds() * 1000)
+                )
+            current.stats = stats
         return len(batch)
 
 

@@ -1,17 +1,18 @@
-import IncidentWorkPanel, { EventReferences, WorkStatus } from "../components/IncidentWorkPanel";
+import IncidentWorkPanel, { EventReferences, WorkStatus, WorkHistory } from "../components/IncidentWorkPanel";
 import MappingContext from "../components/event/MappingContext";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Alert, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import {
-  riskText, statusText, confirmIncidentModelReview,
+  riskReasons, riskText, statusText, confirmIncidentModelReview,
   getIncident,
   getIncidentModelReview,
   listIncidents,
   getPendingSources,
   type PendingSources,
   type QueueFilters,
+  type AlertTask,
   listIncidentRevisions,
   type IncidentRevision,
   type CrossDomainCase,
@@ -71,21 +72,84 @@ export default function IncidentListPage() {
   const [total, setTotal] = useState(0);
   const [pendingTotal, setPendingTotal] = useState(0);
   const [crossTotal, setCrossTotal] = useState(0);
+  const [alerts, setAlerts] = useState<AlertTask[]>([]);
+  const [alertTotal, setAlertTotal] = useState(0);
+  const [active, setActive] = useState<AlertTask>();
+  const [changed, setChanged] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const snapshot = useRef<string>();
+  const generation = useRef(0);
+  const refresh = () => {
+    snapshot.current = undefined;
+    setActive(undefined);
+    setPage(1);
+    setAttempt(value => value + 1);
+  };
+  const openAlert = async (event: AlertTask) => {
+    const current = ++generation.current;
+    try {
+      // 展开前重新授权。如果告警已形成案件，回到当前队列，不能沿用旧告警分派。
+      const { data } = await listIncidents(undefined, 1, 20, { priority: true, event_id: event.event_id });
+      if (current !== generation.current) return;
+      const latest = data.alerts?.find(row => row.incident_id === event.incident_id);
+      if (latest) setActive(latest);
+      else refresh();
+    } catch {
+      if (current === generation.current) refresh();
+    }
+  };
+  const exportPage = async () => {
+    const current = generation.current;
+    try {
+      const { data } = await listIncidents(undefined, page, 20, {
+        ...filters, event_id: eventId, queue_snapshot: snapshot.current, export_page: true,
+      });
+      if (current !== generation.current) return;
+      if (!data.export_rows || JSON.stringify(data.queue_order) !== JSON.stringify(order)) {
+        refresh();
+        return;
+      }
+      setChanged(Boolean(data.queue_changed));
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data.export_rows, null, 2)],
+        { type: "application/json" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `investigations-${page}.json`;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      if (current === generation.current) refresh();
+    }
+  };
 
   useEffect(() => {
     const controller = new AbortController();
     // 换页或撤权后失败时，不沿用上一次响应中的设备线索和计数。
     setFailed(false);
+    setLoading(true);
+    setAlerts([]);
+    setAlertTotal(0);
+    setActive(undefined);
+    setOrder([]);
+    setChanged(false);
+    if (page === 1) snapshot.current = undefined;
     setIncidents([]);
     setPending([]);
     setCrossDomain([]);
     setTotal(0);
     setPendingTotal(0);
     setCrossTotal(0);
-    listIncidents(undefined, page, 20, eventId ? { ...filters, event_id: eventId } : filters)
+    const params = { ...filters, ...(eventId ? { event_id: eventId } : {}),
+      ...(snapshot.current ? { queue_snapshot: snapshot.current } : {}) };
+    listIncidents(undefined, page, 20, params)
       .then((response) => {
         if (!controller.signal.aborted) {
           setFailed(false);
+          setLoading(false);
+          snapshot.current = response.data.queue_snapshot ?? undefined;
+          setChanged(Boolean(response.data.queue_changed));
+          setAlerts(response.data.alerts ?? []);
+          setAlertTotal(response.data.alert_total ?? 0);
           setOrder(response.data.queue_order ?? []);
           setIncidents(response.data.incidents);
           setPending(response.data.pending);
@@ -103,11 +167,11 @@ export default function IncidentListPage() {
       .catch(() => {
         if (!controller.signal.aborted) setFailed(true);
       });
-    return () => controller.abort();
+    return () => { controller.abort(); generation.current++; };
   }, [page, attempt, filters, eventId]);
 
-  type Row = IncidentSummary | CrossDomainCase;
-  const queue: Row[] = [...incidents, ...crossDomain];
+  type Row = IncidentSummary | CrossDomainCase | AlertTask;
+  const queue: Row[] = [...incidents, ...crossDomain, ...alerts];
   const positions = new Map(order.map((id, index) => [id, index]));
   queue.sort((a, b) => (positions.get(a.incident_id) ?? 0) - (positions.get(b.incident_id) ?? 0));
   const columns: ColumnsType<Row> = [
@@ -117,7 +181,9 @@ export default function IncidentListPage() {
       return level ? <Tag color={level === "critical" ? "red" : level === "high" ? "orange" : "blue"}>
         {riskText[level]} · {score}</Tag> : "待评估";
     } },
-    { title: "案件与规则", render: (_, row) => <>
+    { title: "案件与规则", render: (_, row) => "event_id" in row
+      ? <><Tag>单事件</Tag><Typography.Link onClick={() => void openAlert(row)}>{row.title}</Typography.Link></>
+      : <>
       <Typography.Link onClick={() => navigate(
         `/${"account_id" in row ? "cross-domain-incidents" : "incidents"}/${encodeURIComponent(row.incident_id)}`
       )}>{row.title}</Typography.Link>
@@ -128,7 +194,8 @@ export default function IncidentListPage() {
         row.identity_scope?.device_fingerprints?.map(key => key.slice(0, 12)).join("、") || "设备待核"}
       <div>会话 {row.identity_scope?.session_instance ?? "未标注"} · 版本 {row.publication_version}</div>
     </> : row.device_id },
-    { title: "证据与缺口", render: (_, row) => "account_id" in row ? <>
+    { title: "证据与缺口", render: (_, row) => "event_id" in row
+      ? "告警待调查，尚无可见的关联案件" : "account_id" in row ? <>
       {row.identity_scope?.strength === "trusted_partition" ? "签发审计" : "历史审计"}
       {row.baseline_state?.review_only && " · 人工核实"}
       {row.risk_reasons?.includes("content_link_unconfirmed") && " · 内容同一性待核"}
@@ -144,7 +211,7 @@ export default function IncidentListPage() {
   return (
     <Card title="调查工作台">
       <Typography.Paragraph type="secondary">
-        共 {total + crossTotal} 案 · 端侧 {total} · 跨域 {crossTotal}。按升级、超时和风险排序，已办结案件排在最后。
+        共 {total + crossTotal} 案 · 端侧 {total} · 跨域 {crossTotal} · 单事件 {alertTotal}。按升级、超时和风险排序，已办结案件排在最后。
       </Typography.Paragraph>
       {eventId && <Tag closable onClose={() => { setSearch({}); setPage(1); }}>关联事件 {eventId}</Tag>}
       <Form layout="inline" style={{ gap: 8, marginBottom: 16 }}
@@ -157,7 +224,7 @@ export default function IncidentListPage() {
         }}
         onReset={() => { setSearch({}); setFilters({ priority: true }); setPage(1); }}>
         {Object.entries({ device: "设备", account: "业务账号", rule: "规则或关系码",
-          asset: "资产分类或路径", investigator: "调查人" }).map(([name, label]) =>
+          asset: "资产分类、别名或路径", investigator: "调查人" }).map(([name, label]) =>
           <Form.Item key={name} name={name}><Input style={{ width: 150 }} allowClear
             placeholder={label} aria-label={label} maxLength={name === "asset" ? 512 : name === "investigator" ? 256 : 128} /></Form.Item>)}
         <Form.Item name="risk"><Select allowClear style={{ width: 112 }} placeholder="优先级" options={options(riskText)} /></Form.Item>
@@ -166,14 +233,23 @@ export default function IncidentListPage() {
         <Form.Item name="until" label="至"><Input type="datetime-local" /></Form.Item>
         <Form.Item name="overdue" valuePropName="checked"><Checkbox>只看超时</Checkbox></Form.Item>
         <Space><Button htmlType="submit" type="primary">筛选</Button><Button htmlType="reset">重置</Button>
-          <Button onClick={() => setAttempt(v => v + 1)}>刷新</Button></Space>
+          <Button onClick={refresh}>刷新</Button>
+          <Button disabled={loading || !queue.length} onClick={() => void exportPage()}>导出本页</Button></Space>
       </Form>
       {failed && <Alert type="error" showIcon message="案件列表加载失败"
-        action={<Button onClick={() => setAttempt((value) => value + 1)}>重新加载</Button>} />}
+        description="队列可能已过期或授权范围已变化，请重新读取首页。"
+        action={<Button onClick={refresh}>重新加载</Button>} />}
+      {changed && <Alert type="info" showIcon message="有新增、升级或进度变化，当前保留原翻页顺序"
+        action={<Button onClick={refresh}>查看最新排序</Button>} />}
+      {active && <Modal open title={active.title} footer={null} onCancel={() => setActive(undefined)}>
+          <EventReferences ids={[active.event_id]} />
+          <IncidentWorkPanel key={active.incident_id} id={active.incident_id}
+            version={active.publication_version} task={active.work} reload={refresh} />
+      </Modal>}
       <Table<Row> rowKey="incident_id" columns={columns} dataSource={queue}
         scroll={{ x: 1040 }}
         pagination={{ current: page, pageSize: 20, showSizeChanger: false,
-          total: Math.max(total + crossTotal, pendingTotal), onChange: setPage }}
+          total: Math.max(total + crossTotal + alertTotal, pendingTotal), onChange: setPage }}
         locale={{ emptyText: "当前没有待调查案件" }} />
       {pending.length > 0 && (
         <Alert
@@ -214,12 +290,34 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
         <Card size="small" title="历史版本 · 仅供追溯，不能用于处置">
           {!page.history.length && <Typography.Text>没有可见的历史版本</Typography.Text>}
           {page.history.map((item) => (
-            <Typography.Paragraph key={item.revision}>
+            <div key={item.revision} style={{ marginBlock: 12 }}>
               版本 {item.revision} · {item.reason === "withdrawn" ? "已撤回" : "已替代"}
               {" · "}{new Date(item.retired_at).toLocaleString()} · 观察 {item.observation_ids.length} 条
               {item.work_state && ` · 人工调查 ${statusText[item.work_state]}`}
+              {item.work_state && <WorkHistory key={`${incidentId}-${item.revision}`} id={incidentId} version={item.revision} />}
               {item.review_conclusion && ` · 历史研判 ${conclusionLabel[item.review_conclusion] ?? item.review_conclusion}`}
-            </Typography.Paragraph>
+              {item.risk_score != null && <details>
+                <summary>查看原判依据 · {riskText[item.risk_level ?? ""] ?? "未分级"} {item.risk_score} 分</summary>
+                <div>{item.risk_reasons?.map(key => riskReasons[key] ?? key).join("、")}</div>
+                {item.last_review && <div>末次操作人 {item.last_review.actor} · {item.last_review.reason}</div>}
+                {item.baseline_state?.scored_observation_ids?.length && <div>
+                  原评分引用 {item.baseline_state.scored_observation_ids.join(" → ")}
+                  {" · "}历史读取样本 {item.baseline_state.read_samples ?? 0}
+                </div>}
+                {!!item.unavailable_candidate_ids?.length && <Alert type="warning"
+                  message={`旧版缺少 ${item.unavailable_candidate_ids.length} 条候选依据，无法还原`} />}
+                {Object.entries(item.candidate_evidence ?? {}).map(([id, evidence]) => (
+                  <div key={id} style={{ marginBlock: 8, overflowWrap: "anywhere" }}>
+                    <strong>{evidence.rule_id} v{evidence.rule_version}</strong>
+                    {" · "}执行策略 {evidence.execution_policy?.version ?? "未记录"} · {id}
+                    <div>有序引用 {evidence.ordered_steps.map(r =>
+                      `${r.observation_id}@${r.source_revision ?? "?"}`).join(" → ")}</div>
+                    {!!evidence.trigger_refs.length && <div>最早触发 {evidence.trigger_refs.map(r =>
+                      `${r.observation_id}@${r.source_revision}`).join(" → ")}</div>}
+                  </div>
+                ))}
+              </details>}
+            </div>
           ))}
           {page.before !== null && (
             <Button loading={loading} onClick={() => load(page.before ?? undefined)}>更早版本</Button>

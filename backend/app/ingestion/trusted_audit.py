@@ -252,11 +252,16 @@ async def authenticate(request: Request):
 def _normalized(issuer, record):
     fields = {
         "account": record.account,
+        "tenant_id": record.tenant_id,
         "session_id": record.session_id,
         "session_instance": record.session_instance,
         "audit_action": record.action,
         "audit_issuer": issuer,
         "audit_exception": record.exception,
+        "task_id": record.task_id,
+        "exception_scope": record.exception_scope.model_dump(mode="json")
+        if record.exception_scope
+        else None,
         "trusted_device": record.device,
         "occurred_at": record.occurred_at.isoformat(),
         "result": record.result,
@@ -266,6 +271,8 @@ def _normalized(issuer, record):
         fields.update(
             login_result=record.result,
             privilege=record.privilege,
+            privilege_direction=record.privilege_direction,
+            privilege_level=record.privilege_level,
             new_device=record.new_device,
             coarse_location=record.coarse_location,
             baseline_samples=record.baseline_samples,
@@ -286,6 +293,7 @@ def _normalized(issuer, record):
             destination=record.destination,
             direction="upload",
             destination_trust=record.destination_trust,
+            destination_new=record.destination_new,
             upload_bytes=record.upload_bytes,
             object_count=record.object_count,
         )
@@ -299,8 +307,16 @@ async def ingest(request: Request, factory):
     source_id = "audit-" + _digest(connector, record.object_id)
     # 旧版未包含会话实例，继续使用原摘要保证升级前后的重复提交一致。
     data = record.model_dump(mode="json")
-    if record.session_instance is None:
-        data.pop("session_instance")
+    for key in (
+        "session_instance",
+        "task_id",
+        "exception_scope",
+        "privilege_direction",
+        "privilege_level",
+        "destination_new",
+    ):
+        if data[key] is None:
+            data.pop(key)
     digest = _digest(data)
     now = datetime.now(UTC)
     normalized = _normalized(issuer, record)

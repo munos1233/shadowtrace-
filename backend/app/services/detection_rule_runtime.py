@@ -33,6 +33,7 @@ from app.models.feature_snapshot import (
     FeatureSnapshot,
     FeatureWindowKind,
 )
+from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.cross_context import active, sequence_scope
 from app.services.detection_rule_resolver import (
@@ -128,7 +129,8 @@ class DetectionRuleRuntimeService:
                 "observation scan cost limit exceeded",
                 details={"max_scan": max_scan, "found": len(rows)},
             )
-        return [row_to_behavior_observation(row) for row in rows]
+        observations = [row_to_behavior_observation(row) for row in rows]
+        return await interpret(session, observations) if sequence else observations
 
     async def _load_snapshots(
         self,

@@ -210,6 +210,11 @@ export default function AlertGroupList({
                   </Typography.Text>
                 </Col>
                 <Col xs={24} sm={13} lg={8}>
+                  {category === "alerts" && group.open_count != null && <div>
+                    未关闭 {group.open_count} · 已识别启动 {group.boot_count ?? 0} 次 · 进程代次 {group.process_instance_count ?? 0}
+                    {group.representative_event_id && <Button type="link" size="small"
+                      onClick={() => actions.onDetail(group.representative_event_id!)}>最高风险事件</Button>}
+                  </div>}
                   <div>首次：{stamp(group.first_seen)}</div>
                   <div>最近：{stamp(group.last_seen)}</div>
                 </Col>

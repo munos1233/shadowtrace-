@@ -11,10 +11,12 @@ EXCEPTIONS = frozenset(
     {
         "vpn",
         "shared_egress",
+        "shared_device",
         "legitimate_roam",
         "authorized_backup",
         "permission_revocation",
         "software_upgrade",
+        "authorized_export",
     }
 )
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.@:-]+$")]
@@ -59,6 +61,20 @@ ACTIONS = {
 }
 
 
+class ExceptionScope(Closed):
+    # 声明随整条记录签名，必须精确匹配当前任务、动作、对象和时效。
+    approval_id: Identifier
+    task_id: Identifier
+    action: Identifier
+    target: Identifier
+    valid_from: AwareDatetime
+    valid_until: AwareDatetime
+
+
+PrivilegeDirection = Literal["grant", "elevate", "reduce", "revoke", "unknown"]
+PrivilegeLevel = Literal["read", "write", "admin", "unknown"]
+
+
 class Record(Closed):
     tenant_id: Identifier
     product: Product
@@ -73,16 +89,21 @@ class Record(Closed):
     result: Literal["success", "failure", "denied", "partial", "unknown"] = "unknown"
     withdrawn: bool = Field(default=False, strict=True)
     exception: Identifier | None = None
+    exception_scope: ExceptionScope | None = None
+    task_id: Identifier | None = None
     binding: Binding | None = None
     coarse_location: Identifier | None = None
     new_device: bool = Field(default=False, strict=True)
     baseline_samples: Count | None = None
     privilege: Identifier | None = None
+    privilege_direction: PrivilegeDirection | None = None
+    privilege_level: PrivilegeLevel | None = None
     object_class: Literal["sensitive", "restricted", "ordinary", "unknown"] | None = None
     read_object: Identifier | None = None
     quantity: Count | None = None
     destination: Identifier | None = None
     destination_trust: Literal["new", "trusted", "untrusted", "unknown"] = "unknown"
+    destination_new: bool | None = Field(default=None, strict=True)
     upload_bytes: Count | None = None
     object_count: Count | None = None
 
@@ -97,9 +118,17 @@ class Record(Closed):
                 "new_device",
                 "baseline_samples",
                 "privilege",
+                "privilege_direction",
+                "privilege_level",
             },
             "business_audit": {"object_class", "read_object", "quantity"},
-            "upload_audit": {"destination", "destination_trust", "upload_bytes", "object_count"},
+            "upload_audit": {
+                "destination",
+                "destination_trust",
+                "destination_new",
+                "upload_bytes",
+                "object_count",
+            },
         }
         if self.model_fields_set & (set.union(*fields.values()) - fields[self.product]):
             raise ValueError("审计字段与来源不符")
@@ -107,6 +136,12 @@ class Record(Closed):
             raise ValueError("例外类型未知")
         if self.exception == "permission_revocation" and self.action != "privilege_change":
             raise ValueError("权限收回例外只适用于该条权限变化")
+        if self.exception_scope and not self.exception:
+            raise ValueError("审批范围缺少例外类型")
+        if self.destination_new is False and self.destination_trust == "new":
+            raise ValueError("目的地熟悉度冲突")
+        if self.action != "privilege_change" and (self.privilege_direction or self.privilege_level):
+            raise ValueError("权限方向只允许出现在权限变化中")
         if self.binding:
             b = self.binding
             if (

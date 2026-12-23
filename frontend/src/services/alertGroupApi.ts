@@ -24,6 +24,10 @@ export interface AlertGroup {
   subject: string | null;
   severity: Severity;
   event_count: number;
+  boot_count?: number;
+  process_instance_count?: number;
+  open_count?: number;
+  representative_event_id?: string | null;
   occurrence_count: number;
   first_seen: string;
   last_seen: string;

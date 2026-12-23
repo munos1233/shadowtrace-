@@ -25,7 +25,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -153,6 +153,14 @@ class SourceObject(Base):
 
     __tablename__ = "source_object"
     __table_args__ = (
+        Index(
+            "ix_ops_probe_history",
+            "source_tenant_id",
+            "connector_id",
+            "source_product",
+            "created_at",
+        ),
+        Index("ix_ops_source_object", "source_tenant_id", "created_at"),
         Index("ix_trusted_audit_health", "source_tenant_id", "source_product", "ingested_at",
               postgresql_where=text("source_object_type='trusted-audit-v1' AND source_kind='log'")),
         Index("ix_probe_collector_gaps", "source_tenant_id", "connector_id",
@@ -825,6 +833,7 @@ class BehaviorObservation(Base):
 
     __tablename__ = "behavior_observation"
     __table_args__ = (
+        Index("ix_ops_behavior_observation", "source_tenant_id", "created_at"),
         UniqueConstraint("idempotency_key", name="uq_behavior_observation_idempotency_key"),
         *(Index(f"ix_audit_health_{clock}", "source_tenant_id", "source_product", "connector_id",
                 text("(normalized_attributes->>'trusted_device_fingerprint')"), clock,
@@ -953,6 +962,28 @@ class CorrelationEntry(Base):
     session_key: Mapped[str | None] = mapped_column(String(64))
     ready_at: Mapped[datetime | None] = mapped_column(_TS)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    queued_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    rebuild: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+
+
+class CorrelationProgress(Base):
+    __tablename__ = "correlation_progress"
+    source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    completed_at: Mapped[datetime | None] = mapped_column(_TS)
+    sampled_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    stats: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"), nullable=False
+    )
+
+
+class ShadowRetry(Base):
+    __tablename__ = "shadow_retry"
+    __table_args__ = (Index("ix_shadow_retry_queue", "queued_at", "observation_id"),)
+    observation_id: Mapped[str] = mapped_column(
+        ForeignKey("behavior_observation.observation_id", ondelete="CASCADE"), primary_key=True
+    )
+    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    queued_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
 class BehaviorObservationProjectionFailure(Base):
@@ -1262,10 +1293,15 @@ class ProbeIncident(Base):
 
     __tablename__ = "probe_incident"
     __table_args__ = (
+        Index("ix_ops_probe_incident", "source_tenant_id", "updated_at"),
         Index("ix_probe_incident_facts", "observation_ids", postgresql_using="gin"),
         UniqueConstraint("identity_key", name="uq_probe_incident_identity"),
     )
 
+    # 仅继承分派和时限，复核结论仍须与判定版本对应。
+    work_owner: Mapped[str | None] = mapped_column(String)
+    work_due_at: Mapped[datetime | None] = mapped_column(_TS)
+    work_floor: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     publication_version: Mapped[int] = mapped_column(
         BigInteger, server_default=text("1"), nullable=False
     )
@@ -1405,10 +1441,17 @@ class CrossDomainIncident(Base):
 
     __tablename__ = "cross_domain_incident"
     __table_args__ = (
+        Index("ix_ops_cross_domain_incident", "source_tenant_id", "updated_at"),
         UniqueConstraint("identity_key", name="uq_cross_domain_incident_identity"),
         Index("ix_cross_incident_account", "source_tenant_id", "account_id"),
     )
 
+    # 仅继承分派和时限，复核结论仍须与判定版本对应。
+    work_owner: Mapped[str | None] = mapped_column(String)
+    work_due_at: Mapped[datetime | None] = mapped_column(_TS)
+    work_floor: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    context_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    context_hash: Mapped[str] = mapped_column(String, server_default=text("''"))
     publication_version: Mapped[int] = mapped_column(
         BigInteger, server_default=text("1"), nullable=False
     )
@@ -1889,6 +1932,10 @@ class IncidentWorkLog(Base):
     """每个证据版本独立的人工调查记录。旧结论不能关闭新版本。"""
 
     __tablename__ = "incident_work_log"
+    __table_args__ = (
+        Index("ix_work_response_command", "source_tenant_id",
+              text("(details #>> '{response,command_id}')"), postgresql_where=text("state='resolved'")),
+    )
     source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
     incident_id: Mapped[str] = mapped_column(String, primary_key=True)
     publication_version: Mapped[int] = mapped_column(BigInteger, primary_key=True)
@@ -1898,4 +1945,30 @@ class IncidentWorkLog(Base):
     operation: Mapped[str] = mapped_column(String, nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
     reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class IncidentBackground(Base):
+    __tablename__ = "incident_background"
+
+    incident_id: Mapped[str] = mapped_column(
+        ForeignKey("cross_domain_incident.incident_id", ondelete="CASCADE"), primary_key=True
+    )
+    observation_id: Mapped[str] = mapped_column(
+        ForeignKey("behavior_observation.observation_id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+class QueueSnapshot(Base):
+    __tablename__ = "queue_snapshot"
+
+    token: Mapped[str] = mapped_column(String, primary_key=True)
+    actor: Mapped[str] = mapped_column(String, index=True)
+    scope: Mapped[str] = mapped_column(String)
+    expires_at: Mapped[datetime] = mapped_column(_TS, index=True)
+    ordered_ids: Mapped[list[str]] = mapped_column(ARRAY(String))
+    family_counts: Mapped[list[int]] = mapped_column(ARRAY(Integer))
+    signature: Mapped[str] = mapped_column(String)

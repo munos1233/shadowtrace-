@@ -5,6 +5,7 @@ import { Alert, Button, Card, Space, Spin, Table, Tag, Typography } from "antd";
 import { ReloadOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import { ApiError } from "../services/apiClient";
+import CorrelationHealth from "../components/fleet/CorrelationHealth";
 import CollectionCoveragePanel, { CollectorGapPanel } from "../components/fleet/CollectionCoveragePanel";
 import {
   getCollectionCoverage,
@@ -287,12 +288,12 @@ function InventoryPanel({ inventory }: { inventory: InventoryDetail }) {
   );
 }
 
-function DeviceDetails({ deviceId, revision }: { deviceId: string; revision: number }) {
+function DeviceDetails({ deviceId, revision, archived }: { deviceId: string; revision: number; archived?: boolean }) {
   return (
     <Space direction="vertical" style={{ width: "100%" }}>
-      <DevicePanel title="采集覆盖" deviceId={deviceId} revision={revision} load={getCollectionCoverage} refreshMs={COVERAGE_REFRESH_MS}>
+      {archived ? <Alert type="info" message="没有实时会话，下方仅显示留存的历史数据" /> : <DevicePanel title="采集覆盖" deviceId={deviceId} revision={revision} load={getCollectionCoverage} refreshMs={COVERAGE_REFRESH_MS}>
         {(coverage) => <CollectionCoveragePanel view={coverage} />}
-      </DevicePanel>
+      </DevicePanel>}
       <DevicePanel title="采集缺口明细" deviceId={deviceId} revision={revision} load={getCollectorGaps} refreshMs={COVERAGE_REFRESH_MS}>
         {(gaps) => <CollectorGapPanel view={gaps} />}
       </DevicePanel>
@@ -320,6 +321,8 @@ function laneName(lane: string) {
 function healthReason(reason: string) {
   const [code, detail] = reason.split(":");
   switch (code) {
+    case "historical_only": return "仅保留历史记录，时间为最近归档";
+    case "no_contact_history": return "已注册，未找到接入记录";
     case "tcp_disconnected": return "TCP 连接已断开";
     case "heartbeat_stale": return "心跳已过期";
     case "heartbeat_not_reported": return "心跳未上报或时间未知";
@@ -342,6 +345,7 @@ function DeviceHealth({ device }: { device: ConnectorItem }) {
       {status === "online" ? <Tag color="green">在线</Tag>
         : status === "degraded" ? <Tag color="orange">降级</Tag>
         : status === "offline" ? <Tag color="red">离线</Tag>
+        : status === "never_connected" ? <Tag>未接入</Tag>
         : <Tag>未知状态（{status}）</Tag>}
       {device.last_command_status && <Typography.Text type="secondary">
         {{ none: "暂无处置", succeeded: "最近处置成功", failed: "最近处置失败", unknown: "处置状态未知" }[device.last_command_status]}
@@ -417,6 +421,7 @@ export default function DeviceFleetPage() {
         </Button>
       }
     >
+      <CorrelationHealth key={revision} />
       {error && <LoadFailure title="设备列表" error={error} updatedAt={snapshot?.updatedAt} loading={loading} retry={retry} />}
       {!snapshot && loading && <Spin aria-label="正在加载设备列表" />}
       {snapshot && !error && <ListUpdatedAt key={snapshot.updatedAt} updatedAt={snapshot.updatedAt} />}
@@ -435,9 +440,9 @@ export default function DeviceFleetPage() {
             dataSource={snapshot.data}
             pagination={false}
             expandable={{
-              rowExpandable: (record) => record.source_product === "ohos_probe",
+              rowExpandable: (record) => record.source_product === "ohos_probe" && record.status !== "never_connected",
               expandedRowRender: (record, _index, _indent, expanded) => (
-                expanded ? <DeviceDetails key={record.connector_id} deviceId={record.connector_id} revision={revision} /> : null
+                expanded ? <DeviceDetails archived={record.health_reasons?.includes("historical_only")} key={record.connector_id} deviceId={record.connector_id} revision={revision} /> : null
               ),
             }}
           />

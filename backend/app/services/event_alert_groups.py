@@ -69,6 +69,10 @@ class AlertGroup(BaseModel):
     subject: str | None
     severity: Severity
     event_count: int
+    boot_count: int = 0
+    process_instance_count: int = 0
+    open_count: int = 0
+    representative_event_id: str | None = None
     occurrence_count: int
     first_seen: datetime
     last_seen: datetime
@@ -344,7 +348,10 @@ def _filtered(
             func.coalesce(ref["connector_id"].astext, "").label("device_id"),
             func.coalesce(ref["source_product"].astext, "").label("source_product"),
             Event.event_type,
-            func.coalesce(_field("source_event_name"), _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title)).label("event_name"),
+            func.coalesce(
+                _field("source_event_name"),
+                _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title),
+            ).label("event_name"),
             _field("chain_rule_id").label("chain_rule"),
             case((valid, "ransomware_activity"), else_=_field("ioc_rule_id")).label("ioc_rule"),
             bundle.label("bundle"),
@@ -352,25 +359,55 @@ def _filtered(
             pid.label("pid"),
             case((~paired, _field("uid"))).label("uid"),
             case(
-                (valid, batch), (ransomware, Event.event_id),
-                (paired, pairs.c.first_id), (encoded, Event.event_id),
-                else_=_parameter_key(_field, Event.event_id)
+                (valid, batch),
+                (ransomware, Event.event_id),
+                (paired, pairs.c.first_id),
+                (encoded, Event.event_id),
+                else_=_parameter_key(_field, Event.event_id),
             ).label("probe_key"),
             *_parameter_columns(_field),
             case((paired, func.split_part(candidate, ":", 1)), (encoded, "single")).label(
                 "command_role"
             ),
-            case((and_(paired, _field("command_generation").op("~")(
-                "^[1-9][0-9]{0,9}(/[1-9][0-9]{0,18}){2}$"
-            )), _field("command_generation"))).label("command_generation"),
-            case((encoded, Event.raw_alert_snapshot[
-                ("normalized", "command_line_signal", "explicit_option")
-            ].astext)).label("explicit_option"),
+            case(
+                (
+                    and_(
+                        paired,
+                        _field("command_generation").op("~")(
+                            "^[1-9][0-9]{0,9}(/[1-9][0-9]{0,18}){2}$"
+                        ),
+                    ),
+                    _field("command_generation"),
+                )
+            ).label("command_generation"),
+            case(
+                (
+                    encoded,
+                    Event.raw_alert_snapshot[
+                        ("normalized", "command_line_signal", "explicit_option")
+                    ].astext,
+                )
+            ).label("explicit_option"),
             bucket.label("bucket"),
             Event.event_id,
-            _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title).label("title"),
+            _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title).label(
+                "title"
+            ),
             Event.status,
             Event.severity,
+            _field("boot_id").label("actor_boot"),
+            # concat_ws 会跳过缺失段，故使用严格拼接，不把半截身份算作进程代次。
+            (
+                _field("boot_id")
+                + ":"
+                + _field("process_observer_id")
+                + ":"
+                + _field("pid")
+                + ":"
+                + _field("process_start_ticks")
+                + ":"
+                + _field("process_exec_generation")
+            ).label("actor_key"),
             seen.label("seen_at"),
             _occurrences().label("occurrence_count"),
         )
@@ -572,8 +609,21 @@ async def list_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) -> 
             func.count().label("event_count"),
             func.sum(c.occurrence_count).label("occurrence_count"),
             func.min(c.seen_at).label("first_seen"),
-            func.max(c.last_at if filters.category == "telemetry" else c.seen_at).label("last_seen"),
+            func.max(c.last_at if filters.category == "telemetry" else c.seen_at).label(
+                "last_seen"
+            ),
             func.max(rank).label("severity_rank"),
+            *(
+                []
+                if filters.category == "telemetry"
+                else [
+                    func.count(func.distinct(c.actor_boot)).label("boots"),
+                    func.count(func.distinct(c.actor_key)).label("instances"),
+                    func.count().filter(c.status != "closed").label("pending"),
+                    # 级别为单个数字。平级取稳定 ID，避免对大分组构造无界数组。
+                    func.substr(func.max(cast(rank, Text) + c.event_id), 2).label("representative"),
+                ]
+            ),
         )
         .group_by(*_keys(c))
         .subquery()
@@ -594,6 +644,10 @@ async def list_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) -> 
             subject=r.bundle or r.process or (f"PID {r.pid}" if r.pid else None),
             severity=levels[r.severity_rank],
             event_count=r.event_count,
+            boot_count=getattr(r, "boots", 0),
+            process_instance_count=getattr(r, "instances", 0),
+            open_count=getattr(r, "pending", 0),
+            representative_event_id=getattr(r, "representative", None),
             occurrence_count=r.occurrence_count,
             first_seen=r.first_seen,
             last_seen=r.last_seen,

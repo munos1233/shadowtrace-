@@ -6,6 +6,7 @@ import { ReloadOutlined, SearchOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import OperationCatalogPanel from "../components/fleet/OperationCatalogPanel";
 import StagedDelivery from "../components/event/StagedDelivery";
+import { ReviewClock, receiptReason } from "../components/event/ReviewClock";
 import WatchReadback from "../components/event/WatchReadback";
 import ProbeEvidenceStatus from "../components/event/ProbeEvidenceStatus";
 import {
@@ -31,6 +32,9 @@ export default function CommandOutboxPage() {
   const [devices, setDevices] = useState<ConnectorItem[]>([]);
   const [deviceId, setDeviceId] = useState<string | undefined>(undefined);
   const [receipts, setReceipts] = useState<ReceiptItem[]>([]);
+  const [pages, setPages] = useState<string[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -55,21 +59,28 @@ export default function CommandOutboxPage() {
     })();
   }, []);
 
-  const loadReceipts = useCallback(async () => {
+  const loadReceipts = useCallback(async (history: string[] = []) => {
     if (!deviceId || currentDevice.current !== deviceId) return;
     const seq = ++loadSeq.current;
     ++verifySeq.current;
     setLoading(true);
     setError(null);
     setReceipts([]);
+    setNext(null);
+    setTotal(0);
+    setPages([]);
     setVerification(null);
     try {
-      const items = await getReceipts(deviceId);
+      const items = await getReceipts(deviceId, history[history.length - 1]);
       if (seq !== loadSeq.current) return; // 已有更新的设备请求，丢弃慢响应
-      setReceipts(items);
+      setReceipts(items.receipts);
+      setPages(history.length ? history : [items.first]);
+      setNext(items.next);
+      setTotal(items.total);
     } catch (err) {
       if (seq !== loadSeq.current) return;
-      setError(err instanceof Error ? err.message : "加载回执失败");
+      setError(history.length ? "归档已更新或不可用，请刷新并从第一页核对" :
+        err instanceof Error ? err.message : "加载回执失败");
     } finally {
       if (seq === loadSeq.current) setLoading(false);
     }
@@ -88,6 +99,7 @@ export default function CommandOutboxPage() {
   const runVerification = useCallback(async () => {
     if (!deviceId || !query.trim()) return;
     const seq = ++verifySeq.current;
+    setVerification(null);
     const trimmed = query.trim();
     const params = trimmed.startsWith("evt-") ? { event_id: trimmed } : { command_id: trimmed };
     try {
@@ -101,7 +113,9 @@ export default function CommandOutboxPage() {
   }, [deviceId, query]);
 
   const columns: ColumnsType<ReceiptItem> = [
-    { title: "命令 ID", dataIndex: "command_id", key: "cmd" },
+    { title: "命令 ID", dataIndex: "command_id", key: "cmd", render: (id, r) => <div>
+      {id}{r.archived_at && <div>归档 {new Date(r.archived_at).toLocaleString()} · {r.delivery_count} 次交付</div>}
+    </div> },
     { title: "事件状态", dataIndex: "event_status", key: "case", render: (v?: string) => v ?? "未知" },
     { title: "事件 ID", dataIndex: "event_id", key: "evt", render: (v: string | null) => v ?? "-" },
     {
@@ -144,6 +158,7 @@ export default function CommandOutboxPage() {
                     <Tag color={sample.status === "effective" ? "green" : undefined}>
                       {readbackLabels[sample.status] ?? "待复核"}
                     </Tag>
+                    <ReviewClock sample={sample} />
                     {sample.checked_at_ms ? new Date(sample.checked_at_ms).toLocaleString() : null}
                   </div>
                 ) : null}
@@ -151,7 +166,7 @@ export default function CommandOutboxPage() {
                 {step.rollbackSupported === false ? <Tag>不可回滚</Tag> : null}
                 {step.op === "COLLECT_EVIDENCE" && (
                   <ProbeEvidenceStatus key={artifact?.artifactId} deviceId={receipt.device_id} step={step}
-                    onRefresh={loadReceipts} downloadCommand={receipt.verified ? receipt.command_id : undefined}
+                    onRefresh={() => loadReceipts(pages)} downloadCommand={receipt.verified ? receipt.command_id : undefined}
                     downloadLabel={`下载取证${artifact?.partial ? "（部分）" : ""}${artifact?.bytes !== undefined ? ` · ${artifact.bytes} B` : ""}`} />
                 )}
               </div>
@@ -160,7 +175,7 @@ export default function CommandOutboxPage() {
         </Space>
       ),
     },
-    { title: "原因", dataIndex: "verification_reason", key: "reason", render: (v: string) => v || "-" },
+    { title: "原因", dataIndex: "verification_reason", key: "reason", render: (v: string) => receiptReason(v) || "-" },
   ];
 
   return (
@@ -185,7 +200,8 @@ export default function CommandOutboxPage() {
       }
     >
       {error ? <Alert type="error" message={error} style={{ marginBottom: 12 }} /> : null}
-      {deviceId && <OperationCatalogPanel key={deviceId} deviceId={deviceId} revision={catalogRevision} />}
+      {deviceId && !devices.some(d => d.connector_id === deviceId && ["offline", "never_connected"].includes(d.status)) &&
+        <OperationCatalogPanel key={deviceId} deviceId={deviceId} revision={catalogRevision} />}
       <Space style={{ marginBottom: 12 }}>
         <Input
           style={{ width: 280 }}
@@ -213,8 +229,13 @@ export default function CommandOutboxPage() {
         loading={loading}
         columns={columns}
         dataSource={receipts}
-        pagination={{ pageSize: 20 }}
+        pagination={false}
       />
+      <Space>
+        共 {total} 个命令 · 第 {pages.length || 1} 页
+        <Button disabled={loading || pages.length < 2} onClick={() => void loadReceipts(pages.slice(0, -1))}>上一页</Button>
+        <Button disabled={loading || !next} onClick={() => next && void loadReceipts([...pages, next])}>下一页</Button>
+      </Space>
     </Card>
   );
 }

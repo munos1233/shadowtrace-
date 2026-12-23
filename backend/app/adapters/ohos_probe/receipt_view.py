@@ -5,41 +5,46 @@ from __future__ import annotations
 from typing import Any
 
 from app.adapters.ohos_probe.evidence_transfer import EVIDENCE_RETENTION_MS
+from app.adapters.ohos_probe.network_evidence import RECENT_SAMPLE_MS, NetworkSnapshot
+
+
+def ioc_target(data: dict, *, confirmed: bool) -> str | None:
+    """只认可单步同目标 IOC。未确认态只允许缺版本或读回版本不匹配。"""
+    if confirmed:
+        if data.get("execution_status") != "confirmed" or data.get("verified") is not True:
+            return None
+    elif (
+        data.get("execution_status") != "unknown"
+        or data.get("verified") is not False
+        or data.get("verification_reason") not in {"ioc_readback_missing", "ioc_version_mismatch"}
+    ):
+        return None
+    steps = data.get("results")
+    if (
+        data.get("orphan") is not False
+        or data.get("all_succeeded") is not True
+        or not isinstance(steps, list)
+        or len(steps) != 1
+        or not isinstance(steps[0], dict)
+        or steps[0].get("op") != "UPDATE_IOC_RULES"
+        or steps[0].get("success") is not True
+        or steps[0].get("readback_verified") is not True
+    ):
+        return None
+    digest = steps[0].get("targetDigest")
+    return digest if isinstance(digest, str) and len(digest) == 64 else None
 
 
 def completed_ioc_readback(latest: dict, earlier: dict) -> bool:
-    """仅同一目标上先缺读回、后取得可信版本的单步 IOC 可以补证。"""
-    if (
-        latest.get("execution_status") != "confirmed"
-        or latest.get("verified") is not True
-        or earlier.get("execution_status") != "unknown"
-        or earlier.get("verified") is not False
-        or earlier.get("verification_reason")
-        not in {"ioc_readback_missing", "ioc_version_mismatch"}
-        or any(
-            not isinstance(latest.get(k), str) or not latest[k] or latest[k] != earlier.get(k)
+    """先缺读回、后取得可信版本才能补证。"""
+    digest = ioc_target(latest, confirmed=True)
+    return bool(
+        digest
+        and digest == ioc_target(earlier, confirmed=False)
+        and all(
+            isinstance(latest.get(k), str) and latest[k] and latest[k] == earlier.get(k)
             for k in ("device_id", "command_id", "event_id")
         )
-    ):
-        return False
-    for receipt in (latest, earlier):
-        steps = receipt.get("results")
-        if (
-            receipt.get("orphan") is not False
-            or receipt.get("all_succeeded") is not True
-            or not isinstance(steps, list)
-            or len(steps) != 1
-            or not isinstance(steps[0], dict)
-            or steps[0].get("op") != "UPDATE_IOC_RULES"
-            or steps[0].get("success") is not True
-            or steps[0].get("readback_verified") is not True
-        ):
-            return False
-    digest = latest["results"][0].get("targetDigest")
-    return (
-        isinstance(digest, str)
-        and len(digest) == 64
-        and digest == earlier["results"][0].get("targetDigest")
     )
 
 
@@ -53,9 +58,12 @@ def receipt_view(
     artifact_committed_ms: int | None = None,
     artifact_checks: dict[str, dict[str, int]] | None = None,
     readbacks_fresh: bool = True,
+    clock_trusted: bool = True,
     consistency_conflict: bool = False,
     event_status: str = "unknown",
     lifecycle: dict[str, dict] | None = None,
+    network: NetworkSnapshot | None = None,
+    binding: dict | None = None,
     watch_operations: tuple = (),
     watch_desired: set[str] | None = None,
     watch_snapshot: dict | None = None,
@@ -70,6 +78,12 @@ def receipt_view(
         row = dict(step)
         op = row.get("op")
         evidence = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+        stamp = receipt.get("timestamp_ms")
+        executed = stamp if type(stamp) is int and stamp > 0 else None
+        for proof in (step, evidence):
+            if executed and "checkedAtMs" in proof:
+                at = proof["checkedAtMs"]
+                executed = max(executed, at) if type(at) is int and at > 0 else None
         sample = None
         desired = None
         superseded = False
@@ -86,8 +100,13 @@ def receipt_view(
                 sample = staged.get(command_id)
                 artifact = evidence.get("quarantineId")
                 staging_id = evidence.get("stagingId")
-                if staging_id and isinstance(sample, dict) and (
-                    sample.get("stagingId") != staging_id or sample.get("quarantineId") != artifact
+                if (
+                    staging_id
+                    and isinstance(sample, dict)
+                    and (
+                        sample.get("stagingId") != staging_id
+                        or sample.get("quarantineId") != artifact
+                    )
                 ):
                     sample = None
                 if sample is None and artifact:
@@ -100,7 +119,7 @@ def receipt_view(
                             and (not staging_id or entry.get("stagingId") == staging_id)
                             and entry is not staged.get(command_id)
                             and type(entry.get("checkedAtMs")) is int
-                            and entry["checkedAtMs"] >= receipt.get("timestamp_ms", 0)
+                            and entry["checkedAtMs"] > (executed or now_ms)
                         ),
                         None,
                     )
@@ -108,14 +127,14 @@ def receipt_view(
         elif op in ("ISOLATE_HOST", "RELEASE_HOST_ISOLATION"):
             row["object_scope"] = "host_network"
             desired = "isolated" if op == "ISOLATE_HOST" else "released"
-            max_age = 150_000
+            max_age = RECENT_SAMPLE_MS
             current = readbacks.get("network")
             if isinstance(current, dict):
                 current_id = current.get("commandId")
-                if current_id == command_id:
+                if command_id and current_id == command_id:
                     sample = current
                 elif current_id and type(current.get("checkedAtMs")) is int:
-                    superseded = current["checkedAtMs"] >= receipt.get("timestamp_ms", 0)
+                    superseded = current["checkedAtMs"] > (executed or now_ms)
                     if superseded:
                         sample = current
         state = "not_applicable"
@@ -138,7 +157,7 @@ def receipt_view(
                     state = "superseded"
                 elif isinstance(sample, dict) and type(sample.get("checkedAtMs")) is int:
                     age = now_ms - sample["checkedAtMs"]
-                    if not connected or not readbacks_fresh or not -60_000 <= age <= max_age:
+                    if not connected or not readbacks_fresh or not 0 <= age <= max_age:
                         state = "stale"
                     else:
                         state = "effective" if sample.get("state") == desired else "unverified"
@@ -151,13 +170,60 @@ def receipt_view(
 
             row["object_scope"] = "watch_root"
             row["latest_readback"] = {"status": "unknown", "checked_at_ms": None}
-            if (not consistency_conflict and not receipt.get("orphan") and receipt.get("verified") is True
-                    and row.get("success") is True and row.get("readback_verified") is True
-                    and row.get("execution_status", "verified") == "verified"):
+            if (
+                not consistency_conflict
+                and not receipt.get("orphan")
+                and receipt.get("verified") is True
+                and row.get("success") is True
+                and row.get("readback_verified") is True
+                and row.get("execution_status", "verified") == "verified"
+            ):
                 row["latest_readback"] = watch_review(
-                    row, watch_operations, watch_snapshot, watch_roots, watch_desired, receipt.get("timestamp_ms"),
-                    now_ms, connected and readbacks_fresh,
+                    row,
+                    watch_operations,
+                    watch_snapshot,
+                    watch_roots,
+                    watch_desired,
+                    executed,
+                    now_ms,
+                    connected and readbacks_fresh,
                 )
+        # 现协议没有可信的单调复核序号。仅按目标、命令和严格后继时间证明后续采样。
+        review = row["latest_readback"]
+        if review["status"] != "not_applicable":
+            at = review.get("checked_at_ms")
+            clock = (
+                "untrusted"
+                if not clock_trusted
+                else "missing"
+                if not executed or type(at) is not int or at <= 0
+                else "future"
+                if max(executed, at) > now_ms
+                else "before_execution"
+                if at < executed
+                else "execution_only"
+                if at == executed
+                else "ordered"
+            )
+            review.update(
+                execution_at_ms=executed,
+                clock_quality=clock,
+                review_sequence=None,
+                basis="command_and_time" if op != "UPDATE_WATCH_DIRS" else "target_and_time",
+            )
+            if (
+                clock != "ordered"
+                or receipt.get("verified") is not True
+                or row.get("success") is not True
+                or not command_id
+            ):
+                review["status"] = "unknown"
+        if (
+            network
+            and row.get("object_scope") == "host_network"
+            and review["status"] == "effective"
+        ):
+            review.update(network.review(desired, sample, binding or {}, executed))
         artifact_id = evidence.get("artifactId")
         checks = (
             (artifact_checks or {}).get(artifact_id, {}) if isinstance(artifact_id, str) else {}
@@ -216,6 +282,10 @@ def receipt_view(
                 row["evidence_last_failure"] = "artifact_unavailable_or_changed"
                 row["evidence_integrity"] = "unverified"
         if consistency_conflict:
+            # 设备自报与合并后结论分别表达，避免旧客户端只取肯定字段。
+            row["reported_success"] = row.get("success")
+            row["reported_readback_verified"] = row.get("readback_verified")
+            row["success"] = row["readback_verified"] = False
             row["execution_status"] = "unknown"
             row["verification_reason"] = "conflicting_receipts"
         results.append(row)
@@ -274,6 +344,11 @@ def receipt_view(
     )
     return {
         **receipt,
+        **(
+            {"reported_all_succeeded": receipt.get("all_succeeded"), "all_succeeded": False}
+            if consistency_conflict
+            else {}
+        ),
         "results": results,
         "verified": execution_verified,
         "execution_verified": execution_verified,

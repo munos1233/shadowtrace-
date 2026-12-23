@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from redis.asyncio import Redis
 
+from app.core.auth import ROLE_ADMIN, Principal, require_roles
 from app.core.celery_health import build_celery_health
-from app.core.auth import ROLE_ADMIN, require_roles
 from app.core.config import Settings, get_settings
 from app.db.session_provider import peek_session_provider, ping_postgres_url
 from app.models.knowledge_release import KNOWLEDGE_QUERY_PLAN_SCHEMA_VERSION
@@ -151,6 +151,40 @@ async def ready(settings: Annotated[Settings, Depends(get_settings)], response: 
     return {"status": "ok" if ok else "unavailable"}
 
 
+async def _correlation(scope, manager):
+    from app.db.session import get_session_factory
+    from app.services.correlation_health import snapshot
+
+    try:
+        connected = sum(
+            item.connected for item in manager.list_sessions() if item.device_id in scope.devices
+        )
+        async with get_session_factory()() as db:
+            return await snapshot(db, scope.tenant_id, connected=connected)
+    except Exception:
+        logger.warning("关联诊断不可用", exc_info=True)
+        return {"status": "unavailable"}
+
+
+@router.get("/ops/correlation")
+async def correlation(
+    response: Response, principal: Annotated[Principal, require_roles(ROLE_ADMIN)]
+) -> dict:
+    """按需读取，不等待模型、Redis 或其他健康探测。"""
+    from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
+    from app.core.probe_access import probe_access_policy
+
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = probe_access_policy()
+    grants = scope.grants_for(principal) if scope else None
+    if not scope or not grants or not grants.ops or grants.read != scope.devices:
+        raise HTTPException(403, "需要全设备运维授权")
+    result = await _correlation(scope, get_ohos_probe_session_manager())
+    if probe_access_policy() != scope:
+        raise HTTPException(403, "运维授权已变更")
+    return result
+
+
 @router.get("/ops/health", dependencies=[require_roles(ROLE_ADMIN)])
 async def health(
     settings: Annotated[Settings, Depends(get_settings)],
@@ -198,10 +232,12 @@ async def health(
         }
     else:
         probe_listener = {"status": "not_started"}
-    if settings.ohos_probe_enabled:
-        from app.core.probe_access import probe_access_policy
+    from app.core.probe_access import probe_access_policy
+    from app.db.session import get_session_factory
 
-        policy = probe_access_policy()
+    scope = probe_access_policy()
+    if settings.ohos_probe_enabled:
+        policy = scope
         probe_listener["disposition_failures"] = [
             failure for failure in probe_server.session_manager.disposition_failures()
             if policy is None or failure["device_id"] in policy.devices
@@ -222,9 +258,8 @@ async def health(
             for session in probe_server.session_manager.list_sessions()
             if policy is None or session.device_id in policy.devices
         ]
-        from app.db.session import get_session_factory
-        from app.services import probe_delivery_health
         from app.ingestion import trusted_audit
+        from app.services import probe_delivery_health
 
         try:
             async with get_session_factory()() as db:
@@ -234,6 +269,8 @@ async def health(
             logger.warning("探针调度或受信源诊断不可用", exc_info=True)
             probe_listener.setdefault("outbox", {"status": "unavailable"})
             probe_listener.setdefault("trusted_audit", {"status": "unavailable"})
+    if scope:
+        probe_listener["correlation"] = await _correlation(scope,probe_server.session_manager)
     probe_listener_failed = probe_listener["status"] in {"error", "not_started"}
     tool_provider = _component_summary(
         status="ok" if settings.tool_mode == "mock" else "degraded",
@@ -340,6 +377,9 @@ async def health(
     ):
         response.status_code = 503
 
+    if scope != probe_access_policy():
+        raise HTTPException(403, "运维授权已变更")
+    response.headers["Cache-Control"] = "private, no-store"
     return {
         "status": overall,
         "postgres": postgres,

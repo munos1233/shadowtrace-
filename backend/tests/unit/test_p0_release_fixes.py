@@ -1071,6 +1071,10 @@ def test_p1_14_receipt_view_consistency() -> None:
     assert conflict["summary_consistency"] == "unknown"
     # 一致：verified + 全成功 + 读回生效
     rb = {"network": {"commandId": "c1", "checkedAtMs": 900, "state": "isolated"}}
+    missing = receipt_view(base, rb, connected=True, now_ms=1000, readbacks_fresh=True)
+    assert missing["execution_verified"] and not missing["current_effect_verified"]
+    assert missing["results"][0]["latest_readback"]["clock_quality"] == "missing"
+    base["timestamp_ms"] = 800
     consistent = receipt_view(base, rb, connected=True, now_ms=1000, readbacks_fresh=True)
     assert consistent["summary_consistency"] == "consistent"
     assert consistent["execution_result"] == "succeeded"

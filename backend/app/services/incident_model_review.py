@@ -17,6 +17,7 @@ from app.core.llm.base import LLMMessage
 from app.core.probe_access import probe_access_policy
 from app.db import models as orm
 from app.services.incident_publication import current_evidence
+from app.services.probe_fact_links import OBJECT_WINDOW
 from app.services.probe_incident_assembler import normalize_file_path
 from app.services.probe_review import Assessment, digest
 
@@ -49,6 +50,7 @@ _PROMPT = (
     "父子关系和时间接近不是因果。重复信号不是独立证据。缺失不能当成未发生。"
     "network 为 connect_confirmed 时，只表示已证实的非回环连接，不能写成数据外传。"
     "network 为 connect_unverified 时，表示外联未证实，不能写成数据外传。"
+    "separate_writer 只证明同一文件版本由其他进程写入，不能视为同一行为人或处置授权。"
     "不得建议自动处置，不得编造路径、地址、身份、命令或原文。"
     "仅输出 JSON：conclusion 为 insufficient、suspicious 或 likely_benign；"
     "explanation、alternative、next_check 为中文说明；"
@@ -115,11 +117,13 @@ def admit_incident(incident: orm.ProbeIncident) -> Admission:
         return Admission(False, "pending_correlation")
     if incident.evidence_strength == "cooccurrence":
         return Admission(False, "order_unconfirmed")
-    writes = [step for step in steps if step.get("relation_code") == "process_write"]
+    separate = incident.evidence_strength == "object_linked"
+    write_code = "object_write" if separate else "process_write"
+    writes = [step for step in steps if step.get("relation_code") == write_code]
     execs = [step for step in steps if step.get("relation_code") == "execution"]
     connects = [step for step in steps if step.get("relation_code") == "connection"]
     missing = [step for step in steps if step.get("relation_code") == "missing_connection"]
-    known = {"process_write", "execution", "connection", "missing_connection"}
+    known = {write_code, "execution", "connection", "missing_connection"}
     path = (
         incident.file_path if normalize_file_path(incident.file_path) == incident.file_path else ""
     )
@@ -134,7 +138,15 @@ def admit_incident(incident: orm.ProbeIncident) -> Admission:
         and all(step.get("relation_code") in known for step in steps)
         and len(incident.missing_steps or []) == len(missing)
     )
-    write_ok = strong and _step_ok(writes[0], path, "file_write") and _within(writes[0], execs[0])
+    write_ok = (
+        strong
+        and _step_ok(writes[0], path, "file_write")
+        and _within(
+            writes[0],
+            execs[0],
+            OBJECT_WINDOW if execs[0].get("object_status") == "same_version" else _STEP_GAP,
+        )
+    )
     exec_ok = (
         strong
         and _step_ok(execs[0], path, "execute")
@@ -149,7 +161,17 @@ def admit_incident(incident: orm.ProbeIncident) -> Admission:
         and exec_ok
         and len(connects) == 1
         and not missing
-        and incident.evidence_strength == "connect_confirmed"
+        and (
+            incident.evidence_strength == "connect_confirmed"
+            or (
+                separate
+                and writes[0].get("matching_digest") is True
+                and writes[0].get("writer_confirmed") is True
+                and writes[0].get("subject_code") == "generation"
+                and writes[0].get("file_identity_source") == "kernel_object"
+                and execs[0].get("object_status") == "same_version"
+            )
+        )
     ):
         connect_ok = _step_ok(connects[0], path, "connect") and _within(execs[0], connects[0])
         if connect_ok and connects[0].get("subject_code") == "generation":
@@ -185,6 +207,8 @@ def project_incident(incident: orm.ProbeIncident) -> dict[str, Any]:
             "subject_strength": _STRENGTH.get(step.get("subject_code")),
             "missing": category == "missing",
         }
+        if step.get("relation_code") == "object_write":
+            projected["subject_strength"] = "separate_writer"
         if category in {"connect", "missing"}:
             projected["network"] = decision.network
         steps.append(projected)
@@ -195,6 +219,8 @@ def project_incident(incident: orm.ProbeIncident) -> dict[str, Any]:
         "gaps": ["connect_unverified"] if decision.network == "connect_unverified" else [],
         "human_judgement_counts": {"supports": 0, "contradicts": 0, "inconclusive": 0},
     }
+    if incident.evidence_strength == "object_linked":
+        projection["gaps"].append("same_actor_unconfirmed")
     _reject_sensitive(projection)
     return projection
 
@@ -540,11 +566,11 @@ def _step_ok(step: dict[str, Any], path: str, category: str) -> bool:
     )
 
 
-def _within(earlier: dict[str, Any], later: dict[str, Any]) -> bool:
+def _within(earlier: dict[str, Any], later: dict[str, Any], gap=_STEP_GAP) -> bool:
     start, end = _moment(earlier.get("observed_at")), _moment(later.get("observed_at"))
     if start is None or end is None:
         return False
-    return timedelta(0) < end - start <= _STEP_GAP
+    return timedelta(0) < end - start <= gap
 
 
 def _category(step: dict[str, Any]) -> str:
@@ -552,7 +578,7 @@ def _category(step: dict[str, Any]) -> str:
     action = step.get("action")
     if relation == "missing_connection":
         return "missing"
-    if relation == "process_write" and action in _WRITE_ACTIONS:
+    if relation in ("process_write", "object_write") and action in _WRITE_ACTIONS:
         return "file_write"
     if relation == "execution" and action == "execute":
         return "execute"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.audit_export.contract import EXCEPTIONS as _EXCEPTIONS
@@ -52,6 +53,60 @@ def process_key(device: str, attrs: dict[str, Any]) -> str | None:
     return _fingerprint(json.dumps([device, *values], separators=(",", ":")))
 
 
+def _exception_reason(name, action, source):
+    if name == "shared_device":
+        return "device_shared" if action in _LOGIN else "action_mismatch"
+    if name in ("vpn", "legitimate_roam", "shared_egress"):
+        return "login_location" if action in _LOGIN else "action_mismatch"
+    if name == "permission_revocation":
+        return (
+            "revocation"
+            if action == "privilege_change"
+            and source.get("privilege_direction") not in ("grant", "elevate")
+            else "action_mismatch"
+        )
+    if action not in (*_BUSINESS, "egress"):
+        return "action_mismatch"
+    if source.get("result") != "success":
+        return "result_not_success"
+    scope = source.get("exception_scope")
+    if not scope:
+        # 兼容旧签发源对单条备份、升级操作的批准，不向同会话其他动作传播。
+        if name in ("authorized_backup", "software_upgrade") and not source.get("task_id"):
+            return "signed_record"
+        return "scope_missing"
+    if not source.get("task_id") or scope.get("task_id") != source["task_id"]:
+        return "task_mismatch"
+    if scope.get("action") != action or not scope.get("approval_id"):
+        return "action_mismatch"
+    if scope.get("target") != source.get("read_object" if action in _BUSINESS else "destination"):
+        return "target_mismatch"
+    try:
+        at, begin, end = (
+            datetime.fromisoformat(v)
+            for v in (source["occurred_at"], scope["valid_from"], scope["valid_until"])
+        )
+        if begin <= at < end and end - begin <= timedelta(hours=24):
+            return "approved_task"
+    except (TypeError, KeyError, ValueError):
+        pass
+    return "outside_window"
+
+
+def _alias(source, kind, value):
+    # 给工作台展示租户与信任域内的脱敏别名，不回传实际资源及地址。
+    authority = (
+        ("realm", source["audit_realm"])
+        if source.get("audit_realm")
+        else ("issuer", source["audit_issuer"])
+    )
+    return (
+        kind
+        + "-"
+        + _fingerprint(json.dumps([source.get("tenant_id"), authority, kind, value]))[:24]
+    )
+
+
 def project_audit_source(
     product: str, normalized: dict[str, Any], *, verified=False
 ) -> dict[str, Any]:
@@ -67,14 +122,53 @@ def project_audit_source(
         projected["account_id"] = accounts[0]
     if session:
         projected["session_id"] = session
+    if verified and exception:
+        reason = _exception_reason(exception, requested, normalized)
+        projected.update(exception_declared=exception, exception_reason=reason)
+        if reason not in ("login_location", "revocation", "signed_record", "approved_task"):
+            exception = ""
+        if scope := normalized.get("exception_scope"):
+            projected["approval_alias"] = _alias(normalized, "approval", scope.get("approval_id"))
+    if verified and projected.get("exception_reason") == "device_shared":
+        # 共享设备只解释新设备信号。独立的位置异常和数据操作继续关联。
+        projected["device_exception"] = "shared_device"
+        if not _coarse(normalized.get("coarse_location")):
+            requested = "login"
+        exception = ""
+    if verified and projected.get("exception_reason") == "login_location":
+        # 仅撤去位置异常判断。成功登录、新设备和后续独立的权限与数据风险仍然有效。
+        projected["location_exception"] = exception
+        requested = "login"
+        exception = ""
     if exception:
         projected["audit_exception"] = exception
+        if verified:
+            projected["excepted_action"] = requested
     location = _coarse(normalized.get("coarse_location"))
     if location:
         projected["location_fingerprint"] = _fingerprint(location)
     device = _text(normalized.get("trusted_device"))
     if verified:
         projected["audit_issuer"] = normalized["audit_issuer"]
+        projected["behavior_policy"] = 1
+        for name, kind in (
+            ("read_object", "resource"),
+            ("destination", "destination"),
+            ("privilege", "privilege"),
+            ("task_id", "task"),
+        ):
+            if value := normalized.get(name):
+                projected[kind + "_alias"] = _alias(normalized, kind, value)
+        if product == UPLOAD_AUDIT:
+            trust = normalized.get("destination_trust")
+            projected["destination_confidence"] = (
+                trust if trust in ("trusted", "untrusted") else "unknown"
+            )
+            if trust == "new" or normalized.get("destination_new") is not None:
+                projected["destination_new"] = trust == "new" or normalized["destination_new"]
+        if requested == "privilege_change":
+            projected["privilege_direction"] = normalized.get("privilege_direction", "unknown")
+            projected["privilege_level"] = normalized.get("privilege_level", "unknown")
         if normalized.get("withdrawn"):
             projected["withdrawn"] = True
             return projected
@@ -107,7 +201,7 @@ def project_audit_source(
     direction = _text(normalized.get("direction"))
     if direction in _DIRECTIONS:
         projected["direction"] = direction
-    if normalized.get("new_device") is True:
+    if normalized.get("new_device") is True and not projected.get("device_exception"):
         projected["new_device"] = True
     result = _text(normalized.get("result"))
     if requested in _LOGIN:

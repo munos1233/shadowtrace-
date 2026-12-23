@@ -48,6 +48,7 @@ async def advance_target(db, did, op):
     if family:
         epochs = await _epochs(db, did)
         epochs.state = {**epochs.state, family: epochs.state.get(family, 0) + 1}
+        return epochs.state[family]
 
 
 async def target_version(db, did, device, op, params):

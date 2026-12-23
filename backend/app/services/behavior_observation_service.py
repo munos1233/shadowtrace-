@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.errors import ResourceNotFoundError, ValidationError
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
+from app.ingestion.audit_sources import AUDIT_PRODUCTS
 from app.models.behavior_observation import (
     BehaviorEntityRef,
     BehaviorObservation,
@@ -204,9 +205,14 @@ class BehaviorObservationService:
             hashlib.sha256(bound.encode()).hexdigest()
             if key and isinstance(bound, str) and bound else None
         )
+        # 受信签发允许少量时钟偏差。尚未到达发生时刻的事实到时再唤醒，
+        # 同一事务中的其他记录也不能抢先引用这一事实。
+        ready = func.clock_timestamp()
+        if row.source_product in AUDIT_PRODUCTS and attrs.get("audit_issuer"):
+            ready = func.greatest(ready, row.observed_at)
         session.add(orm.CorrelationEntry(
             observation_id=row.observation_id, source_tenant_id=row.source_tenant_id,
-            device_key=key, ready_at=func.clock_timestamp(),
+            device_key=key, ready_at=ready,
             observed_at=row.observed_at if key else None, session_key=session_key,
         ))
         await session.flush()

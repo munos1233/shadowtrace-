@@ -168,8 +168,7 @@ def current_candidate():
     # 两种来源引用都要检查。旧候选可能没有有序列表，JSON null 不当作数组展开。
     provenance = orm.CandidateDetection.provenance
 
-    def check(key):
-        ids = provenance[key]
+    def check(ids):
         array = case((func.jsonb_typeof(ids) == "array", ids))
         refs = func.jsonb_array_elements_text(array).table_valued("value")
         obs = orm.BehaviorObservation
@@ -186,11 +185,67 @@ def current_candidate():
         )
         return current_evidence(array) & ~missing
 
-    return check("observation_ids") & check("ordered_observation_ids")
+    supporting = func.jsonb_path_query_array(
+        provenance,
+        literal_column("'$.sequence_step_matches[*].read_window.refs[*].observation_id'::jsonpath"),
+    )
+    return (
+        check(provenance["observation_ids"])
+        & check(provenance["ordered_observation_ids"])
+        & check(supporting)
+    )
+
+
+async def archive_cross(db, row, revision, reason):
+    # 必须先冻结旧候选，才能更新同一有序引用的策略或回收在线索引。
+    candidate = orm.CandidateDetection
+    ids = sorted(set(row.candidate_ids or []))
+    frozen = {}
+    visible = set(row.observation_ids or [])
+    # 仅复制该版已授权的审计步骤和只读指标，不持久化请求、原文或授权令牌。
+    steps = {step["source_id"]: step for step in row.timeline if step.get("source_id") in visible}
+    for start in range(0, len(ids), 1024):
+        query = select(candidate).where(
+            candidate.source_tenant_id == row.source_tenant_id,
+            candidate.package_id == "cross-domain-shadow",
+            candidate.candidate_detection_id.in_(ids[start : start + 1024]),
+        )
+        for item in await db.scalars(query):
+            evidence = item.provenance
+            records = evidence.get("sequence_step_matches") or []
+            ordered = evidence.get("ordered_observation_ids") or []
+            if not records or [r.get("observation_id") for r in records] != ordered:
+                continue
+            trigger = records[0].get("trigger_refs") or []
+            if not all(r.get("observation_id") in steps for r in [*records, *trigger]):
+                continue
+            frozen[item.candidate_detection_id] = {
+                "rule_id": item.rule_id,
+                "rule_version": item.rule_version,
+                "sequence_hash": evidence.get("sequence_hash"),
+                "execution_policy": records[0].get("execution_policy"),
+                "trigger_refs": trigger,
+                "ordered_steps": [
+                    {
+                        **({"read_window": ref["read_window"]} if ref.get("read_window") else {}),
+                        "observation_id": ref["observation_id"],
+                        "source_revision": ref.get("source_revision"),
+                        "action": steps[ref["observation_id"]].get("action"),
+                        "observed_at": steps[ref["observation_id"]].get("observed_at"),
+                    }
+                    for ref in records
+                ],
+            }
+    archive(db, row, revision, reason, frozen=frozen)
 
 
 def archive(
-    db: AsyncSession, row: orm.ProbeIncident | orm.CrossDomainIncident, revision: int, reason: str
+    db: AsyncSession,
+    row: orm.ProbeIncident | orm.CrossDomainIncident,
+    revision: int,
+    reason: str,
+    *,
+    frozen=None,
 ) -> None:
     from app.services.incident_model_review import case_version
 
@@ -198,7 +253,7 @@ def archive(
         raise StaleSnapshot()
     probe = isinstance(row, orm.ProbeIncident)
     # 仅冻结已公开的案件字段和证据引用。原始观察、人工结论保留各自的访问边界。
-    snapshot_body = {}
+    snapshot_body = {} if frozen is None else {"candidate_evidence": frozen}
     for field in row.__table__.columns:
         if field.name == "weak_context":
             continue

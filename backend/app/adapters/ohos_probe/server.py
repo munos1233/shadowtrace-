@@ -1264,7 +1264,7 @@ class OhosProbeSessionManager:
 
         ts_ms = msg.get("timestampMs")
         if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
-            ts_ms = int(datetime.now(UTC).timestamp() * 1000)
+            ts_ms = 0  # 缺失执行时刻，禁止用本机收件时间认定后续复核。
 
         results_raw = msg.get("results")
         results = [dict(r) for r in results_raw if isinstance(r, dict)] if isinstance(results_raw, list) else []

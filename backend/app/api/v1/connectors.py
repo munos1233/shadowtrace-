@@ -6,6 +6,7 @@ import hashlib
 import time
 import uuid
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Path, Query, Response
@@ -24,10 +25,23 @@ from app.adapters.ohos_probe.observations import (
 )
 from app.adapters.ohos_probe.operation_catalog import operation_catalog
 from app.api.v1 import schemas as s
-from app.core.auth import ROLE_ADMIN, ROLE_ANALYST, ROLE_DISPOSITION_OPERATOR, ROLE_APPROVER, Principal, ReadPrincipal, require_roles
+from app.core.auth import (
+    ROLE_ADMIN,
+    ROLE_ANALYST,
+    ROLE_APPROVER,
+    ROLE_DISPOSITION_OPERATOR,
+    Principal,
+    ReadPrincipal,
+    require_roles,
+)
 from app.core.config import get_settings
 from app.core.probe_access import probe_access_policy
-from app.db.models import DispositionOutbox, ProbeEvidenceDownloadAudit, ProbeUplinkReceipt, SecurityEvent
+from app.db.models import (
+    DispositionOutbox,
+    ProbeEvidenceDownloadAudit,
+    ProbeUplinkReceipt,
+    SecurityEvent,
+)
 from app.db.session import get_session_factory
 
 router = APIRouter(tags=["connectors"])
@@ -134,6 +148,83 @@ async def list_connectors(principal: ReadPrincipal) -> s.ConnectorsResponse:
                 last_sync_at=session.last_seen_at,
             )
         )
+    if policy:
+        from app.core.probe_access import PROBE_PRODUCTS
+        from app.db.models import ProbeObservation, SourceObject
+
+        missing = policy.grants_for(principal).read - {item.connector_id for item in items}
+        if missing:
+            async with get_session_factory()() as db:
+                from sqlalchemy import String, column, values
+
+                # 每个已授权设备按索引取最新一行，避免离线列表聚合全部历史正文。
+                devices = values(column("device", String), name="registered").data(
+                    [(d,) for d in missing]
+                )
+                did = devices.c.device
+                stamps = [
+                    select(ProbeUplinkReceipt.committed_at)
+                    .where(ProbeUplinkReceipt.device_id == did)
+                    .order_by(ProbeUplinkReceipt.committed_at.desc())
+                    .limit(1)
+                    .correlate(devices)
+                    .scalar_subquery()
+                ]
+                for product in PROBE_PRODUCTS:
+                    stamps.append(
+                        select(SourceObject.created_at)
+                        .where(
+                            SourceObject.source_tenant_id == policy.tenant_id,
+                            SourceObject.source_product == product,
+                            SourceObject.connector_id == did,
+                        )
+                        .order_by(SourceObject.created_at.desc())
+                        .limit(1)
+                        .correlate(devices)
+                        .scalar_subquery()
+                    )
+                last = {
+                    device: at
+                    for device, at in await db.execute(
+                        select(did, func.greatest(*stamps)).select_from(devices)
+                    )
+                    if at
+                }
+                observed = set()
+                snapshot = ProbeObservation.state["snapshot"]
+                for device, attempted, received in await db.execute(
+                    select(
+                        ProbeObservation.device_id,
+                        snapshot["lastAttemptReceivedMs"],
+                        snapshot["receivedAtMs"],
+                    ).where(
+                        ProbeObservation.device_id.in_(missing),
+                        ProbeObservation.kind.in_((INVENTORY, NETWORK)),
+                    )
+                ):
+                    observed.add(device)
+                    for ms in (attempted, received):
+                        if type(ms) is int and 0 < ms < 253402300799999:
+                            at = datetime.fromtimestamp(ms / 1000, UTC)
+                            last[device] = max(last.get(device, at), at)
+            for device in sorted(missing):
+                known = device in last or device in observed
+                status = "offline" if known else "never_connected"
+                items.append(
+                    s.ConnectorPublic(
+                        connector_id=device,
+                        source_product="ohos_probe",
+                        device_type="endpoint",
+                        display_name=f"OpenHarmony Probe {device}",
+                        status=status,
+                        health=status,
+                        health_reasons=["historical_only" if known else "no_contact_history"],
+                        last_sync_at=last.get(device),
+                        capabilities={"ENTITY_RESPONSE": "UNKNOWN"},
+                    )
+                )
+    if policy != probe_access_policy():
+        raise HTTPException(409, "设备授权已变更，请刷新")
     return s.ConnectorsResponse(items=items)
 
 
@@ -300,20 +391,29 @@ async def probe_net_snapshot(device_id: str, principal: ReadPrincipal) -> dict[s
     }
 
 
-async def _probe_receipt_views(device_id: str, *, command_id: str | None = None,
-                               event_id: str | None = None,
-                               for_review: bool = False, session_db=None,
-                               principal: Principal | None = None) -> list[dict[str, Any]]:
-    from app.adapters.ohos_probe.receipt_view import completed_ioc_readback, receipt_view
+async def _probe_receipt_views(
+    device_id: str,
+    *,
+    command_id: str | None = None,
+    event_id: str | None = None,
+    for_review: bool = False,
+    session_db=None,
+    principal: Principal | None = None,
+    page=None,
+) -> list[dict[str, Any]]:
+    from app.adapters.ohos_probe.network_evidence import network_snapshot
+    from app.adapters.ohos_probe.receipt_consensus import group_receipts
+    from app.adapters.ohos_probe.receipt_view import receipt_view
+    from app.db.models import ProbeObservation
     from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
 
     manager = get_ohos_probe_session_manager()
     session = manager.get_session(device_id)
-    query = select(ProbeUplinkReceipt).where(ProbeUplinkReceipt.device_id == device_id)
-    if command_id is not None:
-        query = query.where(ProbeUplinkReceipt.command_id == command_id)
-    if event_id is not None:
-        query = query.where(ProbeUplinkReceipt.receipt["event_id"].as_string() == event_id)
+    from app.services.receipt_page import read_commands
+
+    initial = probe_access_policy()
+    if principal and initial and not initial.can(principal, "read", device_id):
+        raise HTTPException(403, "设备不可访问")
     async with (nullcontext(session_db) if session_db is not None else get_session_factory()()) as db:
         pending_query = select(DispositionOutbox).where(
             DispositionOutbox.probe_device_id == device_id,
@@ -326,63 +426,30 @@ async def _probe_receipt_views(device_id: str, *, command_id: str | None = None,
                 ),
             ),
         )
-        if event_id is not None:
-            pending_query = pending_query.where(DispositionOutbox.event_id == event_id)
-        if command_id is not None:
-            pending_query = pending_query.where(DispositionOutbox.probe_command_id == command_id)
-        pending = (await db.scalars(
-            pending_query.order_by(DispositionOutbox.created_at.desc()).limit(128),
-        )).all()
-        # 回执的分页单位是命令，而不是回执行。先确定同一页的命令集合，
-        # 再无上限读取这些命令的全部历史回执，保证列表、详情和审核使用同一裁决。
-        exact_lookup = command_id is not None or event_id is not None
-        if exact_lookup:
-            records = (await db.scalars(
-                query.order_by(
-                    ProbeUplinkReceipt.committed_at.desc(),
-                    ProbeUplinkReceipt.delivery_id.desc(),
+        records, pending = await read_commands(
+            db, device_id, pending_query, command_id, event_id, page, principal
+        )
+        groups = group_receipts(records)
+        claims = {}
+        epoch = None
+        if groups:
+            table = DispositionOutbox
+            for cid, eid, boot, generation in await db.execute(select(
+                table.probe_command_id, table.event_id,
+                table.probe_command_body["claimBootId"].as_string(),
+                table.probe_command_body["networkEpoch"],
+            ).where(table.probe_device_id == device_id, table.probe_command_id.in_(groups))):
+                if groups[cid].receipt.get("event_id") != eid:
+                    groups[cid].conflict = True
+                claims[cid] = {"claimBootId": boot, "networkEpoch": generation}
+            if any(c["networkEpoch"] is not None for c in claims.values()):
+                state = select(ProbeObservation.state).where(
+                    ProbeObservation.device_id == device_id, ProbeObservation.kind == "ACTION_EPOCH"
                 )
-            )).all()
-        else:
-            latest = await db.execute(
-                select(
-                    ProbeUplinkReceipt.command_id,
-                    func.max(ProbeUplinkReceipt.committed_at).label("latest"),
-                )
-                .where(ProbeUplinkReceipt.device_id == device_id)
-                .group_by(ProbeUplinkReceipt.command_id)
-                .order_by(
-                    func.max(ProbeUplinkReceipt.committed_at).desc(),
-                    ProbeUplinkReceipt.command_id.desc(),
-                )
-                .limit(128)
-            )
-            command_times = {
-                command: latest_at for command, latest_at in latest
-                if isinstance(command, str) and command
-            }
-            # 待执行命令没有回执，仍纳入同一有界命令页。已有回执的命令以最新回执排序。
-            for row in pending:
-                if row.probe_command_id not in command_times:
-                    command_times[row.probe_command_id] = row.created_at
-            command_ids = sorted(
-                command_times,
-                key=lambda key: (command_times[key], key),
-                reverse=True,
-            )[:128]
-            records = []
-            if command_ids:
-                records = (await db.scalars(
-                    select(ProbeUplinkReceipt)
-                    .where(
-                        ProbeUplinkReceipt.device_id == device_id,
-                        ProbeUplinkReceipt.command_id.in_(command_ids),
-                    )
-                    .order_by(
-                        ProbeUplinkReceipt.committed_at.desc(),
-                        ProbeUplinkReceipt.delivery_id.desc(),
-                    )
-                )).all()
+                # 办结时锁定同设备目标代次，后续派发不能插入核对与提交之间。
+                if for_review and session_db is not None:
+                    state = state.with_for_update(read=True)
+                epoch = (await db.scalar(state) or {}).get("network")
         ids = {r.receipt.get("event_id") for r in records} | {r.event_id for r in pending}
         cases = dict((await db.execute(select(SecurityEvent.event_id, SecurityEvent.status).where(
             SecurityEvent.event_id.in_(ids), SecurityEvent.creation_source_ref["connector_id"].as_string() == device_id
@@ -444,32 +511,9 @@ async def _probe_receipt_views(device_id: str, *, command_id: str | None = None,
     disposition = session.disposition_json if session else {}
     checks = disposition.get("latestReadbacks")
     now = time.time_ns() // 1_000_000
-    by_command: dict[str, dict[str, Any]] = {}
-    conflicts: dict[str, bool] = {}
-    for record in records:
-        # P1-14：records 按 committed_at DESC，最新回执为权威执行结果；
-        # 更旧回执若验证/孤儿/成败状态矛盾则标记不一致，绝不以旧成功覆盖新状态。
-        cid = record.command_id
-        receipt = record.receipt
-        saved = by_command.get(cid)
-        if saved is None:
-            by_command[cid] = dict(receipt)
-            conflicts[cid] = False
-            continue
-        if completed_ioc_readback(saved, receipt):
-            # 保留历史诊断，不改动归档；后到失败、异目标及其他终态仍按冲突处理。
-            reasons = saved.setdefault("prior_unverified_reasons", [])
-            if receipt["verification_reason"] not in reasons:
-                reasons.append(receipt["verification_reason"])
-            continue
-        if (
-            (saved.get("verified") is True) != (receipt.get("verified") is True)
-            or (saved.get("orphan") is True) != (receipt.get("orphan") is True)
-            or saved.get("results") != receipt.get("results")
-            or saved.get("execution_status") != receipt.get("execution_status")
-            or (saved.get("all_succeeded") is True) != (receipt.get("all_succeeded") is True)
-        ):
-            conflicts[cid] = True
+    network = network_snapshot(disposition.get("operationCapabilities"), now,
+                               boot=session.boot_id if session else "", epoch=epoch, readbacks=checks)
+    by_command = {cid: group.receipt for cid, group in groups.items()}
     for row in pending:
         blocked = row.probe_dispatch_state == "settled"
         ops = (row.probe_command_body or {}).get("operations") or []
@@ -487,6 +531,14 @@ async def _probe_receipt_views(device_id: str, *, command_id: str | None = None,
     may_download = principal is not None and principal.has_any_role([ROLE_APPROVER]) and (
         policy is None or policy.can(principal, "evidence", device_id))
     heartbeat = session.heartbeat_received_at if session else None
+    from app.adapters.ohos_probe.coverage import MAX_CLOCK_SKEW_MS, epoch_ms
+
+    source_health = (session.collection_coverage or {}).get("sourceHealth") if session else None
+    sampled = (
+        epoch_ms(source_health.get("sampledAtMs")) if isinstance(source_health, dict) else None
+    )
+    received = session.collection_coverage_received_at_ms if session else None
+    trusted_clock = not (sampled and received and abs(sampled - received) > MAX_CLOCK_SKEW_MS)
     fresh = heartbeat is not None and 0 <= now - int(heartbeat.timestamp() * 1000) <= 90_000
     live = manager.writable_connection(device_id) is not None
     ledger = manager.evidence_ledger
@@ -503,15 +555,30 @@ async def _probe_receipt_views(device_id: str, *, command_id: str | None = None,
     snapshot = session.collection_coverage.get("fileWatch") if session and bindings else None
     roots = verified_roots(snapshot)
     desired = desired_roots(disposition.get("desired")) if bindings else None
-    views = [receipt_view(
-        item, checks if isinstance(checks, dict) else {}, connected=live, now_ms=now,
-        may_download=may_download, artifact_committed_ms=artifact_commits.get(key),
-        artifact_checks=artifact_checks.get(key), readbacks_fresh=fresh,
-        watch_operations=bindings.get((key, item.get("event_id")), ()),
-        watch_snapshot=snapshot, watch_roots=roots, watch_desired=desired,
-        consistency_conflict=conflicts.get(key, False), held_artifacts=held,
-        event_status=cases.get(item.get("event_id"), "unknown"), lifecycle=lifecycle,
-    ) for key, item in by_command.items()]
+    views = [
+        receipt_view(
+            item,
+            checks if isinstance(checks, dict) else {},
+            connected=live,
+            now_ms=now,
+            may_download=may_download,
+            artifact_committed_ms=artifact_commits.get(key),
+            artifact_checks=artifact_checks.get(key),
+            readbacks_fresh=fresh,
+            clock_trusted=trusted_clock,
+            watch_operations=bindings.get((key, item.get("event_id")), ()),
+            watch_snapshot=snapshot,
+            watch_roots=roots,
+            watch_desired=desired,
+            network=network,
+            binding=claims.get(key),
+            consistency_conflict=key in groups and groups[key].conflict,
+            held_artifacts=held,
+            event_status=cases.get(item.get("event_id"), "unknown"),
+            lifecycle=lifecycle,
+        )
+        for key, item in by_command.items()
+    ]
     if for_review:
         # A later integrity failure invalidates an earlier human finding for
         # every reader, even when this reader cannot download the artifact.
@@ -532,12 +599,26 @@ async def _probe_receipt_views(device_id: str, *, command_id: str | None = None,
                 step["review_own_download"] = may_download and (
                     reviewer_downloads.get((view["command_id"], artifact), 0) > failure
                 )
+    if principal and (initial != policy or initial != probe_access_policy()):
+        raise HTTPException(409, "设备授权已变更，请刷新")
+    if event_id is not None:
+        views = [v for v in views if v.get("event_id") == event_id]
+    if page is not None:
+        order = {key: i for i, key in enumerate(page.pop("order"))}
+        views.sort(key=lambda view: order[view["command_id"]])
     return views
 
 
 @router.get("/connectors/{device_id}/receipts")
-async def probe_receipts(device_id: str, principal: ReadPrincipal) -> dict[str, Any]:
-    return {"device_id": device_id, "receipts": await _probe_receipt_views(device_id, principal=principal)}
+async def probe_receipts(
+    device_id: str,
+    principal: ReadPrincipal,
+    limit: Annotated[int, Query(ge=1, le=128)] = 128,
+    cursor: Annotated[str | None, Query(min_length=1, max_length=2048)] = None,
+) -> dict[str, Any]:
+    page = {"limit": limit, "cursor": cursor}
+    views = await _probe_receipt_views(device_id, principal=principal, page=page)
+    return {"device_id": device_id, "receipts": views, **page}
 
 
 @router.post("/connectors/{device_id}/receipts/{command_id}/artifacts/{artifact_id}/download")
@@ -548,7 +629,9 @@ async def download_probe_evidence(
     principal: Annotated[Principal, require_roles(ROLE_APPROVER)],
 ) -> Response:
     from app.adapters.ohos_probe.evidence_transfer import (
-        EvidenceTransferError, MAX_ARTIFACT_BYTES, SHA256,
+        MAX_ARTIFACT_BYTES,
+        SHA256,
+        EvidenceTransferError,
         evidence_download_eligibility,
     )
     from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
@@ -574,11 +657,10 @@ async def download_probe_evidence(
                         break
             if evidence is None:
                 raise HTTPException(404, "Verified evidence artifact not found")
-            if await db.scalar(select(ProbeUplinkReceipt.delivery_id).where(
-                ProbeUplinkReceipt.device_id == device_id, ProbeUplinkReceipt.command_id == command_id,
-                or_(ProbeUplinkReceipt.receipt["verified"].as_boolean().is_not(True),
-                    ProbeUplinkReceipt.receipt["results"] != receipt["results"])
-            ).limit(1)):
+            from app.adapters.ohos_probe.receipt_consensus import command_consensus
+
+            verdict = await command_consensus(db, device_id, command_id)
+            if not verdict or verdict.conflict:
                 raise HTTPException(409, "Conflicting evidence receipts")
             commit_ms = int(archived.committed_at.timestamp() * 1000)
             ledger = get_ohos_probe_session_manager().evidence_ledger

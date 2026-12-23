@@ -11,14 +11,14 @@ from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
+from app.adapters.ohos_probe.file_scope import TMP_ROOT, file_scope
 from app.adapters.ohos_probe.file_writer import CANDIDATES
 from app.db import models as orm
 from app.services import incident_publication as publication
-from app.services import pending_activity
+from app.services import incident_work, pending_activity
 from app.services import probe_fact_links as links
 from app.services.detection_rule_resolver import ensure_utc
 
-TMP_ROOT = "/data/local/tmp/"
 STEP_GAP = timedelta(seconds=60)
 _PID_MAX = 2**31 - 1
 _TICK_MAX = 2**63 - 1
@@ -127,7 +127,9 @@ def normalize_file_path(path: str) -> str:
             continue
         parts.append(part)
     normalized = "/" + "/".join(parts)
-    if not normalized.startswith(TMP_ROOT) or normalized == TMP_ROOT.rstrip("/"):
+    if not file_scope(normalized) or (
+        ".." in path.split("/") and not normalized.startswith(TMP_ROOT)
+    ):
         return ""
     return normalized
 
@@ -300,7 +302,8 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                 for fact in writes_by_path.get(
                     (candidate["tenant"], candidate["device"], candidate["path"]), []
                 )
-                if links.same_file(fact, candidate)
+                if candidate["path"].startswith(TMP_ROOT)
+                and links.same_file(fact, candidate)
                 and _same_process(fact, generation)
                 and fact["path"] == candidate["path"]
                 and fact["tenant"] == candidate["tenant"]
@@ -346,7 +349,8 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                         continue
                     execution = candidate
                     writes = [write]
-                    object_only = True
+                    # 仅强对象链可越过临时目录和短窗，独立写者绝不借用执行者的身份。
+                    object_only = bool(moves) or not _same_process(write, _trusted(candidate))
                     break
         if execution is None:
             continue
@@ -370,6 +374,8 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                 connects,
                 key=lambda item: (
                     item["observed_at"] == execution["observed_at"],
+                    item["direction"] != "outbound",
+                    links.network_scope(item["remote"]) != "global",
                     item["observed_at"],
                     item["observation_id"],
                 ),
@@ -387,6 +393,11 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
             _step(execution, "同一执行代次", "execution"),
         ]
         steps[1].update(
+            **(
+                {"file_scope": file_scope(execution["path"])}
+                if not execution["path"].startswith(TMP_ROOT)
+                else {}
+            ),
             execution_status="observed",
             identity_status="independent" if execution.get("independent") else "generation",
             object_status="same_version"
@@ -414,7 +425,12 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                 steps[0]["detail"] = (
                     f"写入 PID {write['pid']}，执行 PID {execution['pid']}，不推断同一行为人"
                 )
-            steps[0]["matching_digest"] = bool(write["sha"] and execution["sha"])
+            steps[0]["matching_digest"] = bool(
+                write["sha"]
+                and write["sha"] == execution["sha"]
+                and write["bound_digest"]
+                and execution["bound_digest"]
+            )
             for index, change in enumerate(moves, 1):
                 if change["kind"] == "attribute":
                     step = _step(change, "同一对象属性变化", "object_attribute")
@@ -440,7 +456,14 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                 }
             )
         else:
-            step = _step(connect, "首次非回环连接", "connection")
+            step = _step(
+                connect,
+                "首次非回环连接"
+                if len(connects) == 1
+                or connect["observed_at"] == min(f["observed_at"] for f in connects)
+                else "重点非回环连接",
+                "connection",
+            )
             scope = links.network_scope(connect["remote"])
             step.update(network_scope=scope, direction=connect["direction"])
             target = {
@@ -498,7 +521,13 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                 "ticks": ticks,
                 "exec_gen": exec_gen,
                 "observer": observer,
-                "title": ("临时目录执行 " if ordered else "临时目录行为共现 ") + execution["path"],
+                "title": {
+                    "temporary": "临时目录",
+                    "application": "应用数据目录",
+                    "storage": "应用存储目录",
+                }[file_scope(execution["path"])]
+                + ("执行 " if ordered else "行为共现 ")
+                + execution["path"],
                 "strength": strength,
                 "missing": missing,
                 "timeline": steps,
@@ -716,30 +745,30 @@ async def _apply_cases(
             }
         )
         if row is None:
-            session.add(
-                orm.ProbeIncident(
-                    publication_version=revision,
-                    incident_id=case["incident_id"],
-                    source_tenant_id=case["tenant"],
-                    device_id=case["device"],
-                    boot_id=case["boot_id"],
-                    file_path=case["path"],
-                    pid=case["pid"],
-                    start_ticks=case["ticks"],
-                    exec_gen=case["exec_gen"],
-                    identity_key=case["identity_key"],
-                    title=case["title"],
-                    evidence_strength=case["strength"],
-                    missing_steps=case["missing"],
-                    timeline=case["timeline"],
-                    observation_ids=case["observation_ids"],
-                    source_object_ids=case["source_object_ids"],
-                    security_event_ids=events,
-                    candidate_ids=found,
-                    first_seen=case["first_seen"],
-                    last_seen=case["last_seen"],
-                )
+            current = orm.ProbeIncident(
+                publication_version=revision,
+                incident_id=case["incident_id"],
+                source_tenant_id=case["tenant"],
+                device_id=case["device"],
+                boot_id=case["boot_id"],
+                file_path=case["path"],
+                pid=case["pid"],
+                start_ticks=case["ticks"],
+                exec_gen=case["exec_gen"],
+                identity_key=case["identity_key"],
+                title=case["title"],
+                evidence_strength=case["strength"],
+                missing_steps=case["missing"],
+                timeline=case["timeline"],
+                observation_ids=case["observation_ids"],
+                source_object_ids=case["source_object_ids"],
+                security_event_ids=events,
+                candidate_ids=found,
+                first_seen=case["first_seen"],
+                last_seen=case["last_seen"],
             )
+            await incident_work.handoff(session, current)
+            session.add(current)
             created += 1
             continue
         unchanged = (
@@ -759,6 +788,9 @@ async def _apply_cases(
             updated += 1
             continue
         publication.archive(session, row, revision, "replaced")
+        await incident_work.handoff(
+            session, row, previous=True, observation_ids=case["observation_ids"]
+        )
         row.publication_version = revision
         row.identity_key = case["identity_key"]
         row.title = case["title"]
