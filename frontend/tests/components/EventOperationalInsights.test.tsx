@@ -9,7 +9,7 @@ function makeDetail(): EventDetailResponse {
   return {
     event: {
       event_id: "evt-331",
-      event_type: "A9_SYS_LOG",
+      event_type: "other",
       title: "Writeback counts",
       description: "test",
       status: "reporting",

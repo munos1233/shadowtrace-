@@ -159,7 +159,7 @@ function makeDetail(overrides: Partial<EventDetailResponse["event"]> = {}): Even
   return {
     event: {
       event_id: "evt-70",
-      event_type: "A9_SYS_LOG",
+      event_type: "other",
       title: "异常管理员登录",
       description: "登录位置与历史行为不符",
       status: "analyzing",

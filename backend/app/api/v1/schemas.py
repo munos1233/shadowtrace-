@@ -293,26 +293,12 @@ class DetectionContextProjectionErrorSummary(BaseModel):
     recorded_at: datetime | None = None
 
 
-class ProbeGrade(BaseModel):
-    original: str
-    reported: str | None = None
-    current: str | None = None
-    status: Literal["review","retained","reclassified"]
-    event_name: str
-    version: str
-    reason: str
-    facts: dict[str, str | int]
-
-
 class EventDetailResponse(BaseModel):
-    probe_grade: ProbeGrade | None = None
     event: SecurityEvent
     writeback_required: bool
     writeback_readiness: WritebackReadiness
     writeback_overall_status: WritebackStatus | None = None
     pending_writeback_count: int = 0
-    probe_execution: list[dict[str, Any]] | None = None
-    probe_scheduling: list[dict[str, Any]] = Field(default_factory=list)
     context_incidents: list[dict[str, str]] = Field(default_factory=list)
     context_limited: bool = False
     detection_context_snapshot: DetectionContextSnapshotSummary | None = None
@@ -1005,7 +991,7 @@ def example_source_reference() -> SourceReference:
 def example_security_event(event_id: str = EXAMPLE_EVENT_ID) -> SecurityEvent:
     return SecurityEvent(
         event_id=event_id,
-        event_type=EventType.A1_PROCESS,
+        event_type=EventType.INSIDER_THREAT,
         title="Example insider threat event",
         description="Static placeholder event.",
         status=EventStatus.ANALYZING,
@@ -1024,7 +1010,7 @@ def example_security_event(event_id: str = EXAMPLE_EVENT_ID) -> SecurityEvent:
 def example_event_list_item(event_id: str = EXAMPLE_EVENT_ID) -> EventListItem:
     return EventListItem(
         event_id=event_id,
-        event_type=EventType.A1_PROCESS,
+        event_type=EventType.INSIDER_THREAT,
         title="Example insider threat event",
         status=EventStatus.ANALYZING,
         severity=Severity.HIGH,

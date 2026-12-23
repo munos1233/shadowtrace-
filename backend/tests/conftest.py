@@ -1,4 +1,4 @@
-"""Root pytest configuration for OpenHarmony EDR Probe SOC backend tests."""
+"""Root pytest configuration for ShadowTrace core backend tests."""
 
 from __future__ import annotations
 

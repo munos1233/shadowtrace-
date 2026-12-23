@@ -7,14 +7,12 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, func, select, true
 
-from app.core.probe_access import probe_access_policy
 from app.db import models as orm
 from app.services.cross_context import readable
 from app.services.incident_publication import current_evidence
 
 Log = orm.IncidentWorkLog
 Cross = orm.CrossDomainIncident
-Probe = orm.ProbeIncident
 SLA = {"critical": 15, "high": 60, "medium": 240, "low": 1440}
 
 
@@ -27,29 +25,17 @@ class Decision(BaseModel):
 
 
 def permission(table, tenant, devices):
-    if table is Cross:
-        return readable(table.observation_ids, tenant, devices)
-    return table.device_id.in_(devices)
+    if devices is None:
+        return true()
+    return readable(table.observation_ids, tenant, devices)
 
 
 def grade(table):
-    if table is Cross:
-        return table.risk_level
-    return case(
-        (table.evidence_strength == "connect_confirmed", "high"),
-        (table.evidence_strength == "object_linked", "medium"),
-        else_="low",
-    )
+    return table.risk_level
 
 
 def score(table):
-    if table is Cross:
-        return table.risk_score
-    return case(
-        (table.evidence_strength == "connect_confirmed", 75),
-        (table.evidence_strength == "object_linked", 55),
-        else_=30,
-    )
+    return table.risk_score
 
 
 def latest(table):
@@ -92,7 +78,12 @@ def expressions(table, log):
 def projection(table, stmt, tenant, investigate):
     last = latest(table)
     state, due, overdue = expressions(table, last.c)
-    allowed = permission(table, tenant, investigate) if investigate else False
+    if investigate is None:
+        allowed = true()
+    elif investigate:
+        allowed = permission(table, tenant, investigate)
+    else:
+        allowed = False
     return (
         stmt.outerjoin(last, true()).add_columns(
             state.label("work_state"),
@@ -153,19 +144,14 @@ async def history(db, row, before=None):
 
 
 def grants(principal):
-    try:
-        policy = probe_access_policy()
-    except (ValueError, OSError) as exc:
-        raise HTTPException(503, "调查授权不可用") from exc
-    return policy.grants_for(principal).investigate if policy else frozenset()
+    _ = principal
+    return None
 
 
 async def transition(db, principal, incident_id, decision):
     tenant, subject = principal.tenant_id, principal.subject
     scope = grants(principal)
-    if not scope:
-        raise HTTPException(403, "没有设备调查权限")
-    table = Cross if incident_id.startswith("cdinc-") else Probe
+    table = Cross
     conditions = (
         table.incident_id == incident_id,
         table.source_tenant_id == tenant,
@@ -194,17 +180,7 @@ async def transition(db, principal, incident_id, decision):
     elif op == "escalate" and state not in ("resolved", "escalated"):
         if owner and owner != subject:
             # 负责人已撤权时允许接管。仍具调查权限的在办任务不可被其他人抢走。
-            policy = probe_access_policy()
-            other = policy.subjects.get(owner) if policy else None
-            if (
-                other
-                and other.investigate
-                and await db.scalar(
-                    select(table.incident_id).where(
-                        *conditions, permission(table, tenant, other.investigate)
-                    )
-                )
-            ):
+            if owner:
                 raise HTTPException(409, "请由当前负责人升级")
         owner, state = None, "escalated"
     elif owner != subject or state == "resolved":

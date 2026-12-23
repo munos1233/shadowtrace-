@@ -130,9 +130,9 @@ class WorkflowRuntimeService:
                         "disposition-only must begin from TRIAGING",
                         details={"event_id": event_id, "status": row.status},
                     )
-                if EventType(row.event_type) == EventType.A4_MEM_INJECT:
+                if EventType(row.event_type) == EventType.INSIDER_THREAT:
                     raise ValidationError(
-                        "A4_MEM_INJECT events must follow full investigation path "
+                        "INSIDER_THREAT events must follow full investigation path "
                         "and are not eligible for disposition-only",
                         details={"event_id": event_id, "event_type": row.event_type},
                     )

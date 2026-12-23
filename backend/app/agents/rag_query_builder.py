@@ -16,15 +16,14 @@ from app.rag.entity_rrf import (
 )
 
 _EVENT_TYPE_HINTS: dict[EventType, str] = {
-    EventType.A1_PROCESS: "OpenHarmony process execution anomaly A1_PROCESS 异常进程",
-    EventType.A2_FILE: "OpenHarmony sensitive file modification A2_FILE 敏感文件变更",
-    EventType.A3_NETWORK: "OpenHarmony network egress C2 A3_NETWORK 网络异常外联",
-    EventType.A4_MEM_INJECT: "OpenHarmony memory injection ptrace A4_MEM_INJECT 内存注入",
-    EventType.A5_PERSISTENCE: "OpenHarmony bundle install persistence A5_PERSISTENCE 持久化与包安装",
-    EventType.A7_BASELINE: "OpenHarmony security baseline check A7_BASELINE 安全基线检查",
-    EventType.A8_HAP_PERM: "OpenHarmony camera microphone permission A8_HAP_PERM 敏感权限活跃监听",
-    EventType.A9_SYS_LOG: "OpenHarmony HiSysEvent security log A9_SYS_LOG 系统安全事件日志",
-    EventType.B1_DSOFTBUS: "OpenHarmony distributed softbus B1_DSOFTBUS 分布式软总线",
+    EventType.DATA_EXFILTRATION: "exfiltration archive 数据外泄",
+    EventType.INSIDER_THREAT: "insider valid accounts 内鬼",
+    EventType.ACCOUNT_ANOMALY: "valid accounts 账号异常 change window",
+    EventType.SUSPICIOUS_DOMAIN: "phishing newly registered domain 可疑域名",
+    EventType.LATERAL_MOVEMENT: "lateral movement 横向移动",
+    EventType.HOST_COMPROMISE: "credential dumping command scripting T1003 T1059",
+    EventType.MALICIOUS_PROCESS: "command scripting interpreter",
+    EventType.OTHER: "security event",
 }
 
 

@@ -506,8 +506,7 @@ def _identity_scope(match: dict[str, Any], observations: list[Any]) -> dict[str,
         {
             value
             for item in observations
-            if item.source_ref.source_product in {"ohos_probe", "ohos_edr_probe"}
-            and (value := _probe_device(item))
+            if (value := _probe_device(item))
         }
     )
     audit_devices = {
@@ -916,9 +915,7 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
                 "minimal_volume": "微量上传，待核",
             }.get(attrs.get("review_reason"), statement)
     if action == "connect":
-        from app.services.probe_incident_assembler import connection_stage
-
-        stage = connection_stage(attrs)
+        stage = _connection_stage(attrs)
         details["connection_stage"] = stage
         statement = {
             "established": "连接已建立",
@@ -958,6 +955,17 @@ def _subject(observation: Any) -> tuple[str, str, str] | None:
     if len(users) != 1 or not isinstance(session, str) or users != {account}:
         return None
     return observation.source_tenant_id, account, session
+
+
+def _connection_stage(attrs: dict[str, Any]) -> str:
+    status = str(attrs.get("connection_status") or attrs.get("result") or "").lower()
+    if status in {"established", "connected", "success", "ok"}:
+        return "established"
+    if status in {"attempt", "connecting", "pending"}:
+        return "attempt"
+    if status in {"failed", "refused", "timeout", "error"}:
+        return "failed"
+    return "unknown"
 
 
 def _probe_device(observation: Any) -> str:

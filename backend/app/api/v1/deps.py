@@ -267,11 +267,11 @@ async def get_approval_engine() -> Any:
         from app.services.approval_engine import ApprovalEngine
 
         state_machine = await get_state_machine()
-        from app.adapters.ohos_probe.adapter import probe_capability_manifest
+        from app.agents.response_agent import build_mock_capability_manifest
 
         _approval_engine = ApprovalEngine(
             _get_session_factory(),
-            capability_manifest=probe_capability_manifest(),
+            capability_manifest=build_mock_capability_manifest(),
             event_bus=_get_event_bus(),
             state_machine=state_machine,
             context_store=_get_context_store(),
@@ -615,7 +615,7 @@ async def _build_production_investigation_graph(
     wm = stack["wm"]
     event_bus = _get_event_bus()
     memory_agent = _require_stack_dep(stack, "memory", "memory_agent")
-    from app.adapters.ohos_probe.adapter import probe_capability_manifest
+    from app.agents.response_agent import build_mock_capability_manifest
 
     response_agent = ResponseAgent(
         llm_client=stack["llm_client"],
@@ -628,7 +628,7 @@ async def _build_production_investigation_graph(
         session_factory=stack["session_factory"],
         playbook_kb_service=stack.get("playbook_kb_service"),
         playbook_release_service=stack.get("playbook_release_service"),
-        capability_manifest=probe_capability_manifest(),
+        capability_manifest=build_mock_capability_manifest(),
     )
     verify_agent = VerifyAgent(
         tool_executor=stack["tool_executor"],

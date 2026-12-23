@@ -118,7 +118,7 @@ describe("SocDashboardPage", () => {
             event_id: "evt-crit-1",
             title: "Critical sample",
             severity: "critical",
-            event_type: "A3_NETWORK",
+            event_type: "suspicious_domain",
             status: "new",
             risk_score: 90,
             final_verdict: "none",
@@ -215,7 +215,7 @@ describe("SocDashboardPage", () => {
         payload: {
           event_id: "evt-socket-high",
           severity: "high",
-          event_type: "A4_MEM_INJECT",
+          event_type: "malicious_process",
           created_at: "2026-07-29T10:00:00Z",
         },
       });

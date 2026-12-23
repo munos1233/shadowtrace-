@@ -23,7 +23,6 @@ from app.adapters.disposition.error_classification import (
     classify_disposition_delivery_error,
     is_deterministic_adapter_rejection_code,
 )
-from app.adapters.ohos_probe.adapter import OhosProbeDispositionAdapter
 from app.adapters.registry import DispositionAdapterRegistry
 from app.core.config import get_settings
 from app.core.errors import (
@@ -369,13 +368,6 @@ class DispositionSyncService:
             command_payload_sha256=_payload_sha256(payload),
             delivery_status=OutboxDeliveryStatus.READY.value,
         )
-        if (command.source_locator.source_product in ("ohos_edr_probe", "ohos_probe")
-                and command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT):
-            from app.adapters.ohos_probe.approval_scope import latest_approval, pin
-
-            action = await session.get(orm.Action, command.action_id)
-            record = await latest_approval(session, action) if action else None
-            outbox.probe_command_body = {"approval": pin(record)}
         if prior_head is not None:
             # Atomic lineage + non-deliverable terminal state for the old head
             # (ISSUE-273): superseded rows must never be claimable or egressed.
@@ -1396,10 +1388,7 @@ class DispositionSyncService:
                     disposition_id=outbox.disposition_id,
                     writeback_id=outbox.writeback_id,
                 ):
-                    if isinstance(adapter, OhosProbeDispositionAdapter):
-                        receipt = adapter.stage_outbox(outbox, command, dict(action_row.parameters or {}))
-                    else:
-                        receipt = await adapter.submit(command)
+                    receipt = await adapter.submit(command)
                 parsed_receipt = await self._append_receipt(session, outbox, receipt=receipt)
                 receipt = parsed_receipt
 

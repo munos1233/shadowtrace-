@@ -237,11 +237,11 @@ def _synthetic_source_alert(raw_alert: dict[str, Any]) -> IngestableSource:
     encoded = orjson.dumps(raw_alert, option=orjson.OPT_SORT_KEYS)
     digest = hashlib.sha256(encoded).hexdigest()
     occurred = datetime.fromisoformat(str(raw_alert["occurred_at"]).replace("Z", "+00:00"))
-    alert_type_raw = str(raw_alert.get("alert_type") or EventType.A1_PROCESS.value)
+    alert_type_raw = str(raw_alert.get("alert_type") or EventType.OTHER.value)
     try:
         event_type = EventType(alert_type_raw)
     except ValueError:
-        event_type = EventType.A1_PROCESS
+        event_type = EventType.OTHER
     entities = [str(value) for value in raw_alert.get("primary_entities") or []]
     source_type = str(raw_alert.get("source_type") or "file")
     title = (
@@ -251,7 +251,7 @@ def _synthetic_source_alert(raw_alert: dict[str, Any]) -> IngestableSource:
     )
     reference = SourceReference(
         source_kind=SourceObjectKind.ALERT,
-        source_product="ohos_edr_probe" if source_type == "ohos_probe" else "file",
+        source_product="file",
         source_tenant_id="local",
         connector_id="file-local" if source_type == "file" else source_type,
         source_object_type="synthetic_alert",

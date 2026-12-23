@@ -1,13 +1,13 @@
 {
   "version": "1.0.0",
-  "description": "OpenHarmony EDR Probe SOAR playbook knowledge base — standard response procedures by probe category and severity",
+  "description": "ShadowTrace SOAR playbook knowledge base — standard response procedures by probe category and severity",
   "playbooks": [
     {
       "playbook_id": "pb-a1b2c3d4",
-      "playbook_name": "A1_PROCESS Malicious Process Execution Containment",
-      "event_type": "A1_PROCESS",
+      "playbook_name": "malicious_process Malicious Process Execution Containment",
+      "event_type": "malicious_process",
       "min_severity": "high",
-      "description": "Block malicious OpenHarmony process execution via BMS running control rule and IOC hash blacklist update.",
+      "description": "Block malicious ShadowTrace process execution via BMS running control rule and IOC hash blacklist update.",
       "steps": [
         {
           "step_order": 1,
@@ -38,7 +38,7 @@
       "playbook_name": "A2_FILE Sensitive File Tampering Watch Response",
       "event_type": "A2_FILE",
       "min_severity": "medium",
-      "description": "Expand inotify file integrity watch directories on tampered OpenHarmony paths.",
+      "description": "Expand inotify file integrity watch directories on tampered ShadowTrace paths.",
       "steps": [
         {
           "step_order": 1,
@@ -58,7 +58,7 @@
       "playbook_name": "A3_NETWORK Suspicious Outbound Connection IOC Block",
       "event_type": "A3_NETWORK",
       "min_severity": "medium",
-      "description": "Update OpenHarmony probe IP/domain/port blacklists in LocalIocEngine.",
+      "description": "Update ShadowTrace probe IP/domain/port blacklists in LocalIocEngine.",
       "steps": [
         {
           "step_order": 1,

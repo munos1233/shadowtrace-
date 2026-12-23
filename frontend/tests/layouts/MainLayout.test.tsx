@@ -13,9 +13,8 @@ describe("MainLayout menu", () => {
   afterEach(cleanup);
 
   it.each([
-    ["/fleet", "设备 Fleet"],
-    ["/commands?device=board", "命令回执"],
     ["/events/event-1", "事件看板"],
+    ["/approvals", "审批中心"],
   ])("selects the menu for %s", async (path, label) => {
     render(
       <MemoryRouter initialEntries={[path]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>

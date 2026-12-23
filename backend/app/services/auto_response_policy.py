@@ -16,7 +16,6 @@ from app.models.enums import ActionLevel, EventStatus, Severity
 from app.models.investigation_intent import PRIMARY_LINK_ROLE, PROVISIONAL_LINK_ROLE
 from app.models.workflow import AUTO_APPROVABLE_ACTION_LEVELS, parse_action_level_label
 from app.services.action_approval_policy import APPROVAL_POLICY_VERSION
-from app.services.auto_investigate_policy import is_ohos_probe_event
 from app.services.investigation_guidance import full_loop_available
 
 _SEVERITY_RANK: dict[Severity, int] = {
@@ -78,8 +77,6 @@ class AutoResponsePolicyService:
     ) -> AutoResponseDecision:
         if not self.enabled:
             return AutoResponseDecision(False, "disabled")
-        if is_ohos_probe_event(event, source_product=source_product):
-            return AutoResponseDecision(False, "probe_requires_human_approval")
         if not full_loop_available(self._settings.orchestration_mode):
             return AutoResponseDecision(False, "orchestration_analysis_only")
         if not is_mock_source_mode(self._settings.source_mode):

@@ -403,17 +403,16 @@
       "type": "object"
     },
     "EventType": {
-      "description": "OpenHarmony EDR Probe 9 security event categories (Section 6.1).",
+      "description": "Supported security event types (intro §1); extensible via scenario packs.",
       "enum": [
-        "A1_PROCESS",
-        "A2_FILE",
-        "A3_NETWORK",
-        "A4_MEM_INJECT",
-        "A5_PERSISTENCE",
-        "A7_BASELINE",
-        "A8_HAP_PERM",
-        "A9_SYS_LOG",
-        "B1_DSOFTBUS"
+        "account_anomaly",
+        "host_compromise",
+        "data_exfiltration",
+        "insider_threat",
+        "malicious_process",
+        "suspicious_domain",
+        "lateral_movement",
+        "other"
       ],
       "title": "EventType",
       "type": "string"

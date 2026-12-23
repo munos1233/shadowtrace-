@@ -9483,7 +9483,7 @@
       "EventType": {
         "type": "string",
         "enum": [
-          "A1_PROCESS",
+          "malicious_process",
           "A2_FILE",
           "A3_NETWORK",
           "A4_MEM_INJECT",
@@ -9494,7 +9494,7 @@
           "B1_DSOFTBUS"
         ],
         "title": "EventType",
-        "description": "OpenHarmony EDR Probe 9 security event categories (Section 6.1)."
+        "description": "ShadowTrace 9 security event categories (Section 6.1)."
       },
       "Evidence": {
         "properties": {
@@ -12438,7 +12438,7 @@
         "properties": {
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/app__adapters__ohos_probe__timeline__TimelineEntry"
+              "$ref": "#/components/schemas/app__adapters__mock_xdr__timeline__TimelineEntry"
             },
             "type": "array",
             "title": "Entries"
@@ -14723,7 +14723,7 @@
         "title": "WritebackStatus",
         "description": "Only valid once a writeback command exists; null otherwise."
       },
-      "app__adapters__ohos_probe__timeline__TimelineEntry": {
+      "app__adapters__mock_xdr__timeline__TimelineEntry": {
         "properties": {
           "source_event_id": {
             "type": "string",

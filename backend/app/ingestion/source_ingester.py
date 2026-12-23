@@ -941,7 +941,7 @@ class SourceIngester:
                 DispositionPolicy.NOT_REQUIRED.value
                 if source_type in {"file", "manual"}
                 else DispositionPolicy.REQUIRED.value
-                if ref.source_product in {"mock_xdr", "ohos_edr_probe", "ohos_probe"}
+                if ref.source_product in {"mock_xdr"}
                 else None
             ),
             connector_metadata={
@@ -1404,28 +1404,25 @@ def _event_type(normalized: dict[str, Any], item: SourceIncident | SourceAlert) 
     for candidate in candidates:
         if not candidate:
             continue
-        raw = str(candidate).strip().upper()
+        raw = str(candidate).strip().lower()
         try:
             return EventType(raw)
         except ValueError:
-            low = raw.lower()
-            if "inject" in low or "ptrace" in low:
-                return EventType.A4_MEM_INJECT
-            if "net" in low or "dns" in low or "domain" in low or "exfil" in low:
-                return EventType.A3_NETWORK
-            if "file" in low:
-                return EventType.A2_FILE
-            if "perm" in low or "camera" in low or "mic" in low:
-                return EventType.A8_HAP_PERM
-            if "softbus" in low or "dsoftbus" in low:
-                return EventType.B1_DSOFTBUS
-            if "persist" in low or "bundle" in low or "install" in low:
-                return EventType.A5_PERSISTENCE
-            if "baseline" in low:
-                return EventType.A7_BASELINE
-            if "sys" in low or "log" in low:
-                return EventType.A9_SYS_LOG
-    return EventType.A1_PROCESS
+            if "insider" in raw:
+                return EventType.INSIDER_THREAT
+            if "exfil" in raw:
+                return EventType.DATA_EXFILTRATION
+            if "domain" in raw:
+                return EventType.SUSPICIOUS_DOMAIN
+            if "account" in raw or "login" in raw:
+                return EventType.ACCOUNT_ANOMALY
+            if "lateral" in raw or "pivot" in raw:
+                return EventType.LATERAL_MOVEMENT
+            if "process" in raw or "malware" in raw:
+                return EventType.MALICIOUS_PROCESS
+            if "host" in raw or "compromise" in raw:
+                return EventType.HOST_COMPROMISE
+    return EventType.OTHER
 
 
 def _severity(normalized: dict[str, Any], item: SourceIncident | SourceAlert) -> Severity:

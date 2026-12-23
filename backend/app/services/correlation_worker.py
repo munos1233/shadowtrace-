@@ -15,14 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnClause
 
-from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.ingestion.audit_sources import AUDIT_PRODUCTS, process_key
 from app.services import case_risk, cross_context
 from app.services import cross_domain_case as cross
 from app.services import incident_publication as publication
-from app.services import probe_fact_links as links
-from app.services import probe_incident_assembler as probe
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.sequence_shadow_follow import advance_shadow
 
@@ -69,185 +66,9 @@ def _active() -> Any:
 
 
 async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
-    facts = [fact for row in changes if (fact := probe._fact(row)) is not None]
-    seeds = [
-        r
-        for r in changes
-        if r.supersedes_observation_id
-        and (
-            r.action == "execute"
-            or (r.normalized_attributes or {}).get("source_event_name") == "PROC_EXEC"
-        )
-    ]
-    if not facts and not seeds:
-        return
-    # 先由对象找到执行者，再按出生实例补齐其余步骤。只再扩一次，禁止递归跨进程遍历。
-    selected = {}
-    loaded: set[tuple[Any, int, int]] = set()
-
-    async def join_links(inputs: list[dict[str, Any]]) -> None:
-        # 以发生时间分桶，晚到或跨重启补传也能命中。首跳和第二跳分别加载所需窗口。
-        wanted = {
-            (
-                k,
-                int(row["observed_at"].timestamp()) // 60,
-                1 if row["kind"] in ("connect", "owner", "closed") else 2,
-            )
-            for row in inputs
-            if (k := links.key(row))
-        } - loaded
-        if not wanted:
-            return
-        loaded.update(wanted)
-        # 改名冲突与执行可能分别在配对事实两侧各 60 秒。按分钟分组，不跨补传空档。
-        buckets = defaultdict(list)
-        for key, minute, radius in wanted:
-            buckets[minute, radius].append(key)
-        for (minute, radius), keys in buckets.items():
-            begin = datetime.fromtimestamp((minute - radius) * 60, tz=UTC)
-            end = begin + timedelta(minutes=1 + 2 * radius)
-            for start in range(0, len(keys), 512):
-                stmt = probe.fact_query().where(
-                    _LINK.is_not(None),
-                    Observation.observed_at.between(begin, end),
-                    tuple_(
-                        Observation.source_tenant_id, Observation.connector_id, _BOOT, _LINK
-                    ).in_(keys[start : start + 512]),
-                )
-                for row in await db.scalars(stmt):
-                    if (fact := probe._fact(row)) is not None:
-                        selected[row.observation_id] = fact
-
-    scopes = {(f["tenant"], f["device"]) for f in facts}
-    scopes.update((r.source_tenant_id, r.connector_id) for r in seeds)
-    expected = await publication.snapshot(db, "probe", scopes)
-    retired = {
-        (r.source_tenant_id, r.connector_id, r.supersedes_observation_id)
-        for r in changes
-        if r.supersedes_observation_id and (r.source_tenant_id, r.connector_id) in scopes
-    }
-    # 迁移或补传也可能只唤醒旧版。沿已提交的替代边撤回，不凭本批缺失推测。
-    seed_ids = [f["observation_id"] for f in facts]
-    if seed_ids:
-        retired.update(
-            tuple(row)
-            for row in await db.execute(
-                select(
-                    Observation.source_tenant_id,
-                    Observation.connector_id,
-                    Observation.observation_id,
-                ).where(Observation.observation_id.in_(seed_ids), probe._replaced())
-            )
-        )
-    # 文件名只召回可能的反证。按租户、设备、启动实例、路径和分钟窗口查索引，
-    # 让同一路径换成另一个 inode 的迟到事件也能定位原对象，不递归扩展。
-    seen_paths: set[tuple[int, tuple[Any, ...]]] = set()
-
-    async def path_evidence(inputs: list[dict[str, Any]]) -> None:
-        buckets: dict[int, set[tuple[Any, ...]]] = defaultdict(set)
-        for item in inputs:
-            if (
-                item["kind"] not in ("write", "rename", "attribute", "remove")
-                or not item["boot_id"]
-            ):
-                continue
-            minute = int(item["observed_at"].timestamp()) // 60
-            key = (*links.path_key(item)[:3], item["path"][:512])
-            if (minute, key) not in seen_paths:
-                seen_paths.add((minute, key))
-                buckets[minute].add(key)
-        for minute, group in buckets.items():
-            start = datetime.fromtimestamp((minute - 1) * 60, tz=UTC)
-            keys = sorted(group)
-            for offset in range(0, len(keys), 256):
-                stmt = probe.fact_query().where(
-                    _FILE_PATH.is_not(None),
-                    tuple_(
-                        Observation.source_tenant_id, Observation.connector_id, _BOOT, _FILE_PATH
-                    ).in_(keys[offset : offset + 256]),
-                    Observation.observed_at.between(start, start + timedelta(minutes=3)),
-                )
-                for row in await db.scalars(stmt):
-                    if (fact := probe._fact(row)) and fact["kind"] in (
-                        "write",
-                        "rename",
-                        "attribute",
-                        "remove",
-                    ):
-                        selected[row.observation_id] = fact
-
-    await path_evidence(facts)
-    await join_links([*facts, *selected.values()])
-    # 反向查找曾采用该配对的案件。只补齐已发布依赖，再按进程代次寻找替代链。
-    if any(f["kind"] == "rename" for f in facts):
-        groups = defaultdict(list)
-        for item in selected.values():
-            if item["kind"] == "rename" and (key := links.key(item)):
-                groups[key].append(item)
-        invalid = set()
-        for group in groups.values():
-            if len(group) > 1:
-                invalid.update(
-                    links.reject_conflicting_moves(sorted(group, key=lambda x: x["observed_at"]))
-                )
-        if invalid:
-            retired.update(
-                (selected[oid]["tenant"], selected[oid]["device"], oid) for oid in invalid
-            )
-            case = orm.ProbeIncident
-            dependencies = await probe._select_in_chunks(
-                db,
-                lambda ids: select(case.observation_ids).where(
-                    case.observation_ids.op("?|")(array(ids)),
-                    tuple_(case.source_tenant_id, case.device_id).in_(sorted(scopes)),
-                ),
-                sorted(invalid),
-            )
-            related = {oid for ids in dependencies for oid in ids} - selected.keys()
-            for row in await probe._select_in_chunks(
-                db,
-                lambda ids: probe.fact_query().where(Observation.observation_id.in_(ids)),
-                sorted(related),
-            ):
-                if (fact := probe._fact(row)) is not None:
-                    selected[row.observation_id] = fact
-    keys = sorted(
-        {
-            (f["tenant"], f["device"], str(f["pid"]), str(f["ticks"]), f["boot_id"])
-            for f in [*facts, *selected.values()]
-            if probe._pid(f["pid"]) and probe._ticks(f["ticks"]) and probe._boot(f["boot_id"])
-        }
-    )
-    for start in range(0, len(keys), 2048):
-        query = probe.fact_query().where(
-            tuple_(Observation.source_tenant_id, Observation.connector_id, _PID, _TICKS, _BOOT).in_(
-                keys[start : start + 2048]
-            ),
-        )
-        for row in await db.scalars(query):
-            if (fact := probe._fact(row)) is not None:
-                selected[row.observation_id] = fact
-    # 第二跳只补充写入、改名与网络证据，不把旁支中尚未展开的执行当成重算目标。
-    expanded = {oid for oid, f in selected.items() if f["kind"] == "exec"}
-    await join_links(list(selected.values()))
-    await path_evidence(list(selected.values()))
-    selected = {oid: f for oid, f in selected.items() if f["kind"] != "exec" or oid in expanded}
-    missing = {f["observation_id"] for f in facts} - selected.keys()
-    if missing:
-        for row in await db.scalars(
-            select(Observation).where(Observation.observation_id.in_(missing), _active())
-        ):
-            if (fact := probe._fact(row)) is not None:
-                selected[row.observation_id] = fact
-    current = list(selected.values())
-    await probe._apply_cases(
-        db,
-        probe._cases(current, retired=retired),
-        scopes=scopes,
-        expected=expected,
-        retired=retired,
-    )
-    await probe._insert_pending(db, probe._pending(current))
+    """Probe incident assembly is retired on the core SOC branch."""
+    _ = db, changes
+    return
 
 
 async def _owners(db: AsyncSession, tenant: str, sessions: set[str]) -> set[tuple[str, str, str]]:
@@ -321,7 +142,7 @@ async def _refresh_previews(
 
 async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]) -> None:
     audit = [r for r in changes if r.source_product in AUDIT_PRODUCTS]
-    probes = [r for r in changes if r.source_product in PROBE_PRODUCTS]
+    probes = [r for r in changes if r.source_product not in AUDIT_PRODUCTS]
     if not (audit or probes):
         return
     # 批内同时包含旧版和新版。主体、设备、会话发生变更时两端都必须重算。

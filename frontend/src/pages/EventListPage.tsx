@@ -17,14 +17,11 @@ import {
   Checkbox,
   Col,
   Form,
-  List,
   Modal,
-  Pagination,
   Radio,
   Row,
   Select,
   Space,
-  Tag,
   Typography,
   Button as AntButton,
   App,
@@ -50,8 +47,7 @@ import { socketClient } from "../services/socketClient";
 import { ApiError } from "../services/apiClient";
 import EventTable from "../components/event/EventTable";
 import AlertGroupList from "../components/event/AlertGroupList";
-import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
-import { listRawSources, type GroupCategory, type RawSourceRecord } from "../services/alertGroupApi";
+import { type GroupCategory } from "../services/alertGroupApi";
 import {
   SEVERITY_FILTER_OPTIONS,
   STATUS_FILTER_OPTIONS,
@@ -95,18 +91,15 @@ export default function EventListPage() {
   const { message } = App.useApp();
 
   const filters = useMemo(() => paramsFromURL(searchParams), [searchParams]);
-  const scoped = import.meta.env.VITE_PROBE_SCOPED === "true";
   const requested = searchParams.get("view");
   const view: BoardView = requested === "all" || requested === "alerts" || requested === "telemetry"
     ? requested
-    : scoped ? "alerts" : "all";
+    : "all";
   const daysParam = searchParams.get("days");
   const days = daysParam && ["0", "7", "30"].includes(daysParam) ? Number(daysParam) : 1;
   const [groupRefresh, setGroupRefresh] = useState(0);
 
   const [items, setItems] = useState<EventListItem[]>([]);
-  const [openSourceId, setOpenSourceId] = useState<string | null>(null);
-  const [rawItems, setRawItems] = useState<RawSourceRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
@@ -178,41 +171,19 @@ export default function EventListPage() {
     [],
   );
 
-  const loadRaw = useCallback(async (params: ResolvedParams) => {
-    const request = ++requestRef.current;
-    setLoading(true);
-    try {
-      const res = await listRawSources(params);
-      if (request !== requestRef.current) return;
-      setRawItems(res.data.items);
-      setTotal(res.data.total);
-    } catch {
-      if (request === requestRef.current) {
-        setRawItems([]);
-        setTotal(0);
-      }
-    } finally {
-      if (request === requestRef.current) setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    setOpenSourceId(null);
-    if (view === "all" && scoped) void loadRaw(filters);
-    else if (view === "all") void loadEvents(filters);
+    if (view === "all") void loadEvents(filters);
     else {
       requestRef.current++;
       setItems([]);
-      setRawItems([]);
       setTotal(0);
     }
-  }, [filters, loadEvents, loadRaw, scoped, view]);
+  }, [filters, loadEvents, view]);
 
   const refreshBoard = useCallback(() => {
-    if (view === "all" && scoped) void loadRaw(filtersRef.current);
-    else if (view === "all") void loadEvents(filtersRef.current);
+    if (view === "all") void loadEvents(filtersRef.current);
     else setGroupRefresh((n) => n + 1);
-  }, [loadRaw, scoped, view, loadEvents]);
+  }, [view, loadEvents]);
 
   // ---- Socket subscription (global) ------------------------------------
   useEffect(() => {
@@ -222,7 +193,7 @@ export default function EventListPage() {
     const unsub = socketClient.onEvent((evt) => {
       // A socket envelope cannot establish device visibility or group membership.
       // Coalesce bursts into a single scoped server refresh.
-      if (view !== "all" || scoped) {
+      if (view !== "all") {
         if ((evt.type === "event_created" || evt.type === "state_change") && refreshTimer === undefined) {
           refreshTimer = window.setTimeout(() => {
             refreshTimer = undefined;
@@ -238,7 +209,7 @@ export default function EventListPage() {
         if (current.some((it) => it.event_id === newId)) return;
         const newItem: EventListItem = {
           event_id: newId,
-          event_type: (evt.payload.event_type as EventType) ?? "A1_PROCESS",
+          event_type: (evt.payload.event_type as EventType) ?? "other",
           title: "（新建事件）",
           status: "new",
           severity: (evt.payload.severity as Severity) ?? "low",
@@ -280,15 +251,15 @@ export default function EventListPage() {
 
     // Scoped deployments may suppress global broadcasts even while connected.
     const poll = window.setInterval(() => {
-      if (scoped || !socketClient.isConnected) refreshBoard();
-    }, scoped ? 30_000 : 10_000);
+      if (!socketClient.isConnected) refreshBoard();
+    }, 10_000);
 
     return () => {
       unsub();
       window.clearTimeout(refreshTimer);
       window.clearInterval(poll);
     };
-  }, [view, scoped, refreshBoard, message]);
+  }, [view, refreshBoard, message]);
 
   // ---- Filter & pagination handlers -----------------------------------
   const updateParams = useCallback(
@@ -599,52 +570,7 @@ export default function EventListPage() {
         </Form>
       </Card>
 
-      {view === "all" && scoped ? (
-        <Card variant="outlined">
-          <Typography.Paragraph type="secondary">
-            按来源检索。没有安全事件的记录是遥测，不显示为待处置。
-          </Typography.Paragraph>
-          <List
-            dataSource={rawItems}
-            loading={loading}
-            locale={{ emptyText: "当前筛选范围内没有来源记录" }}
-            renderItem={(row) => (
-              <List.Item>
-                <List.Item.Meta
-                  title={row.security_event_id ? (
-                    <Typography.Link onClick={() => handleRowClick(row.security_event_id!)}>
-                      {row.event_name}
-                    </Typography.Link>
-                  ) : row.event_name}
-                  description={`${row.source_object_id} · ${row.device_id} · ${new Date(row.seen_at).toLocaleString("zh-CN", { hour12: false })} · ${row.occurrence_count} 次`}
-                />
-                <Space wrap>
-                  {row.security_event_id ? <Tag>已关联安全事件</Tag> : <Tag>遥测，无案件状态</Tag>}
-                  {row.source_record_id && (
-                    <AntButton size="small" onClick={() => setOpenSourceId(row.source_record_id)}>
-                      查看来源时间线
-                    </AntButton>
-                  )}
-                </Space>
-              </List.Item>
-            )}
-          />
-          {openSourceId && rawItems.some(row => row.source_record_id === openSourceId) && (
-            <Modal open footer={null} width="min(1150px, 95vw)" onCancel={() => setOpenSourceId(null)}
-              title="来源记录">
-              <ProbeTimelinePanel key={openSourceId} sourceRecordId={openSourceId} />
-            </Modal>
-          )}
-          <Pagination
-            current={filters.page}
-            pageSize={filters.page_size}
-            total={total}
-            onChange={handlePageChange}
-            showSizeChanger={false}
-            hideOnSinglePage
-          />
-        </Card>
-      ) : view === "all" ? (
+      {view === "all" ? (
         <Card variant="outlined" styles={{ body: { padding: 0 } }}>
           <EventTable
             items={items}

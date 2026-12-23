@@ -5,11 +5,9 @@ from __future__ import annotations
 from app.agents.response_agent import compute_source_locator_hash
 from app.core.errors import ValidationError
 from app.core.guardrails import allowlisted_message_code
-from app.core.probe_access import PROBE_PRODUCTS
 from app.models.action import Action
 from app.models.disposition import (
     ENTITY_ACTION_EFFECT_SPECS,
-    PROBE_OPERATOR_EFFECT_SPECS,
     allowed_entity_target_types,
     DispositionCommand,
     RecordCompensationParams,
@@ -50,10 +48,7 @@ class DispositionCommandFactory:
         entity_action_code: str,
     ) -> DispositionCommand:
         spec = ENTITY_ACTION_EFFECT_SPECS.get(entity_action_code)
-        if spec is None or (
-            entity_action_code in PROBE_OPERATOR_EFFECT_SPECS
-            and source_locator.source_product not in PROBE_PRODUCTS
-        ):
+        if spec is None:
             allowed = ", ".join(sorted(ENTITY_ACTION_EFFECT_SPECS))
             raise ValueError(
                 f"unsupported XDR_MANAGED entity action {entity_action_code}; allowed=[{allowed}]"

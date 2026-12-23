@@ -1,6 +1,6 @@
 # ============================================================================
-# OpenHarmony EDR Probe SOC docker-compose
-# Core services: postgres, redis, backend (listening on 8000 HTTP + 9527 TCP NDJSON), frontend
+# ShadowTrace core docker-compose
+# Core services: postgres, redis, backend, frontend
 # ============================================================================
 
 services:
@@ -40,22 +40,11 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@postgres:5432/shadowtrace
       REDIS_URL: redis://redis:6379/0
-      SOURCE_MODE: ohos_probe
-      DISPOSITION_MODE: ohos_probe
-      DISPOSITION_ADAPTER_KIND: ohos_probe
-      # 板侧 TCP 监听默认使用 TLS，非回环仍需原有 HMAC 和设备注册表。
-      # 证书路径指向容器内的只读挂载或 Docker secrets。
-      OHOS_PROBE_BIND_HOST: ${OHOS_PROBE_BIND_HOST:-127.0.0.1}
+      SOURCE_MODE: mock_xdr
+      DISPOSITION_MODE: mock_xdr
+      DISPOSITION_ADAPTER_KIND: mock
       AUTO_INVESTIGATE_ENABLED: "true"
       AUTO_INVESTIGATE_MIN_SEVERITY: high
-      OHOS_PROBE_BIND_PORT: ${OHOS_PROBE_BIND_PORT:-9527}
-      OHOS_PROBE_TLS_MODE: ${OHOS_PROBE_TLS_MODE:-tls}
-      OHOS_PROBE_TLS_CERT: ${OHOS_PROBE_TLS_CERT:-}
-      OHOS_PROBE_TLS_KEY: ${OHOS_PROBE_TLS_KEY:-}
-      OHOS_PROBE_TLS_CLIENT_CA: ${OHOS_PROBE_TLS_CLIENT_CA:-}
-      OHOS_PROBE_TOKEN: ${OHOS_PROBE_TOKEN:-}
-      OHOS_PROBE_DEVICE_REGISTRY: ${OHOS_PROBE_DEVICE_REGISTRY:-}
-      OHOS_PROBE_DEVICES: ${OHOS_PROBE_DEVICES:-}
       NEO4J_ENABLED: "false"
       TASK_MODE: ${TASK_MODE:-background}
       CELERY_BROKER_URL: redis://redis:6379/0
@@ -68,7 +57,6 @@ services:
       OTEL_SERVICE_NAME: shadowtrace-backend
     ports:
       - "${BACKEND_PORT:-8000}:8000"
-      - "${OHOS_PROBE_BIND_PORT:-9527}:9527"
     depends_on:
       postgres:
         condition: service_healthy
@@ -115,9 +103,9 @@ services:
       SKIP_DB_MIGRATE: "true"
       DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@postgres:5432/shadowtrace
       REDIS_URL: redis://redis:6379/0
-      SOURCE_MODE: ohos_probe
-      DISPOSITION_MODE: ohos_probe
-      DISPOSITION_ADAPTER_KIND: ohos_probe
+      SOURCE_MODE: mock_xdr
+      DISPOSITION_MODE: mock_xdr
+      DISPOSITION_ADAPTER_KIND: mock
       NEO4J_ENABLED: "false"
       TASK_MODE: celery
       CELERY_BROKER_URL: redis://redis:6379/0

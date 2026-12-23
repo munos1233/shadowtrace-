@@ -294,7 +294,7 @@ class MemoryGovernance:
         digest = hashlib.sha256(_normalize_text(candidate.alert_signature).encode()).hexdigest()
         fp_case = FalsePositiveCase(
             case_id=f"case-{digest[:8]}",
-            event_type=candidate.event_type or EventType.A1_PROCESS,
+            event_type=candidate.event_type or EventType.OTHER,
             pattern_summary=candidate.rule_summary,
             alert_signature=candidate.alert_signature,
             entity_pattern=str(payload.get("entity_pattern") or "reviewed alert signature"),

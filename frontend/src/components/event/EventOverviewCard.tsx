@@ -36,15 +36,14 @@ import {
 } from "../../utils/verdictObservability";
 
 const EVENT_TYPE_OPTIONS: { value: EventType; label: string }[] = [
-  { value: "A1_PROCESS", label: "A1_PROCESS" },
-  { value: "A2_FILE", label: "A2_FILE" },
-  { value: "A3_NETWORK", label: "A3_NETWORK" },
-  { value: "A4_MEM_INJECT", label: "A4_MEM_INJECT" },
-  { value: "A5_PERSISTENCE", label: "A5_PERSISTENCE" },
-  { value: "A7_BASELINE", label: "A7_BASELINE" },
-  { value: "A8_HAP_PERM", label: "A8_HAP_PERM" },
-  { value: "A9_SYS_LOG", label: "A9_SYS_LOG" },
-  { value: "B1_DSOFTBUS", label: "B1_DSOFTBUS" },
+  { value: "account_anomaly", label: "account_anomaly" },
+  { value: "host_compromise", label: "host_compromise" },
+  { value: "data_exfiltration", label: "data_exfiltration" },
+  { value: "insider_threat", label: "insider_threat" },
+  { value: "malicious_process", label: "malicious_process" },
+  { value: "suspicious_domain", label: "suspicious_domain" },
+  { value: "lateral_movement", label: "lateral_movement" },
+  { value: "other", label: "other" },
 ];
 
 const SOURCE_LABEL: Record<ClassificationSource, string> = {
@@ -58,7 +57,6 @@ export function isLowConfidenceClassification(
   eventType: EventType | string | undefined,
   source: ClassificationSource | null | undefined,
 ): boolean {
-  if (eventType === "A7_BASELINE") return true;
   if (eventType === "other") return true;
   return source === "heuristic" || source === "llm_fallback";
 }

@@ -14,7 +14,6 @@ from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
 from app.core.config import get_settings
 from app.core.errors import ShadowTraceError
 from app.core.llm.factory import get_llm_client
-from app.core.probe_access import probe_access_policy
 from app.db.session import get_session_factory
 from app.orchestration.convergence_guard import ConvergenceGuard
 from app.services.budget_service import BudgetService
@@ -23,7 +22,7 @@ from app.services.incident_model_review import (
     describe_incident,
     review_incident,
 )
-from app.services.probe_review import digest as review_digest
+from app.services.incident_model_review import digest as review_digest
 
 router = APIRouter()
 _PATH = "/incidents/{incident_id}/model-review"
@@ -37,20 +36,16 @@ class ConfirmModelReview(BaseModel):
 
 
 def _visible(principal: Principal, incident_tenant: str, device_id: str) -> bool:
-    policy = probe_access_policy()
-    if policy is None:
-        return principal.tenant_id == incident_tenant
-    if principal.tenant_id != policy.tenant_id or incident_tenant != policy.tenant_id:
-        return False
-    return device_id in policy.grants_for(principal).read
+    _ = device_id
+    return principal.tenant_id == incident_tenant
 
 
 async def _guard_visible(incident_id: str, principal: Principal) -> None:
     from app.db import models as orm
 
     async with get_session_factory()() as session:
-        row = await session.get(orm.ProbeIncident, incident_id)
-    if row is None or not _visible(principal, row.source_tenant_id, row.device_id):
+        row = await session.get(orm.CrossDomainIncident, incident_id)
+    if row is None or not _visible(principal, row.source_tenant_id, row.account_id):
         raise HTTPException(404, "案件不存在")
 
 

@@ -13,7 +13,7 @@ def upgrade():
         CREATE INDEX ix_probe_collector_gaps ON source_object
         (source_tenant_id, connector_id, (raw_payload#>>'{source,layer}'),
          ingested_at, source_record_id)
-        WHERE source_kind='alert' AND source_product IN ('ohos_edr_probe','ohos_probe')
+        WHERE source_kind='alert' AND source_product IN ('mock_xdr','mock_xdr')
           AND raw_payload#>>'{source,eventName}'='COLLECTOR_GAP'
           AND raw_payload#>>'{source,layer}' IN ('KERNEL_AUDIT','KERNEL_INOTIFY')
     """)

@@ -1,34 +1,12 @@
-"""Legacy telemetry aggregation into raw_alert fallback records (ISSUE-016).
-
-Probe TCP ingest does not use this builder. Each SECURITY_EVENT is already one
-alert keyed by eventId. If a probe record is passed in here, eventId is the
-whole group key so it cannot collapse into another host's hour bucket.
-"""
+"""Legacy telemetry aggregation into raw_alert fallback records (ISSUE-016)."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.models.enums import EventType
-
-_ENTITY_KEYS = (
-    "account",
-    "hostname",
-    "src_ip",
-    "dst_ip",
-    "domain",
-    "file_name",
-    "pid",
-    "process_name",
-    "process",
-    "cmdline",
-    "path",
-    "bundle_name",
-)
+_ENTITY_KEYS = ("account", "hostname", "src_ip", "dst_ip", "domain", "file_name")
 _OPERATIONAL_EVENT_TYPES = frozenset({"provider_error", "health_check", "heartbeat"})
 
 
@@ -47,7 +25,7 @@ class AlertBuilder:
         ``records``, ``primary_entities`` and ``occurred_at``.
         """
         groups: dict[
-            tuple[str, tuple[str, ...], int],
+            tuple[tuple[str, ...], int],
             list[tuple[datetime, dict[str, Any]]],
         ] = defaultdict(list)
         window_seconds = int(self._window.total_seconds())
@@ -58,28 +36,23 @@ class AlertBuilder:
             occurred = _record_time(raw)
             if occurred is None:
                 continue
-            event_id = _probe_event_id(raw)
-            if event_id:
-                # One probe event stays one alert. The hour bucket must not merge it.
-                groups[("probe", (f"event_id:{event_id}",), 0)].append((occurred, dict(raw)))
-                continue
             entities = _primary_entities(raw)
             if not entities:
-                entities = [f"record:{_singleton_id(raw)}"]
+                continue
             bucket = int(occurred.timestamp()) // window_seconds
-            groups[("telemetry", tuple(entities), bucket)].append((occurred, dict(raw)))
+            groups[(tuple(entities), bucket)].append((occurred, dict(raw)))
 
         alerts: list[dict[str, Any]] = []
-        for (_kind, entity_key, _bucket), records in sorted(
+        for (entity_key, _bucket), records in sorted(
             groups.items(),
-            key=lambda item: (item[0][2], item[0][0], item[0][1]),
+            key=lambda item: (item[0][1], item[0][0]),
         ):
             records.sort(key=lambda item: (item[0], str(item[1].get("record_id", ""))))
             raw_records = [record for _, record in records]
             alerts.append(
                 {
                     "alert_type": _alert_type(raw_records),
-                    "source_type": _group_source_type(raw_records),
+                    "source_type": "file",
                     "records": raw_records,
                     "primary_entities": list(entity_key),
                     "occurred_at": records[0][0].isoformat(),
@@ -89,8 +62,6 @@ class AlertBuilder:
 
 
 def _is_suspicious(record: dict[str, Any]) -> bool:
-    if _probe_event_id(record):
-        return True
     if record.get("is_noise") is True or record.get("is_key_event") is False:
         return False
     record_id = str(record.get("record_id") or "").lower()
@@ -127,56 +98,10 @@ def _record_time(record: dict[str, Any]) -> datetime | None:
         except ValueError:
             return None
     else:
-        raw_ms = record.get("timestampMs")
-        if isinstance(raw_ms, int) and not isinstance(raw_ms, bool) and raw_ms > 0:
-            return datetime.fromtimestamp(raw_ms / 1000.0, tz=UTC)
         return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed
-
-
-def _probe_event_id(record: dict[str, Any]) -> str:
-    for key in ("eventId", "event_id"):
-        value = record.get(key)
-        if isinstance(value, str) and value.strip():
-            if key == "event_id" and not _looks_like_probe(record):
-                continue
-            return value.strip()
-    return ""
-
-
-def _looks_like_probe(record: dict[str, Any]) -> bool:
-    if str(record.get("source_type") or "").strip() in {"ohos_probe", "ohos_edr_probe"}:
-        return True
-    if record.get("msgType") == "SECURITY_EVENT":
-        return True
-    return isinstance(record.get("deviceId"), str) and bool(str(record.get("deviceId")).strip())
-
-
-def _singleton_id(record: dict[str, Any]) -> str:
-    for key in ("record_id", "event_id", "eventId"):
-        value = record.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    encoded = json.dumps(record, ensure_ascii=True, sort_keys=True, default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
-
-
-def _group_source_type(records: list[dict[str, Any]]) -> str:
-    """Keep a declared source. Untagged probe records are not labeled file."""
-    declared: list[str] = []
-    for record in records:
-        value = str(record.get("source_type") or "").strip()
-        if not value and _probe_event_id(record):
-            value = "ohos_probe"
-        if value and value not in declared:
-            declared.append(value)
-    if len(declared) == 1:
-        return declared[0]
-    if declared:
-        return "mixed"
-    return "file"
 
 
 def _primary_entities(record: dict[str, Any]) -> list[str]:
@@ -185,26 +110,25 @@ def _primary_entities(record: dict[str, Any]) -> list[str]:
         value = record.get(key)
         if value is not None and str(value).strip():
             entities.append(f"{key}:{str(value).strip()}")
-    event_name = record.get("event_name") or record.get("action") or record.get("event_type")
-    if event_name is not None and str(event_name).strip():
-        entities.append(f"event:{str(event_name).strip()}")
-    if not entities:
-        record_id = record.get("record_id") or record.get("event_id")
-        if record_id is not None and str(record_id).strip():
-            entities.append(f"record:{str(record_id).strip()}")
     return sorted(set(entities))
 
 
 def _alert_type(records: list[dict[str, Any]]) -> str:
     channels = {str(record.get("channel") or "").lower() for record in records}
     actions = {str(record.get("action") or "").lower() for record in records}
-    if "dns" in channels or "network" in channels or "upload" in actions:
-        return EventType.A3_NETWORK.value
-    if "file" in channels or "dlp" in channels:
-        return EventType.A2_FILE.value
+    if (
+        "dlp" in channels
+        or "upload" in actions
+        or any(_as_int(record.get("bytes_out")) >= 1_000_000 for record in records)
+    ):
+        return "data_exfiltration"
     if "endpoint" in channels:
-        return EventType.A1_PROCESS.value
-    return EventType.A9_SYS_LOG.value
+        return "malicious_process"
+    if "identity" in channels:
+        return "account_anomaly"
+    if "dns" in channels:
+        return "suspicious_domain"
+    return "other"
 
 
 def _as_int(value: Any) -> int:

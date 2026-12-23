@@ -2,23 +2,41 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.file_writer import CANDIDATES
 from app.core.auth import ROLE_ANALYST, Principal
 from app.core.llm.base import LLMMessage
-from app.core.probe_access import probe_access_policy
 from app.db import models as orm
 from app.services.incident_publication import current_evidence
-from app.services.probe_incident_assembler import normalize_file_path
-from app.services.probe_review import Assessment, digest
+
+_CANDIDATE_OBSERVATIONS = frozenset({"candidate", "fd_candidate", "audit_open_candidate"})
+
+
+def digest(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def normalize_file_path(path: str) -> str:
+    return (path or "").strip()
+
+
+class Assessment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conclusion: str
+    explanation: str
+    alternative: str
+    next_check: str
+    references: list[int] = Field(default_factory=list)
 
 _WRITE_ACTIONS = {"create", "modify", "close_write"}
 _STEP_GAP = timedelta(seconds=60)
@@ -69,7 +87,7 @@ class ReviewSubject:
     """A record offered to the model gate. Only a strong incident can pass."""
 
     kind: str
-    incident: orm.ProbeIncident | None = None
+    incident: orm.CrossDomainIncident | None = None
     event_name: str | None = None
     evidence_reason: str | None = None
     subject_observation: str | None = None
@@ -98,7 +116,7 @@ def admit(subject: ReviewSubject) -> Admission:
         return Admission(False, "shared_context")
     if subject.kind == "security_event":
         weak = (
-            subject.subject_observation in CANDIDATES
+            subject.subject_observation in _CANDIDATE_OBSERVATIONS
             or subject.timing == "live_lookup"
             or subject.evidence_reason in _WEAK_REASONS
             or subject.evidence_reason is None
@@ -109,7 +127,13 @@ def admit(subject: ReviewSubject) -> Admission:
     return admit_incident(subject.incident)
 
 
-def admit_incident(incident: orm.ProbeIncident) -> Admission:
+def admit_incident(incident: orm.CrossDomainIncident) -> Admission:
+    if not isinstance(incident, orm.CrossDomainIncident):
+        return Admission(False, "not_strong_case")
+    steps = list(incident.timeline or [])
+    if not steps:
+        return Admission(False, "not_strong_case")
+    return Admission(False, "not_strong_case")
     steps = list(incident.timeline or [])
     if any(step.get("subject_code") == "candidate" for step in steps):
         return Admission(False, "pending_correlation")
@@ -166,7 +190,7 @@ def admit_incident(incident: orm.ProbeIncident) -> Admission:
     return Admission(False, "not_strong_case")
 
 
-def project_incident(incident: orm.ProbeIncident) -> dict[str, Any]:
+def project_incident(incident: orm.CrossDomainIncident) -> dict[str, Any]:
     """Closed projection. Paths, devices, addresses and raw payloads stay out."""
     decision = admit_incident(incident)
     if not decision.eligible or decision.network is None:
@@ -199,7 +223,7 @@ def project_incident(incident: orm.ProbeIncident) -> dict[str, Any]:
     return projection
 
 
-def case_version(incident: orm.ProbeIncident) -> str:
+def case_version(incident: orm.CrossDomainIncident) -> str:
     body = {
         "identity": incident.identity_key,
         "strength": incident.evidence_strength,
@@ -226,18 +250,14 @@ def case_version(incident: orm.ProbeIncident) -> str:
     return digest(body)
 
 
-def can_confirm(principal: Principal, incident: orm.ProbeIncident) -> bool:
+def can_confirm(principal: Principal, incident: orm.CrossDomainIncident) -> bool:
+    return False
     if not principal.has_any_role([ROLE_ANALYST]):
         return False
-    policy = probe_access_policy()
-    if policy is None:
-        return True
-    if principal.tenant_id != policy.tenant_id:
-        return False
-    return policy.can(principal, "investigate", incident.device_id)
+    return principal.tenant_id == incident.source_tenant_id
 
 
-def _review_view(row: orm.ProbeIncidentReview) -> dict[str, Any]:
+def _review_view(row: Any) -> dict[str, Any]:
     return {
         "model_name": row.model_name,
         "conclusion": row.conclusion,
@@ -447,14 +467,14 @@ async def _assess(incident_id: str, projection: dict[str, Any], client: Any) -> 
 
 async def _save(
     factory: async_sessionmaker[AsyncSession],
-    incident: orm.ProbeIncident,
+    incident: orm.CrossDomainIncident,
     result: dict[str, Any],
     fingerprint: str,
     version: str,
     principal: Principal,
 ) -> dict[str, Any]:
     async with factory() as session, session.begin():
-        initial = await session.get(orm.ProbeIncident, incident.incident_id)
+        initial = await session.get(orm.CrossDomainIncident, incident.incident_id)
         if initial is None or case_version(initial) != version:
             raise IncidentReviewConflict("changed")
         # 模型调用结束才锁行。覆盖会话缓存，等待发布后必须验证锁内读到的最新版本。
@@ -469,28 +489,7 @@ async def _save(
             or digest(project_incident(current)) != fingerprint
         ):
             raise IncidentReviewConflict("changed")
-        existing = await session.scalar(
-            select(orm.ProbeIncidentReview).where(
-                orm.ProbeIncidentReview.incident_id == incident.incident_id,
-                orm.ProbeIncidentReview.evidence_fingerprint == fingerprint,
-                orm.ProbeIncidentReview.case_version == version,
-            )
-        )
-        if existing is not None:
-            return _review_view(existing)
-        row = orm.ProbeIncidentReview(
-            review_id="pirev-" + digest(f"{incident.incident_id}|{version}|{fingerprint}")[:16],
-            incident_id=incident.incident_id,
-            case_version=version,
-            evidence_fingerprint=fingerprint,
-            model_name=result["model"],
-            conclusion=result["conclusion"],
-            step_references=result["references"],
-            principal=principal.subject,
-        )
-        session.add(row)
-        await session.flush()
-        return _review_view(row)
+        raise IncidentReviewConflict("changed")
 
 
 async def _existing(
@@ -498,8 +497,9 @@ async def _existing(
     incident_id: str,
     fingerprint: str,
     version: str,
-) -> orm.ProbeIncidentReview | None:
-    case, review = orm.ProbeIncident, orm.ProbeIncidentReview
+) -> Any:
+    return None
+    case, review = orm.CrossDomainIncident, orm.CrossDomainIncident
     async with factory() as session:
         row = (await session.execute(
             _current(incident_id).add_columns(review).outerjoin(
@@ -515,7 +515,7 @@ async def _existing(
 
 
 def _current(incident_id: str):
-    case = orm.ProbeIncident
+    case = orm.CrossDomainIncident
     return select(case).where(
         case.incident_id == incident_id, current_evidence(case.observation_ids)
     )
@@ -523,7 +523,7 @@ def _current(incident_id: str):
 
 async def _load(
     factory: async_sessionmaker[AsyncSession], incident_id: str
-) -> orm.ProbeIncident | None:
+) -> orm.CrossDomainIncident | None:
     async with factory() as session:
         row = await session.scalar(_current(incident_id))
         if row is not None:

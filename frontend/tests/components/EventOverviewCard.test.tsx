@@ -29,7 +29,7 @@ function makeDetail(
   return {
     event: {
       event_id: "evt-209",
-      event_type: "A7_BASELINE",
+      event_type: "other",
       title: "Classification overview",
       description: "test",
       status: "new",
@@ -91,10 +91,10 @@ function renderCard(detail: EventDetailResponse, onRefresh = vi.fn()) {
 describe("isLowConfidenceClassification", () => {
   it("flags other / heuristic / llm_fallback", () => {
     expect(isLowConfidenceClassification("other", "source")).toBe(true);
-    expect(isLowConfidenceClassification("A9_SYS_LOG", "heuristic")).toBe(true);
-    expect(isLowConfidenceClassification("A9_SYS_LOG", "llm_fallback")).toBe(true);
-    expect(isLowConfidenceClassification("A9_SYS_LOG", "source")).toBe(false);
-    expect(isLowConfidenceClassification("A9_SYS_LOG", "human")).toBe(false);
+    expect(isLowConfidenceClassification("malicious_process", "heuristic")).toBe(true);
+    expect(isLowConfidenceClassification("malicious_process", "llm_fallback")).toBe(true);
+    expect(isLowConfidenceClassification("malicious_process", "source")).toBe(false);
+    expect(isLowConfidenceClassification("malicious_process", "human")).toBe(false);
   });
 });
 
@@ -106,9 +106,9 @@ describe("EventOverviewCard", () => {
     mockPatch.mockResolvedValue({
       data: {
         event_id: "evt-209",
-        event_type: "A3_NETWORK",
+        event_type: "suspicious_domain",
         classification_source: "human",
-        previous_event_type: "A7_BASELINE",
+        previous_event_type: "other",
         reinvestigate_requested: false,
         reinvestigate_started: false,
         side_effects: [],
@@ -125,7 +125,7 @@ describe("EventOverviewCard", () => {
 
   it("hides reclassify for non-analyst roles", () => {
     mockCanRoles.mockReturnValue(["approver"]);
-    renderCard(makeDetail({ event_type: "A9_SYS_LOG", classification_source: "source" }));
+    renderCard(makeDetail({ event_type: "malicious_process", classification_source: "source" }));
     expect(screen.queryByTestId("reclassify-open")).not.toBeInTheDocument();
     expect(screen.queryByTestId("low-confidence-chip")).not.toBeInTheDocument();
   });
@@ -216,7 +216,7 @@ describe("EventOverviewCard", () => {
 
     await waitFor(() =>
       expect(mockPatch).toHaveBeenCalledWith("evt-209", {
-        event_type: "A7_BASELINE",
+        event_type: "other",
         reason: "source mismatch",
         reinvestigate: false,
       }),

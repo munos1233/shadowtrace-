@@ -57,7 +57,7 @@ def upgrade() -> None:
             SELECT observation_id, source_tenant_id,
                 btrim(coalesce(nullif(normalized_attributes->>'device_id',''),
                                normalized_attributes->>'hostname')) AS device
-            FROM behavior_observation WHERE source_product IN ('ohos_edr_probe','ohos_probe')
+            FROM behavior_observation WHERE source_product IN ('mock_xdr','mock_xdr')
         ) AS history WHERE device <> ''
     """)
     op.create_index(

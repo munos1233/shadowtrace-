@@ -1,4 +1,9 @@
-"""External system adapters for OpenHarmony EDR Probe SOC."""
+"""External system adapters (ISSUE-012).
+
+Agents must not import this package. Event/ingestion services depend on
+``BaseSourceAdapter`` / source models; disposition sync depends only on
+``BaseDispositionAdapter``.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +12,10 @@ from app.adapters.disposition.base import (
     DispositionAdapterCapabilities,
 )
 from app.adapters.file_source import FileSourceAdapter
-from app.adapters.ohos_probe import (
-    OhosProbeDispositionAdapter,
-    OhosProbeServer,
-    OhosProbeSourceAdapter,
-    get_probe_server,
+from app.adapters.mock_xdr import (
+    LiveDispositionAdapterStub,
+    MockXDRDispositionAdapter,
+    MockXDRSourceAdapter,
 )
 from app.adapters.registry import DispositionAdapterRegistry, SourceAdapterRegistry
 from app.adapters.source.base import (
@@ -31,10 +35,9 @@ __all__ = [
     "DispositionAdapterRegistry",
     "FileSourceAdapter",
     "InMemoryDataQualityRecorder",
-    "OhosProbeDispositionAdapter",
-    "OhosProbeServer",
-    "OhosProbeSourceAdapter",
+    "LiveDispositionAdapterStub",
+    "MockXDRDispositionAdapter",
+    "MockXDRSourceAdapter",
     "SourceAdapterRegistry",
     "SourcePage",
-    "get_probe_server",
 ]

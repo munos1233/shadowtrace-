@@ -28,9 +28,6 @@ from app.core.auth import (
     resolve_principal,
     resolve_principal_from_socketio_handshake,
 )
-from app.core.config import get_settings
-from app.core.probe_access import event_is_in_scope, probe_access_policy, subscription_sources
-
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -57,7 +54,6 @@ class _SocketSession:
     principal: Principal
     auth_fingerprint: str | None
     rooms: set[str] = field(default_factory=set)
-    scoped: bool = False
 
 
 class SocketIOSessionRegistry:
@@ -75,7 +71,6 @@ class SocketIOSessionRegistry:
         self._sessions[sid] = _SocketSession(
             principal=principal,
             auth_fingerprint=auth_fingerprint,
-            scoped=probe_access_policy() is not None,
         )
 
     def remove(self, sid: str) -> None:
@@ -127,48 +122,17 @@ async def disconnect_invalid_sessions(
     *,
     event_id: str | None = None,
 ) -> bool:
-    """推送前校验目标房间，定时任务复查全部房间。身份仍有效也必须复核设备授权。"""
-    snapshot = sessions.items()
-    if not snapshot:
-        return True
-    revoked = set()
-    checks = []
-    try:
-        policy = probe_access_policy()
-        if policy is None and get_settings().is_production():
-            raise ValueError("missing production policy")
-        for sid, session in snapshot:
-            principal = session.principal
-            if not _session_still_valid(session) or not principal.has_read_access():
-                revoked.add(sid)
-                continue
-            if policy is None:
-                if session.scoped:
-                    revoked.add(sid)
-                continue
-            session.scoped = True
-            allowed = policy.grants_for(principal).read
-            if not allowed or GLOBAL_ROOM in session.rooms:
-                revoked.add(sid)
-                continue
-            for room in tuple(session.rooms):
-                if room.startswith(EVENT_ROOM_PREFIX):
-                    key = room[len(EVENT_ROOM_PREFIX) :]
-                    if event_id is None or event_id == key:
-                        checks.append((sid, key, allowed))
-        if policy is not None and checks:
-            sources = await subscription_sources({key for _, key, _ in checks})
-            for sid, key, allowed in checks:
-                if not event_is_in_scope(sources.get(key), policy, allowed):
-                    revoked.add(sid)
-    except Exception:
-        logger.warning("实时授权校验不可用，暂停推送", exc_info=True)
-        return False
+    """Remove revoked bearer sessions before any room broadcast.
 
+    Returns ``False`` if room cleanup or disconnect could not be completed.
+    Callers must fail closed and skip the broadcast in that case.
+    """
+    _ = event_id
     cleanup_ok = True
-    for sid, session in snapshot:
-        if sid not in revoked or sessions.get(sid) is not session:
+    for sid, session in sessions.items():
+        if _session_still_valid(session) and session.principal.has_read_access():
             continue
+
         room_cleanup_ok = True
         for room in tuple(session.rooms):
             try:
@@ -200,11 +164,7 @@ async def disconnect_invalid_sessions(
         else:
             cleanup_ok = False
 
-    # 在异步查询和退房期间若策略被替换，丢弃本次广播，下一次重新计算。
-    try:
-        return cleanup_ok and probe_access_policy() is policy
-    except (OSError, ValueError):
-        return False
+    return cleanup_ok
 
 
 async def _event_readable(event_id: str, principal: Principal) -> bool:
@@ -213,10 +173,7 @@ async def _event_readable(event_id: str, principal: Principal) -> bool:
         return False
     try:
         from app.api.v1.deps import get_event_service
-        from app.core.probe_access import event_read_allowed
 
-        if not await event_read_allowed(event_id, principal):
-            return False
         event_service = await get_event_service()
         event = await event_service.get_event(event_id)
     except Exception:
@@ -290,16 +247,6 @@ def register_handlers(
             logger.info("socketio connect rejected sid=%s — unauthenticated", sid)
             return False
 
-        try:
-            policy = probe_access_policy()
-            if policy is None and get_settings().is_production():
-                return False
-            if policy is not None and (
-                not principal.has_read_access() or not policy.grants_for(principal).read
-            ):
-                return False
-        except (OSError, ValueError):
-            return False
         fingerprint = authorization_fingerprint(headers_from_socketio_environ(environ, auth))
         sessions.register(sid, principal, fingerprint)
 

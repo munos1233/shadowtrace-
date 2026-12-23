@@ -83,7 +83,7 @@ def _generate_disposition_only_plan_id(event_id: str) -> str:
 
 def _conservative_fallback_triage(*, reasoning: str) -> TriageResult:
     return TriageResult(
-        event_type=EventType.A1_PROCESS,
+        event_type=EventType.OTHER,
         severity=Severity.MEDIUM,
         need_investigation=True,
         reasoning=reasoning,
@@ -474,7 +474,7 @@ class PlannerAgent(BaseAgent[PlannerAgentInput, ExecutionPlan]):
                         failure_reason = f"{failure_reason}; {fill_note}"
 
         triage = await self._read_triage_from_memory(event_id)
-        event_type = triage.event_type if triage else EventType.A1_PROCESS
+        event_type = triage.event_type if triage else EventType.OTHER
         plan = get_revised_default_plan(
             event_id,
             event_type,

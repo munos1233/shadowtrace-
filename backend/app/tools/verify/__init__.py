@@ -1,1 +1,1 @@
-"""OpenHarmony probe action verification uses COMMAND_RECEIPT readbackVerified."""
+"""Read-only tools backed by the independent Mock observation projection."""

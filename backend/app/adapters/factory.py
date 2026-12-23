@@ -1,4 +1,8 @@
-"""Single assembly point for OpenHarmony EDR Probe Source / Disposition adapters."""
+"""Single assembly point for Source / Disposition adapters.
+
+KIND=mock stays Canonical Mock. HTTP disposition remains available.
+Agents must not import this module for vendor paths.
+"""
 
 from __future__ import annotations
 
@@ -6,26 +10,22 @@ import logging
 from typing import Any
 
 from app.adapters.disposition.base import BaseDispositionAdapter
-from app.adapters.ohos_probe import (
-    OhosProbeDispositionAdapter,
-    OhosProbeSourceAdapter,
-    get_probe_server,
-)
+from app.adapters.mock_xdr import MockXDRDispositionAdapter, MockXDRSourceAdapter
 from app.adapters.registry import DispositionAdapterRegistry
 from app.adapters.source.base import BaseSourceAdapter
-from app.core.config import Settings
+from app.core.config import Settings, is_mock_disposition_mode, is_mock_source_mode
 from app.core.errors import ConfigurationError
+from app.mock_xdr.state import MOCK_XDR_DEFAULT_READ_TOKEN, MOCK_XDR_DEFAULT_WRITE_TOKEN
 
 logger = logging.getLogger(__name__)
 
-KIND_OHOS_PROBE = "ohos_probe"
 KIND_MOCK = "mock"
 KIND_HTTP = "http"
-SUPPORTED_DISPOSITION_KINDS = frozenset({KIND_OHOS_PROBE, KIND_MOCK, KIND_HTTP})
-OHOS_PROBE_PROVIDER = "ohos_probe"
+SUPPORTED_DISPOSITION_KINDS = frozenset({KIND_MOCK, KIND_HTTP})
+MOCK_XDR_PROVIDER = "mock_xdr"
 HTTP_PROVIDER = "generic_http_disposition"
 MOCK_TOOL_PROVIDER = "mock_tool_provider"
-_SUPPORTED_SOURCE_MODES = frozenset({OHOS_PROBE_PROVIDER, KIND_MOCK})
+_SUPPORTED_SOURCE_MODES = frozenset({MOCK_XDR_PROVIDER, "mock"})
 
 
 def _normalize(value: str) -> str:
@@ -34,22 +34,49 @@ def _normalize(value: str) -> str:
 
 def disposition_kind(settings: Settings) -> str:
     kind = _normalize(settings.disposition_adapter_kind)
-    if not kind or kind == KIND_MOCK:
-        return KIND_OHOS_PROBE
-    return kind
+    mode = _normalize(settings.disposition_mode)
+    if mode == "live_xdr" and (not kind or kind == KIND_MOCK):
+        raise ConfigurationError(
+            "DISPOSITION_MODE=live_xdr forbids DISPOSITION_ADAPTER_KIND=mock",
+            error_code="configuration_error",
+            details={
+                "disposition_mode": settings.disposition_mode,
+                "disposition_adapter_kind": settings.disposition_adapter_kind,
+            },
+        )
+    return kind or KIND_MOCK
 
 
 def disposition_provider_name(settings: Settings) -> str:
-    """Provider name for OpenHarmony probe disposition execution."""
+    """Job provider name for XDR-managed execution. Mock path stays mock_xdr."""
     kind = disposition_kind(settings)
-    if kind in {KIND_OHOS_PROBE, KIND_MOCK}:
-        return OHOS_PROBE_PROVIDER
+    if kind == KIND_MOCK:
+        return MOCK_XDR_PROVIDER
     if kind == KIND_HTTP:
         return HTTP_PROVIDER
     raise ConfigurationError(
         f"unknown DISPOSITION_ADAPTER_KIND={settings.disposition_adapter_kind!r}",
         error_code="configuration_error",
         details={"disposition_adapter_kind": settings.disposition_adapter_kind},
+    )
+
+
+def _reject_unregistered_disposition_mode(settings: Settings) -> None:
+    mode = _normalize(settings.disposition_mode)
+    if mode == "live":
+        raise ConfigurationError(
+            "DISPOSITION_MODE=live is unregistered; use live_xdr",
+            error_code="configuration_error",
+            details={"disposition_mode": settings.disposition_mode},
+        )
+
+
+def _build_mock_disposition(settings: Settings) -> MockXDRDispositionAdapter:
+    base_url = (settings.disposition_base_url or "http://mock-xdr").strip()
+    return MockXDRDispositionAdapter(
+        base_url=base_url,
+        read_token=MOCK_XDR_DEFAULT_READ_TOKEN,
+        write_token=MOCK_XDR_DEFAULT_WRITE_TOKEN,
     )
 
 
@@ -75,12 +102,13 @@ async def observe_disposition_verification(
     tool_name: str,
     params: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """OpenHarmony probe verifies actions via COMMAND_RECEIPT readbackVerified."""
+    """Mock and HTTP disposition do not expose a separate vendor observation hook."""
     return None
 
 
 def build_disposition_adapter_registry(settings: Settings) -> DispositionAdapterRegistry:
-    """Register the OpenHarmony probe DispositionAdapter."""
+    """Register exactly one KIND. Production API and Celery must share this."""
+    _reject_unregistered_disposition_mode(settings)
     kind = disposition_kind(settings)
     if kind not in SUPPORTED_DISPOSITION_KINDS:
         raise ConfigurationError(
@@ -92,29 +120,34 @@ def build_disposition_adapter_registry(settings: Settings) -> DispositionAdapter
             },
         )
     registry = DispositionAdapterRegistry()
-    if kind == KIND_HTTP:
-        http_adapter = _build_http_disposition(settings)
-        registry.register(HTTP_PROVIDER, http_adapter)
+    if kind == KIND_MOCK:
+        registry.register(MOCK_XDR_PROVIDER, _build_mock_disposition(settings))
         return registry
-    probe_adapter = OhosProbeDispositionAdapter(server=get_probe_server())
-    registry.register(OHOS_PROBE_PROVIDER, probe_adapter)
+    registry.register(HTTP_PROVIDER, _build_http_disposition(settings))
     return registry
 
 
 def build_source_adapter(settings: Settings) -> BaseSourceAdapter:
-    """Build the OpenHarmony probe SourceAdapter."""
+    """Build the ingest SourceAdapter for SOURCE_MODE."""
     source_mode = _normalize(settings.source_mode)
-    if source_mode and source_mode not in _SUPPORTED_SOURCE_MODES:
-        raise ConfigurationError(
-            f"unsupported SOURCE_MODE={settings.source_mode!r}",
-            error_code="configuration_error",
-            details={"source_mode": settings.source_mode},
+    if is_mock_source_mode(source_mode) or source_mode in {MOCK_XDR_PROVIDER, "mock", ""}:
+        base_url = (settings.disposition_base_url or "http://mock-xdr:8100").strip()
+        return MockXDRSourceAdapter(
+            base_url=base_url,
+            read_token=MOCK_XDR_DEFAULT_READ_TOKEN,
+            write_token=MOCK_XDR_DEFAULT_WRITE_TOKEN,
+            max_retries=0,
         )
-    return OhosProbeSourceAdapter(server=get_probe_server())
+    raise ConfigurationError(
+        f"unsupported SOURCE_MODE={settings.source_mode!r}",
+        error_code="configuration_error",
+        details={"source_mode": settings.source_mode},
+    )
 
 
 def source_mode_is_supported(settings: Settings) -> bool:
-    return _normalize(settings.source_mode) in _SUPPORTED_SOURCE_MODES
+    mode = _normalize(settings.source_mode)
+    return mode in _SUPPORTED_SOURCE_MODES or is_mock_source_mode(mode)
 
 
 def _capability_map(
@@ -133,7 +166,7 @@ def _capability_map(
 
 
 def source_adapter_component(settings: Settings) -> dict[str, Any]:
-    """Health component for the OpenHarmony Probe SourceAdapter."""
+    """Health component for the SourceAdapter."""
     mode = settings.source_mode
     if source_mode_is_supported(settings):
         return {
@@ -159,10 +192,13 @@ def source_adapter_component(settings: Settings) -> dict[str, Any]:
 
 
 def disposition_adapter_component(settings: Settings) -> dict[str, Any]:
-    """Health component for the OpenHarmony Probe DispositionAdapter."""
+    """Health component for the DispositionAdapter."""
     mode = settings.disposition_mode
     kind = disposition_kind(settings)
-    if kind in {KIND_OHOS_PROBE, KIND_MOCK}:
+    mock_ready = kind == KIND_MOCK and (
+        is_mock_disposition_mode(mode) or _normalize(mode) in {"mock", "mock_xdr"}
+    )
+    if mock_ready or kind == KIND_HTTP:
         return {
             "status": "ok",
             "mode": mode,
@@ -189,9 +225,8 @@ __all__ = [
     "HTTP_PROVIDER",
     "KIND_HTTP",
     "KIND_MOCK",
-    "KIND_OHOS_PROBE",
     "MOCK_TOOL_PROVIDER",
-    "OHOS_PROBE_PROVIDER",
+    "MOCK_XDR_PROVIDER",
     "SUPPORTED_DISPOSITION_KINDS",
     "build_disposition_adapter_registry",
     "build_source_adapter",

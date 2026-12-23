@@ -180,13 +180,12 @@ export const EVENT_TYPE_OPTIONS: {
   label: string;
   value: import("../../types/event").EventType;
 }[] = [
-  { label: "A1_PROCESS (进程行为)", value: "A1_PROCESS" },
-  { label: "A2_FILE (文件篡改)", value: "A2_FILE" },
-  { label: "A3_NETWORK (网络外联)", value: "A3_NETWORK" },
-  { label: "A4_MEM_INJECT (内存注入)", value: "A4_MEM_INJECT" },
-  { label: "A5_PERSISTENCE (持久化驻留)", value: "A5_PERSISTENCE" },
-  { label: "A7_BASELINE (安全基线)", value: "A7_BASELINE" },
-  { label: "A8_HAP_PERM (敏感权限)", value: "A8_HAP_PERM" },
-  { label: "A9_SYS_LOG (系统安全日志)", value: "A9_SYS_LOG" },
-  { label: "B1_DSOFTBUS (分布式软总线)", value: "B1_DSOFTBUS" },
+  { label: "账号异常", value: "account_anomaly" },
+  { label: "主机入侵", value: "host_compromise" },
+  { label: "数据外泄", value: "data_exfiltration" },
+  { label: "内部威胁", value: "insider_threat" },
+  { label: "恶意进程", value: "malicious_process" },
+  { label: "可疑域名", value: "suspicious_domain" },
+  { label: "横向移动", value: "lateral_movement" },
+  { label: "其他", value: "other" },
 ];

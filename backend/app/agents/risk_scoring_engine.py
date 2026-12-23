@@ -41,9 +41,25 @@ FACTOR_WEIGHTS: dict[str, float] = {
     "threat_intel": 0.10,
 }
 
-# Case-type curves: same six factors, different emphasis across OpenHarmony probe categories.
+# Case-type curves: same six factors, different emphasis.
 _FACTOR_WEIGHTS_BY_EVENT_TYPE: dict[EventType, dict[str, float]] = {
-    EventType.A1_PROCESS: {
+    EventType.DATA_EXFILTRATION: {
+        "asset_impact": 0.15,
+        "behavior_anomaly": 0.18,
+        "evidence_confidence": 0.15,
+        "attack_stage": 0.20,
+        "data_sensitivity": 0.22,
+        "threat_intel": 0.10,
+    },
+    EventType.INSIDER_THREAT: {
+        "asset_impact": 0.15,
+        "behavior_anomaly": 0.18,
+        "evidence_confidence": 0.15,
+        "attack_stage": 0.18,
+        "data_sensitivity": 0.24,
+        "threat_intel": 0.10,
+    },
+    EventType.MALICIOUS_PROCESS: {
         "asset_impact": 0.18,
         "behavior_anomaly": 0.28,
         "evidence_confidence": 0.16,
@@ -51,67 +67,35 @@ _FACTOR_WEIGHTS_BY_EVENT_TYPE: dict[EventType, dict[str, float]] = {
         "data_sensitivity": 0.08,
         "threat_intel": 0.12,
     },
-    EventType.A2_FILE: {
-        "asset_impact": 0.18,
-        "behavior_anomaly": 0.22,
-        "evidence_confidence": 0.16,
-        "attack_stage": 0.16,
-        "data_sensitivity": 0.16,
-        "threat_intel": 0.12,
-    },
-    EventType.A3_NETWORK: {
-        "asset_impact": 0.15,
-        "behavior_anomaly": 0.18,
-        "evidence_confidence": 0.15,
-        "attack_stage": 0.20,
-        "data_sensitivity": 0.12,
-        "threat_intel": 0.20,
-    },
-    EventType.A4_MEM_INJECT: {
-        "asset_impact": 0.20,
-        "behavior_anomaly": 0.30,
-        "evidence_confidence": 0.16,
-        "attack_stage": 0.20,
-        "data_sensitivity": 0.06,
-        "threat_intel": 0.08,
-    },
-    EventType.A5_PERSISTENCE: {
-        "asset_impact": 0.20,
-        "behavior_anomaly": 0.24,
-        "evidence_confidence": 0.16,
-        "attack_stage": 0.18,
-        "data_sensitivity": 0.10,
-        "threat_intel": 0.12,
-    },
-    EventType.A7_BASELINE: {
-        "asset_impact": 0.26,
-        "behavior_anomaly": 0.22,
-        "evidence_confidence": 0.20,
+    EventType.ACCOUNT_ANOMALY: {
+        "asset_impact": 0.22,
+        "behavior_anomaly": 0.26,
+        "evidence_confidence": 0.22,
         "attack_stage": 0.12,
-        "data_sensitivity": 0.10,
+        "data_sensitivity": 0.08,
         "threat_intel": 0.10,
     },
-    EventType.A8_HAP_PERM: {
+    EventType.SUSPICIOUS_DOMAIN: {
         "asset_impact": 0.18,
-        "behavior_anomaly": 0.24,
+        "behavior_anomaly": 0.18,
         "evidence_confidence": 0.16,
         "attack_stage": 0.16,
-        "data_sensitivity": 0.18,
-        "threat_intel": 0.08,
+        "data_sensitivity": 0.08,
+        "threat_intel": 0.24,
     },
-    EventType.A9_SYS_LOG: {
-        "asset_impact": 0.22,
-        "behavior_anomaly": 0.22,
-        "evidence_confidence": 0.20,
-        "attack_stage": 0.14,
-        "data_sensitivity": 0.10,
-        "threat_intel": 0.12,
-    },
-    EventType.B1_DSOFTBUS: {
+    EventType.LATERAL_MOVEMENT: {
         "asset_impact": 0.22,
         "behavior_anomaly": 0.20,
         "evidence_confidence": 0.16,
         "attack_stage": 0.22,
+        "data_sensitivity": 0.08,
+        "threat_intel": 0.12,
+    },
+    EventType.HOST_COMPROMISE: {
+        "asset_impact": 0.24,
+        "behavior_anomaly": 0.22,
+        "evidence_confidence": 0.16,
+        "attack_stage": 0.18,
         "data_sensitivity": 0.08,
         "threat_intel": 0.12,
     },
@@ -184,9 +168,6 @@ _ANOMALY_KEYWORDS: tuple[tuple[str, float], ...] = (
     ("rdp", 30.0),
     ("unknown", 10.0),
     ("process_create", 10.0),
-    ("chain_tmp_exec", 70.0),
-    ("chain_exec_connect", 70.0),
-    ("ioc_matched", 70.0),
 )
 
 
@@ -238,26 +219,7 @@ def extract_source_baseline(
                 baseline = None
 
     source_severity = _parse_severity(source_snapshot.get("severity"))
-    if isinstance(normalized, dict):
-        probe_severity = _parse_severity(normalized.get("probe_severity"))
-        if probe_severity is not None and (
-            source_severity is None or _severity_rank(probe_severity) > _severity_rank(source_severity)
-        ):
-            source_severity = probe_severity
     return baseline, source_severity
-
-
-def probe_chain_or_ioc(source_snapshot: dict[str, Any] | None) -> bool:
-    """True when the frozen snapshot carries a behavior chain or an IOC hit."""
-    if not isinstance(source_snapshot, dict):
-        return False
-    normalized = source_snapshot.get("normalized")
-    if not isinstance(normalized, dict):
-        return False
-    if normalized.get("ioc_matched") is True:
-        return True
-    chain = normalized.get("chain_rule_id")
-    return isinstance(chain, str) and bool(chain.strip())
 
 
 def source_scale_unnormalized(
@@ -480,32 +442,13 @@ def apply_evidence_limited_adjustments(
     )
     evidence_limited = is_evidence_limited(evidence_output)
     high_source = _source_eligible_for_severity_floor(source_severity)
-    chain_or_ioc = probe_chain_or_ioc(source_snapshot)
-    if not evidence_limited and not chain_or_ioc and not high_source:
+    if not evidence_limited:
         return EvidenceLimitedAdjustment(
             risk_score=risk_score,
             severity=severity_from_score(risk_score),
             confidence=confidence,
             evidence_limited=False,
             severity_floor_applied=False,
-            source_risk_baseline=source_baseline,
-            source_scale_unnormalized=scale_unnormalized,
-            high_source_evidence_limited=False,
-            confidence_cap_version=None,
-        )
-    if not evidence_limited:
-        adjusted_score, adjusted_severity, floor_applied = apply_severity_floor(
-            risk_score=risk_score,
-            severity=severity_from_score(risk_score),
-            source_severity=source_severity if high_source else Severity.HIGH,
-            evidence_limited=True,
-        )
-        return EvidenceLimitedAdjustment(
-            risk_score=adjusted_score,
-            severity=adjusted_severity,
-            confidence=confidence,
-            evidence_limited=False,
-            severity_floor_applied=floor_applied,
             source_risk_baseline=source_baseline,
             source_scale_unnormalized=scale_unnormalized,
             high_source_evidence_limited=False,

@@ -46,7 +46,7 @@ def upgrade() -> None:
                     op.execute(f"DROP INDEX CONCURRENTLY {name}")
             op.execute(
                 f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON source_object ({keys}) "
-                "WHERE source_kind = 'alert' AND source_product IN ('ohos_edr_probe', 'ohos_probe')"
+                "WHERE source_kind = 'alert' AND source_product IN ('mock_xdr', 'mock_xdr')"
             )
 
 

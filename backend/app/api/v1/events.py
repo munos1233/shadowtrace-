@@ -411,12 +411,6 @@ async def _load_side_effect_convergence_fields(
     }
 
 
-def _is_probe_event(event: Any) -> bool:
-    return getattr(getattr(event, "creation_source_ref", None), "source_product", None) in (
-        "ohos_edr_probe", "ohos_probe",
-    )
-
-
 async def _side_effect_fields_for_event(event: Any) -> SideEffectConvergenceResponseFields:
     """Load side-effect counts for GET/detail (degrade sentinel on failure)."""
     try:
@@ -424,7 +418,7 @@ async def _side_effect_fields_for_event(event: Any) -> SideEffectConvergenceResp
             event.event_id,
             event_status=event.status,
             disposition_policy=event.disposition_policy,
-            skip_vendor_terminal=_is_probe_event(event),
+            skip_vendor_terminal=False,
         )
     except Exception:
         logger.warning(
@@ -450,7 +444,7 @@ async def _side_effect_fields_for_close_response(
             event.event_id,
             event_status=event.status,
             disposition_policy=event.disposition_policy,
-            skip_vendor_terminal=_is_probe_event(event),
+            skip_vendor_terminal=False,
         )
     except Exception:
         logger.warning(
@@ -492,7 +486,7 @@ async def _validate_side_effect_convergence_gate(
             event_id,
             current_revision=current_revision,
             disposition_policy=DispositionPolicy.REQUIRED,
-            skip_vendor_terminal=_is_probe_event(event),
+            skip_vendor_terminal=False,
         )
     violation = check_gate_applicable_side_effect_convergence(summary)
     if violation is not None:
@@ -534,7 +528,7 @@ async def _validate_writeback_gate(
     ``writeback_pending`` / ``writeback_failed`` / ``writeback_conflict`` apply
     to the shared writeback predicate, not to outboxes still blocking convergence.
     """
-    if event.disposition_policy != DispositionPolicy.REQUIRED or _is_probe_event(event):
+    if event.disposition_policy != DispositionPolicy.REQUIRED:
         return
 
     from app.api.v1.deps import _get_session_factory
@@ -651,10 +645,8 @@ async def _list_writeback_envelopes(
 
 
 def _board_scope(principal: Principal) -> board.Scope:
-    from app.core.probe_access import probe_access_policy
-
-    policy = probe_access_policy()
-    return (policy.tenant_id, policy.grants_for(principal).read) if policy else None
+    _ = principal
+    return None
 
 
 @router.get("/events", response_model=s.EventListResponse)
@@ -673,8 +665,6 @@ async def list_events(
     sort_order: Literal["asc", "desc"] | None = None,
     event_service: EventService = Depends(get_event_service),
 ) -> s.EventListResponse:
-    scope = _board_scope(principal)
-    scoped = {"probe_scope": scope} if scope is not None else {}
     result = await event_service.list_events(
         status=status,
         severity=severity,
@@ -687,7 +677,6 @@ async def list_events(
         page_size=page_size,
         sort_by=sort_by,
         sort_order=sort_order,
-        **scoped,
     )
     from app.services.risk_verdict_projection import risk_observability_from_snapshot
 
@@ -752,7 +741,7 @@ async def list_events(
 
 
 @router.get("/events/raw-sources", response_model=board.RawSourcePage)
-async def list_raw_probe_sources(
+async def list_raw_sources(
     principal: ReadPrincipal,
     filters: Annotated[board.BoardFilters, Query()],
     event_service: EventService = Depends(get_event_service),
@@ -931,49 +920,12 @@ async def get_event(
             )
 
     side_effect_fields = await _side_effect_fields_for_event(event)
-    probe_execution = None
-    probe_scheduling = []
-    context_incidents, context_limited = [], False
-    probe_grade = None
-    if event.creation_source_ref and event.creation_source_ref.source_product in ("ohos_edr_probe", "ohos_probe"):
-        from app.api.v1.connectors import _probe_receipt_views
-        from app.services.probe_grade import grade_for_event
-
-        from app.api.v1 import incidents
-        from app.services import probe_delivery_health, probe_mapping_context
-
-        ref = event.creation_source_ref
-        scope = incidents._scope(principal)
-        if scope and (tenant_id != scope[0] or ref.connector_id not in scope[1]):
-            raise EventNotFoundError("事件不存在")
-        factory = _try_get_session_factory()
-        probe_grade = await grade_for_event(factory, event_id, ref, event.severity.value)
-        if factory:
-            # 同一已提交快照读取 ready、命令号和回执，避免领取瞬间同时显示两个阶段或都消失。
-            async with factory() as db:
-                await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-                probe_scheduling = await probe_delivery_health.waiting(
-                    db, get_settings(), event_id, ref.connector_id, tenant_id
-                )
-                probe_execution = await _probe_receipt_views(
-                    ref.connector_id, event_id=event_id, principal=principal, session_db=db,
-                )
-                if (principal.has_any_role([ROLE_ANALYST, ROLE_APPROVER]) and tenant_id == principal.tenant_id
-                        and getattr(event.event_type, "value", event.event_type) == "A4_MEM_INJECT"):
-                    context_incidents, context_limited = await probe_mapping_context.for_alert(db, ref, event_id)
-        else:
-            probe_execution = await _probe_receipt_views(ref.connector_id, event_id=event_id, principal=principal)
-        incidents._check_scope(principal, scope)
     return s.EventDetailResponse(
         event=event,
         writeback_required=required,
         writeback_readiness=readiness,
         writeback_overall_status=wb_status,
         pending_writeback_count=pending_count,
-        probe_execution=probe_execution,
-        probe_scheduling=probe_scheduling,
-        context_incidents=context_incidents, context_limited=context_limited,
-        probe_grade=probe_grade,
         detection_context_snapshot=detection_context_summary,
         detection_context_projection_error=detection_context_projection_error,
         background_side_effects_pending=side_effect_fields["background_side_effects_pending"],
@@ -995,8 +947,7 @@ def _guidance_fields(event: Any, settings: Any) -> dict[str, Any]:
         "analysis_only_complete": guidance.analysis_only_complete,
         "execution_substate": guidance.execution_substate,
         "response_phase_state": guidance.response_phase_state,
-        "next_recommended_action": ("close" if _is_probe_event(event) and event.status is EventStatus.REPORTING
-                                    else guidance.next_recommended_action),
+        "next_recommended_action": guidance.next_recommended_action,
         "full_loop_available": guidance.full_loop_available,
         "phase_message": guidance.phase_message,
     }
@@ -1610,9 +1561,6 @@ async def close_event(
     event = await event_service.get_event(event_id)
     if event is None:
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
-    if _is_probe_event(event) and not (body.reason or "").strip():
-        raise ValidationError("探针事件结案需填写人工确认原因")
-
     current_status = event.status
 
     # Admin force_close bypass.
@@ -2585,11 +2533,6 @@ async def select_disposition_source(
     principal: Annotated[Principal, require_roles(ROLE_DISPOSITION_OPERATOR)],
     disposition_source_service: Annotated[Any, Depends(get_disposition_source_service)],
 ) -> s.DispositionSourceSelectResponse:
-    from app.core.probe_access import probe_access_policy
-    if probe_access_policy() is not None:
-        # 当前配置只接受摄取时绑定的探针来源，防止向事件绑定另一设备的原始记录。
-        from fastapi import HTTPException
-        raise HTTPException(403, "探针事件使用原始设备来源")
     result = await disposition_source_service.select_disposition_source(
         event_id,
         source_record_id=body.source_record_id,

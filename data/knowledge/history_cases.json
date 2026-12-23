@@ -98,7 +98,7 @@
   {
     "case_id": "case-10000009",
     "event_id": null,
-    "event_type": "A1_PROCESS",
+    "event_type": "malicious_process",
     "case_label": "true_positive",
     "summary": "Web 服务器被上传 ASPX WebShell 并通过 PowerShell 执行 Mimikatz 转储凭据",
     "key_entities": "host=WEB-PROD-03; process=mimikatz.exe; parent_process=w3wp.exe; malicious_file=shell.aspx; account=NT AUTHORITY\\SYSTEM",
@@ -110,7 +110,7 @@
   {
     "case_id": "case-10000010",
     "event_id": null,
-    "event_type": "A1_PROCESS",
+    "event_type": "malicious_process",
     "case_label": "uncertain",
     "summary": "终端检测到可疑进程注入行为但无法确认恶意意图：合法远程管理工具被用于 DLL 注入",
     "key_entities": "host=SRV-MGMT-07; process=remote_admin_tool.exe; injected_dll=unknown.dll; technique=process_injection; account=admin_john",
@@ -266,7 +266,7 @@
     {
       "case_id": "case-10000023",
       "event_id": null,
-      "event_type": "A1_PROCESS",
+      "event_type": "malicious_process",
       "case_label": "true_positive",
       "summary": "开发机 DEV-WKS-012 上出现 ransomware_stage.exe，不是批准编译工具；结案 ADD_APP_RUNNING_CONTROL_RULE 限制该应用运行",
       "key_entities": "account=dev-user-012; host=DEV-WKS-012; process=ransomware_stage.exe; action=ADD_APP_RUNNING_CONTROL_RULE",

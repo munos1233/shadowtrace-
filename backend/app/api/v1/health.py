@@ -141,12 +141,8 @@ async def live() -> dict[str, str]:
 @router.get("/ready")
 @router.get("/health")
 async def ready(settings: Annotated[Settings, Depends(get_settings)], response: Response) -> dict[str, str]:
-    from app.adapters.ohos_probe.server import get_ohos_probe_server
-
-    listener = get_ohos_probe_server()
     ok = (await check_postgres(settings.database_url) == "ok"
-          and await check_redis(settings.redis_url) == "ok"
-          and (not settings.ohos_probe_enabled or listener.is_running))
+          and await check_redis(settings.redis_url) == "ok")
     response.status_code = 200 if ok else 503
     return {"status": "ok" if ok else "unavailable"}
 
@@ -173,68 +169,9 @@ async def health(
         disposition_adapter_component,
         source_adapter_component,
     )
-    from app.adapters.ohos_probe.server import get_ohos_probe_server
 
     source_adapter = source_adapter_component(settings)
     disposition_adapter = disposition_adapter_component(settings)
-    probe_server = get_ohos_probe_server(
-        host=settings.ohos_probe_bind_host,
-        port=settings.ohos_probe_bind_port,
-    )
-    if not settings.ohos_probe_enabled:
-        probe_listener = {"status": "disabled"}
-    elif probe_server.bind_error:
-        probe_listener = {
-            "status": "error",
-            "detail": probe_server.bind_error,
-            "host": probe_server.host,
-            "port": probe_server.port,
-        }
-    elif probe_server.is_running:
-        probe_listener = {
-            "status": "ok",
-            "host": probe_server.host,
-            "port": probe_server.bound_port,
-        }
-    else:
-        probe_listener = {"status": "not_started"}
-    if settings.ohos_probe_enabled:
-        from app.core.probe_access import probe_access_policy
-
-        policy = probe_access_policy()
-        probe_listener["disposition_failures"] = [
-            failure for failure in probe_server.session_manager.disposition_failures()
-            if policy is None or failure["device_id"] in policy.devices
-        ]
-        probe_listener["devices"] = [
-            {
-                "device_id": session.device_id,
-                "connected": session.connected,
-                "last_command_id": str(session.disposition_json.get("lastCommandId") or ""),
-                "last_command_status": session.command_status,
-                "last_all_succeeded": session.disposition_json.get("lastAllSucceeded")
-                if session.command_status in ("succeeded", "failed") else None,
-                "uptime_sec": session.uptime_sec,
-                "desired": session.disposition_json.get("desired")
-                if isinstance(session.disposition_json.get("desired"), list)
-                else [],
-            }
-            for session in probe_server.session_manager.list_sessions()
-            if policy is None or session.device_id in policy.devices
-        ]
-        from app.db.session import get_session_factory
-        from app.services import probe_delivery_health
-        from app.ingestion import trusted_audit
-
-        try:
-            async with get_session_factory()() as db:
-                probe_listener["outbox"] = await probe_delivery_health.health(db, settings, policy)
-                probe_listener["trusted_audit"] = await trusted_audit.source_health(db, policy)
-        except Exception:
-            logger.warning("探针调度或受信源诊断不可用", exc_info=True)
-            probe_listener.setdefault("outbox", {"status": "unavailable"})
-            probe_listener.setdefault("trusted_audit", {"status": "unavailable"})
-    probe_listener_failed = probe_listener["status"] in {"error", "not_started"}
     tool_provider = _component_summary(
         status="ok" if settings.tool_mode == "mock" else "degraded",
         mode=settings.tool_mode,
@@ -302,8 +239,6 @@ async def health(
     overall = "ok"
     if not hard_deps_ok or not embedding_ok:
         overall = "degraded"
-    elif probe_listener_failed or probe_listener.get("outbox", {}).get("status", "ok") != "ok":
-        overall = "degraded"
     elif not loaded_ok:
         overall = "degraded"
     elif playbook_required and not playbook_ok:
@@ -333,7 +268,6 @@ async def health(
     if (
         not hard_deps_ok
         or not embedding_ok
-        or probe_listener_failed
         or (llm_required and not llm_ok)
         or (playbook_required and not playbook_ok)
         or (baseline_required and not baseline_ok)
@@ -354,7 +288,6 @@ async def health(
         "change_window_baseline": change_window_baseline,
         "llm": llm_provider,
         "celery": celery_health,
-        "probe_listener": probe_listener,
         "source_adapter": source_adapter,
         "disposition_adapter": disposition_adapter,
         "tool_provider": tool_provider,

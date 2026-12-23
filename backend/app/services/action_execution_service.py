@@ -756,19 +756,10 @@ class ActionExecutionService:
                         details={"action_id": action_id},
                     )
                 action = _action_from_row(row)
-                from app.adapters.ohos_probe.approval_scope import latest_approval
-                from app.core.probe_access import PROBE_PRODUCTS, probe_action_digest, probe_dispatch_allowed
+                from app.services.approval_engine import _latest_approval
 
-                approval = await latest_approval(session, row)
+                approval = await _latest_approval(session, row)
                 approval_detail = approval.detail if approval and approval.decided_at else None
-                source = action.disposition_source_ref
-                if source and source.source_product in PROBE_PRODUCTS and (
-                    not approval_detail or not await probe_dispatch_allowed(
-                        session, row.event_id, action_id, row.plan_revision, source.connector_id,
-                        row.disposition_source_ref, action_digest=probe_action_digest(row),
-                        approval_id=approval.approval_id)
-                ):
-                    raise ValidationError("probe approval no longer valid", details={"action_id":action_id})
                 validate_approval_binding(action, approval_detail)
                 if action.status is not ActionStatus.APPROVED:
                     raise InvalidStateTransitionError(

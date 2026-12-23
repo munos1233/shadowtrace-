@@ -40,7 +40,6 @@ frontend/playwright-report/
 
 # Local / temp
 tmp/
-data/ohos_probe_state.json
 .worktrees/
 artifacts/sangfor-first-contact/
 *.local

@@ -255,7 +255,7 @@ def _evidence_for(case: dict[str, Any], *, include_extra: bool) -> EvidenceOutpu
 
 def _triage() -> TriageResult:
     return TriageResult(
-        event_type=EventType.A1_PROCESS,
+        event_type=EventType.malicious_process,
         severity=Severity.MEDIUM,
         need_investigation=True,
         entities=EntitySet(

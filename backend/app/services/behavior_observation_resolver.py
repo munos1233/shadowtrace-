@@ -85,10 +85,6 @@ def _optional_float(value: Any) -> float | None:
 def _extract_entity_refs(
     normalized: dict[str, Any], *, source_product: str = ""
 ) -> list[BehaviorEntityRef]:
-    if source_product in {"ohos_edr_probe", "ohos_probe"}:
-        from app.ingestion.probe_telemetry import probe_entity_refs
-
-        return probe_entity_refs(normalized)
     refs: list[BehaviorEntityRef] = []
     seen: set[tuple[str, str, str | None]] = set()
 
@@ -314,18 +310,6 @@ def build_behavior_observation(
         raise ValidationError("connector source objects cannot produce behavior observations")
 
     normalized = dict(row.normalized or {})
-    if row.source_product in {"ohos_edr_probe", "ohos_probe"} and not (
-        normalized.get("action") or normalized.get("event_action")
-    ):
-        # 历史快照按当前词表投影副本，不改来源、原始报文、旧告警或其审批状态。
-        from app.ingestion.probe_telemetry import PROBE_EVENT_NAMES, apply_probe_semantics
-
-        if str(normalized.get("source_event_name") or "") in PROBE_EVENT_NAMES:
-            apply_probe_semantics(normalized)
-    if row.source_product in {"ohos_edr_probe", "ohos_probe"}:
-        # 仅清洗已映射的行为，动作缺失仍走原有失败与回填流程。
-        if normalized.get("action") or normalized.get("event_action"):
-            normalized = parameter_view.safe_fields(normalized)
     audit_product = row.source_product in {"account_audit", "business_audit", "upload_audit"}
     if audit_product:
         from app.ingestion.audit_sources import project_audit_source
@@ -365,18 +349,6 @@ def build_behavior_observation(
         action = None
     if not isinstance(category, str) or not category.strip():
         category = None
-    if row.source_product in {"ohos_edr_probe", "ohos_probe"} and not (
-        isinstance(action, str) and action.strip()
-    ):
-        raise ValidationError(
-            "empty_probe_action",
-            details={
-                "reason": "empty_probe_action",
-                "source_event_name": str(normalized.get("source_event_name") or ""),
-                "source_revision": int(row.current_state_version),
-                "source_schema": str(getattr(row, "schema_version", "")),
-            },
-        )
     detection_score = _optional_float(normalized.get("detection_score"))
     if detection_score is None and normalized.get("risk_score") is not None:
         # Explicitly ignore risk_score for detection semantics.
@@ -389,10 +361,6 @@ def build_behavior_observation(
         scope_binding_unverified=scope_binding_unverified,
     )
     # 新增事实只保留投影后的业务字段和来源证据。参数值还可能出现在旧聚合键中。
-    if row.source_product in {"ohos_edr_probe", "ohos_probe"} and normalized.get("semantic_confidence"):
-        from app.ingestion.probe_telemetry import compact_report
-
-        compact_report(normalized)
     attributes = _sanitize_attributes(normalized)
     body = {
         "observation_id": observation_id,

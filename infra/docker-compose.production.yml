@@ -1,10 +1,10 @@
-name: ohos-probe-soc
+name: shadowtrace-core
 
 x-soc-environment: &soc-environment
   APP_ENV: production
-  SOURCE_MODE: ohos_probe
-  DISPOSITION_MODE: ohos_probe
-  DISPOSITION_ADAPTER_KIND: ohos_probe
+  SOURCE_MODE: mock_xdr
+  DISPOSITION_MODE: mock_xdr
+  DISPOSITION_ADAPTER_KIND: mock
   TOOL_MODE: live
   TASK_MODE: celery
   SIMULATION_ENABLED: "false"
@@ -18,13 +18,12 @@ x-soc-environment: &soc-environment
   DATABASE_URL: ${SOC_DATABASE_URL:?Set SOC_DATABASE_URL}
   REDIS_URL: redis://redis:6379/0
   CELERY_BROKER_URL: redis://redis:6379/0
-  OHOS_PROBE_ACCESS_POLICY: /run/probe/access.json
   NEO4J_ENABLED: "false"
   SEED_PLAYBOOK_RELEASE: "false"
   SKIP_DB_MIGRATE: "true"
 
 x-soc-service: &soc-service
-  image: ohos-probe-soc-backend:${SOC_IMAGE_TAG:-local}
+  image: shadowtrace-core-backend:${SOC_IMAGE_TAG:-local}
   build:
     context: ..
     dockerfile: backend/Dockerfile
@@ -33,7 +32,6 @@ x-soc-service: &soc-service
   environment: *soc-environment
   networks: [data]
   volumes:
-    - ${SOC_ACCESS_POLICY:?Set SOC_ACCESS_POLICY}:/run/probe/access.json:ro
   restart: unless-stopped
 
 services:
@@ -78,26 +76,10 @@ services:
     <<: *soc-service
     environment:
       <<: *soc-environment
-      OHOS_PROBE_ENABLED: "true"
-      OHOS_PROBE_BIND_HOST: 0.0.0.0
-      OHOS_PROBE_BIND_PORT: "9527"
-      OHOS_PROBE_TLS_MODE: ${SOC_TLS_MODE:-tls}
-      OHOS_PROBE_TLS_CERT: /run/probe/tls/server.pem
-      OHOS_PROBE_TLS_KEY: /run/probe/tls/server.key
-      OHOS_PROBE_TLS_CLIENT_CA: ${SOC_TLS_CLIENT_CA:-}
-      OHOS_PROBE_TOKEN: ${SOC_PROBE_TOKEN:?Set SOC_PROBE_TOKEN}
-      OHOS_PROBE_DEVICE_REGISTRY: /run/probe/devices.json
-      OHOS_PROBE_DEVICES: ""
-      OHOS_PROBE_STATE_PATH: /app/data/probe-state/sessions.json
     command: ["python", "-m", "uvicorn", "app.main:socket_app", "--host", "0.0.0.0",
               "--port", "8000", "--workers", "1", "--no-proxy-headers"]
     volumes:
-      - ${SOC_ACCESS_POLICY:?Set SOC_ACCESS_POLICY}:/run/probe/access.json:ro
-      - ${SOC_DEVICE_REGISTRY:?Set SOC_DEVICE_REGISTRY}:/run/probe/devices.json:ro
-      - ${SOC_TLS_DIRECTORY:?Set SOC_TLS_DIRECTORY}:/run/probe/tls:ro
-      - probe_state:/app/data/probe-state
     ports:
-      - "${SOC_PROBE_BIND:?Set SOC_PROBE_BIND}:${SOC_PROBE_PORT:-9527}:9527"
     networks: [data, proxy]
     depends_on:
       migrate:
@@ -128,7 +110,7 @@ services:
         condition: service_started
 
   frontend:
-    image: ohos-probe-soc-frontend:${SOC_IMAGE_TAG:-local}
+    image: shadowtrace-core-frontend:${SOC_IMAGE_TAG:-local}
     build:
       context: ../frontend
       args:

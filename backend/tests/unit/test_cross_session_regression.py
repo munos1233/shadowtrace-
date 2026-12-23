@@ -20,11 +20,8 @@ from app.services import correlation_worker as worker
 from app.services import cross_context
 from app.services import cross_domain_case as cross
 from app.services.sequence_shadow_follow import catch_up_sequence_shadow
-from tests.unit import test_p1_3_sequence_shadow as sh
-from tests.unit import test_p2_cross_domain as domain
-
-shadow_db = sh.shadow_db
-audit_db = domain.audit_db
+from tests.unit import core_db_fixtures as sh
+from tests.unit.core_db_fixtures import audit_db, shadow_db
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -328,13 +325,13 @@ async def test_late_window_survives_other_user_watermark(shadow_db):
 def test_read_metrics_cannot_supply_transfer_evidence():
     from app.ingestion.audit_sources import project_audit_source
 
-    _, product, fields = domain._upload(1)
+    _, product, fields = sh._upload(1)
     fields.pop("upload_bytes")
     fields["read_count"] = 8
     assert "action" not in project_audit_source(product, fields)
     assert project_audit_source(product, {**fields, "upload_bytes": 16})["action"] == "egress"
     assert project_audit_source(product, {**fields, "object_count": 1})["action"] == "egress_review"
-    _, product, signed = domain._upload(1)
+    _, product, signed = sh._upload(1)
     signed.pop("upload_bytes")
     signed["audit_issuer"] = "test"
     report = project_audit_source(product, signed, verified=True)

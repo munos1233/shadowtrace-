@@ -14,9 +14,8 @@ from sqlalchemy.orm import defer
 
 from app.api.v1.deps import _get_session_factory
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
-from app.core.probe_access import PROBE_PRODUCTS, probe_access_policy
 from app.db import models as orm
-from app.services import cross_context, cross_domain_case, pending_activity
+from app.services import cross_context, cross_domain_case
 from app.services import incident_work as work
 from app.services.incident_model_review import case_version
 from app.services.incident_publication import current_evidence
@@ -111,28 +110,15 @@ def _cross_risk_fields(row: orm.CrossDomainIncident) -> dict[str, Any]:
 
 
 def _scope(principal: Principal) -> tuple[str, frozenset[str]] | None:
-    try:
-        policy = probe_access_policy()
-    except (OSError, ValueError) as exc:
-        raise HTTPException(503, "设备授权配置不可用") from exc
-    if policy is None:
-        from app.core.config import get_settings
-
-        if get_settings().is_production():
-            raise HTTPException(503, "设备授权配置缺失")
-        return None
-    if principal.tenant_id != policy.tenant_id:
-        raise HTTPException(403, "组织未授权")
-    return policy.tenant_id, policy.grants_for(principal).read
+    _ = principal
+    return None
 
 
 def _check_scope(principal, expected):
-    # 请求期间权限发生变化时，不返回用旧授权取出的证据。
-    if _scope(principal) != expected:
-        raise HTTPException(403, "设备授权已变更，请重新读取")
+    _ = principal, expected
 
 
-def _summary(row: orm.ProbeIncident, task=None) -> IncidentSummary:
+def _summary(row: orm.CrossDomainIncident, task=None) -> IncidentSummary:
     return IncidentSummary(
         work=task or {},
         publication_version=row.publication_version,
@@ -165,7 +151,7 @@ def _linked_events(tenant, devices):
                 ref["source_object_id"].astext == obs.source_object_id,
             ),
         )
-        .where(obs.source_tenant_id == tenant, obs.source_product.in_(PROBE_PRODUCTS))
+        .where(obs.source_tenant_id == tenant)
     )
     if devices is not None:
         query = query.where(obs.connector_id.in_(devices))
@@ -267,8 +253,8 @@ async def list_incidents(
                 filters.append(table.first_seen <= until)
             return query.where(*filters), status, late
 
-        case, cross = orm.ProbeIncident, orm.CrossDomainIncident
-        plans = {table: filtered(table) for table in (case, cross)}
+        cross = orm.CrossDomainIncident
+        plans = {cross: filtered(cross)}
         queue = []
         if priority:
             # 仅合并已授权的轻量引用，统一分页后才读取两类案件的展示字段。
@@ -284,7 +270,7 @@ async def list_incidents(
                     maintain_column_froms=True,
                 )
 
-            combined = keys(case).union_all(keys(cross)).subquery()
+            combined = keys(cross).subquery()
             c = combined.c
             queue = list(
                 await session.scalars(
@@ -322,22 +308,13 @@ async def list_incidents(
             rows = (await session.execute(query)).all()
             return count, [(r[0], work.view(r, principal.subject)) for r in rows]
 
-        incident_total, incident_rows = await fetch(case)
+        incident_total, incident_rows = 0, []
         pending_total, pending_rows = 0, []
-        if not any(
-            (account, rule, asset, investigator, state, risk, overdue, since, until, event_id)
-        ):
-            visible = devices
-            if device:
-                visible = frozenset({device}) if devices is None else devices & {device}
-            pending_total, pending_rows = await pending_activity.page(
-                session, tenant, visible, start, page_size
-            )
         cross_domain_total, cross_rows = await fetch(cross)
     _check_scope(principal, scope)
     return IncidentListResponse(
         queue_order=queue,
-        incidents=[_summary(row, task) for row, task in incident_rows],
+        incidents=[],
         cross_domain=[
             {
                 "incident_id": row.incident_id,
@@ -396,10 +373,7 @@ async def get_case_coverage(
     """单独加载当前设备的业务审计接入状态。它不参与案件版本和风险判定。"""
     from app.ingestion.trusted_audit import source_health
 
-    scope = _scope(principal)
-    if not scope or device not in scope[1]:
-        raise HTTPException(404, "案件或设备不可用")
-    tenant, devices = scope
+    tenant = principal.tenant_id
     table = orm.CrossDomainIncident
     async with session_factory() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -408,7 +382,6 @@ async def get_case_coverage(
                 table.incident_id == incident_id,
                 table.source_tenant_id == tenant,
                 current_evidence(table.observation_ids),
-                cross_context.readable(table.observation_ids, tenant, devices),
                 table.identity_scope["device_fingerprints"].contains(
                     [cross_context.fingerprint(device)]
                 ),
@@ -418,18 +391,7 @@ async def get_case_coverage(
             raise HTTPException(404, "案件或设备不可用")
         if version != publication_version:
             raise HTTPException(409, "案件版本已变更")
-        try:
-            policy = probe_access_policy()
-        except (ValueError, OSError) as exc:
-            raise HTTPException(503, "设备授权配置不可用") from exc
-        if (
-            policy is None
-            or policy.tenant_id != tenant
-            or device not in policy.grants_for(principal).read
-        ):
-            raise HTTPException(403, "设备授权已变更")
-        result = await source_health(session, policy, device_id=device)
-    _check_scope(principal, scope)
+        result = await source_health(session, None, device_id=device, tenant_id=tenant)
     return result
 
 
@@ -540,37 +502,34 @@ async def get_incident(
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
 ) -> IncidentDetail:
-    scope = _scope(principal)
-    from app.services import probe_mapping_context
-
     async with session_factory() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        case = orm.ProbeIncident
+        case = orm.CrossDomainIncident
         query = select(case).where(
             case.incident_id == incident_id,
             case.source_tenant_id == principal.tenant_id,
             current_evidence(case.observation_ids),
         )
-        if scope:
-            query = query.where(case.device_id.in_(scope[1]))
         result = await _detail(session, case, query, principal)
         if result is None:
             raise HTTPException(404, "案件不存在")
         row, task = result
-        alerts, limited = await probe_mapping_context.for_case(session, row)
-    _check_scope(principal, scope)
-    summary = _summary(row, task)
     return IncidentDetail(
-        **summary.model_dump(),
-        context_alerts=alerts,
-        context_limited=limited,
-        case_version=case_version(row),
-        file_path=row.file_path,
-        boot_id=row.boot_id,
+        publication_version=row.publication_version,
+        incident_id=row.incident_id,
+        title=row.title,
+        device_id=row.account_id,
+        first_seen=row.first_seen.isoformat(),
+        last_seen=row.last_seen.isoformat(),
+        work=task,
+        evidence_strength=row.risk_level,
+        case_version=str(row.publication_version),
+        file_path="",
+        boot_id="",
         timeline=list(row.timeline or []),
         observation_ids=list(row.observation_ids or []),
         source_object_ids=list(row.source_object_ids or []),
-        security_event_ids=list(row.security_event_ids or []),
+        security_event_ids=[],
         candidate_ids=list(row.candidate_ids or []),
     )
 
@@ -585,7 +544,7 @@ async def get_incident_revisions(
 ) -> dict[str, Any]:
     """只读历史。只按证据版本关联旧结论，不返回可用于确认的请求参数。"""
     scope = _scope(principal)
-    record, review = orm.IncidentRevision, orm.ProbeIncidentReview
+    record = orm.IncidentRevision
     stmt = (
         select(
             record.revision,
@@ -594,7 +553,6 @@ async def get_incident_revisions(
             record.retired_by,
             record.snapshot["observation_ids"].label("observation_ids"),
             record.snapshot["candidate_ids"].label("candidate_ids"),
-            review.conclusion,
             select(work.Log.state)
             .where(
                 work.Log.incident_id == record.incident_id,
@@ -607,12 +565,6 @@ async def get_incident_revisions(
             .label("work_state"),
         )
         .select_from(record)
-        .outerjoin(
-            review,
-            (record.family == "probe")
-            & (record.incident_id == review.incident_id)
-            & (record.case_version == review.case_version),
-        )
         .where(
             record.source_tenant_id == (scope[0] if scope else principal.tenant_id),
             record.incident_id == incident_id,
@@ -649,7 +601,7 @@ async def get_incident_revisions(
                 "retired_by": row.retired_by,
                 "observation_ids": row.observation_ids,
                 "candidate_ids": row.candidate_ids,
-                "review_conclusion": row.conclusion,
+                "review_conclusion": None,
                 "work_state": row.work_state,
             }
             for row in rows[:limit]
@@ -669,15 +621,6 @@ async def pending_sources(
     scope = _scope(principal)
     async with session_factory() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        result = await pending_activity.members(
-            session,
-            principal.tenant_id,
-            scope[1] if scope else None,
-            batch_id,
-            (page - 1) * page_size,
-            page_size,
-        )
+        result = {"total": 0, "items": [], "batch_id": batch_id, "page": page, "page_size": page_size}
     _check_scope(principal, scope)
-    if not result["total"]:
-        raise HTTPException(404, "待核批次不可访问")
-    return result
+    raise HTTPException(404, "待核批次不可访问")

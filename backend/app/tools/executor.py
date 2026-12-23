@@ -676,16 +676,12 @@ class ToolExecutor:
         payload.setdefault("tool_name", tool_name)
         if force_provider_name:
             payload["provider_name"] = provider_name
-            if provider_name in {"mock_tool_provider", "ohos_probe"}:
-                # A2 fix: only the mock provider is simulated. A live ohos_probe
-                # side-effect (approved outbox -> COMMAND_RECEIPT) is real and must
-                # not be relabelled simulated.
-                simulated = provider_name == "mock_tool_provider"
+            if provider_name in {"mock_tool_provider", "mock_xdr"}:
                 if isinstance(payload.get("data"), dict):
-                    payload["data"] = {**payload["data"], "simulated": simulated}
+                    payload["data"] = {**payload["data"], "simulated": True}
                 payload["raw_result"] = {
                     **(payload.get("raw_result") or {}),
-                    "simulated": simulated,
+                    "simulated": True,
                 }
         else:
             payload.setdefault("provider_name", provider_name)
@@ -696,10 +692,10 @@ class ToolExecutor:
             job_payload = dict(raw)
             if force_provider_name:
                 job_payload["provider_name"] = provider_name
-                if provider_name in {"mock_tool_provider", "ohos_probe"}:
+                if provider_name in {"mock_tool_provider", "mock_xdr"}:
                     job_payload["raw_result"] = {
                         **(job_payload.get("raw_result") or {}),
-                        "simulated": provider_name == "mock_tool_provider",
+                        "simulated": True,
                     }
             job = ActionExecutionJob.model_validate(job_payload)
             status = ToolResultStatus.ACCEPTED

@@ -279,3 +279,39 @@ export function resolveWriteback(
 export function search(params: SearchParams) {
   return apiClient.get<SearchResponse>("/search", { params });
 }
+
+export interface ActionDraftPreview {
+  device_id: string;
+  requester: string;
+  preview_hash: string;
+  parameters: Record<string, unknown>;
+  operation_code: string;
+  target_type: string;
+  target: string;
+  impact_users: number[];
+  validity_seconds: number;
+  current_readback: Record<string, unknown>;
+  expected_outcome: string;
+  reversibility: string;
+  recovery_plan: string;
+}
+
+export function createActionDraft(
+  eventId: string,
+  body: {
+    request_id: string;
+    preview_only: boolean;
+    preview_hash?: string;
+    device_id: string;
+    operation_code: string;
+    target_type: string;
+    target: string;
+    parameters: Record<string, unknown>;
+    reason?: string;
+  },
+) {
+  return apiClient.post<{ action_id: string; preview: ActionDraftPreview; idempotent: boolean }>(
+    `/events/${eventId}/action-drafts`,
+    body,
+  );
+}

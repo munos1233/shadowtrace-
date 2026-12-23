@@ -29,7 +29,7 @@ function makeProjection(
   return {
     event: {
       event_id: "evt-323",
-      event_type: "A9_SYS_LOG",
+      event_type: "other",
       title: "Side effect gate",
       description: "test",
       status: "reporting",

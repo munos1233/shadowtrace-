@@ -24,7 +24,6 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.ingestion.audit_sources import AUDIT_PRODUCTS
 
@@ -53,14 +52,14 @@ def readable(ids, tenant: str, devices: frozenset[str]):
     trusted = obs.normalized_attributes["trusted_device_fingerprint"].astext
     allowed = case(
         (
-            obs.source_product.in_(PROBE_PRODUCTS),
-            and_(obs.connector_id == _grant_set(devices), entry.device_key == keys),
-        ),
-        (
             obs.source_product == "account_audit",
             or_(trusted == keys, and_(~login, trusted.is_(None))),
         ),
-        else_=and_(obs.source_product.in_(AUDIT_PRODUCTS), or_(trusted.is_(None), trusted == keys)),
+        (
+            obs.source_product.in_(AUDIT_PRODUCTS),
+            or_(trusted.is_(None), trusted == keys),
+        ),
+        else_=and_(obs.connector_id == _grant_set(devices), entry.device_key == keys),
     )
     # SQL NULL 不得被 bool_and 忽略。缺失的历史记录同样按拒绝处理。
     return (
@@ -416,7 +415,7 @@ def context_query(scope: Window, *, strong: bool, devices=None):
             entry.device_key.in_(list(scope.devices)),
             entry.observed_at.between(scope.start, scope.end),
             obs.source_tenant_id == scope.tenant,
-            obs.source_product.in_(PROBE_PRODUCTS),
+            obs.source_product.notin_(AUDIT_PRODUCTS),
             or_(*allowed),
             active(obs),
         )

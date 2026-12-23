@@ -13,10 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.operation_catalog import OPERATIONS
 from app.core.auth import Principal
 from app.core.config import get_settings
-from app.core.probe_access import PROBE_PRODUCTS, probe_action_digest
 from app.core.errors import (
     ApprovalDecisionConflictError,
     InvalidStateTransitionError,
@@ -181,13 +179,25 @@ def _persist_idempotency_detail(
     record.detail = detail
 
 
-def _probe_requires_operator(action: Action) -> bool:
-    source = action.disposition_source_ref
-    return (
-        action.execution_owner is ExecutionOwner.XDR_MANAGED
-        and source is not None
-        and source.source_product in PROBE_PRODUCTS
-        and action.tool_name in OPERATIONS
+def _action_digest(action: Action | Any) -> str:
+    payload = {
+        "action_id": getattr(action, "action_id", None),
+        "tool_name": getattr(action, "tool_name", None),
+        "target_type": getattr(action, "target_type", None),
+        "target": getattr(action, "target", None),
+        "parameters": getattr(action, "parameters", None) or {},
+        "plan_revision": getattr(action, "plan_revision", None),
+    }
+    encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+async def _latest_approval(session: AsyncSession, row: Any) -> ApprovalRecordORM | None:
+    return await session.scalar(
+        select(ApprovalRecordORM)
+        .where(ApprovalRecordORM.action_id == row.action_id)
+        .order_by(ApprovalRecordORM.approval_cycle.desc())
+        .limit(1)
     )
 
 
@@ -208,9 +218,7 @@ def evaluate_hard_gates(
         action.action_category is not ActionCategory.ROLLBACK
         and action.tool_name != TERMINAL_DISPOSITION_TOOL
     ):
-        if action.tool_name not in manifest.allowed_operations and (
-            action.tool_name == "UPDATE_IOC_RULES" or not _probe_requires_operator(action)
-        ):
+        if action.tool_name not in manifest.allowed_operations:
             return ApprovalDecision(
                 decision=ApprovalDecisionKind.AUTO_REJECT,
                 rule_applied="capability_not_allowed",
@@ -255,7 +263,7 @@ def evaluate_hard_gates(
             reason=f"writeback readiness={readiness.value} requires human review",
         )
 
-    if action.action_level in AUTO_APPROVABLE_ACTION_LEVELS and not _probe_requires_operator(action):
+    if action.action_level in AUTO_APPROVABLE_ACTION_LEVELS:
         if not manifest.supports_idempotency or not manifest.supports_lookup_by_idempotency:
             return ApprovalDecision(
                 decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
@@ -357,9 +365,9 @@ class ApprovalEngine:
         self._state_machine = state_machine
         self._context_store = context_store
         if capability_manifest is None:
-            from app.adapters.ohos_probe.adapter import probe_capability_manifest
+            from app.agents.response_agent import build_mock_capability_manifest
 
-            self._manifest = probe_capability_manifest()
+            self._manifest = build_mock_capability_manifest()
         else:
             self._manifest = capability_manifest
         self._resume = resume_investigation
@@ -442,12 +450,6 @@ class ApprovalEngine:
         gate = evaluate_hard_gates(action, manifest=self._manifest)
         if gate is not None:
             decision = gate
-        elif _probe_requires_operator(action):
-            decision = ApprovalDecision(
-                decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
-                rule_applied="probe_manual_only",
-                reason="probe operation requires a human approval",
-            )
         else:
             confidence, severity = resolve_evaluate_confidence(
                 risk_assessment,
@@ -508,9 +510,8 @@ class ApprovalEngine:
                 if row.status != ActionStatus.WAITING_APPROVAL.value:
                     return
                 record = await self._load_record_row(session, action_id, approval_cycle)
-                from app.adapters.ohos_probe.approval_scope import latest_approval
                 if (record is None or record.decided_at is not None
-                        or await latest_approval(session, row) is not record):
+                        or await _latest_approval(session, row) is not record):
                     return
                 now = datetime.now(UTC)
                 record.operator = SYSTEM_TIMEOUT_OPERATOR
@@ -548,9 +549,8 @@ class ApprovalEngine:
             action = await self._load_action_row(session, record.action_id, for_update=True)
             if action is None:
                 continue
-            from app.adapters.ohos_probe.approval_scope import latest_approval
             if (action.status != ActionStatus.WAITING_APPROVAL.value
-                    or await latest_approval(session, action) is not record):
+                    or await _latest_approval(session, action) is not record):
                 continue
             record.operator = SYSTEM_TIMEOUT_OPERATOR
             record.comment = "approval timeout"
@@ -583,11 +583,8 @@ class ApprovalEngine:
         # 动作与审批记录使用创建方的同一事务，避免半成品。
         action = _action_from_orm(row)
         decision = ApprovalDecision(decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
-                                    rule_applied="probe_manual_only", reason="人工处置申请")
+                                    rule_applied="manual_draft", reason="人工处置申请")
         record = await self._upsert_record(session, action, decision, 1)
-        if any(record.detail.get("reviewed_scope", {}).get(k) != preview.get(k)
-               for k in ("target_state_version", "revocation_version")):
-            raise ApprovalDecisionConflictError("送审期间对象或授权发生变化")
         record.detail = {**record.detail, "manual_draft": preview, "source_record_id": source_id}
         await self._set_action_status(session, action, ActionStatus.WAITING_APPROVAL)
         await session.flush()
@@ -603,7 +600,6 @@ class ApprovalEngine:
     async def _enqueue_manual_draft(self, session, row, record, principal, now):
         from app.adapters.factory import disposition_provider_name
         from app.api.v1.deps import get_disposition_sync
-        from app.core.probe_access import probe_dispatch_allowed
         from app.models.ids import new_disposition_id, new_job_id
         from app.services.disposition_command_factory import DispositionCommandFactory
 
@@ -616,11 +612,8 @@ class ApprovalEngine:
                 or source_id != event.current_primary_source_record_id
                 or event.closed_at is not None or row.superseded_by_revision is not None
                 or any(getattr(locator, k) != getattr(source, k) for k in (
-                    "source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id"))
-                or not await probe_dispatch_allowed(session, row.event_id, row.action_id,
-                    row.plan_revision, locator.connector_id, row.disposition_source_ref,
-                    action_digest=probe_action_digest(row), approval_id=record.approval_id)):
-            raise ApprovalDecisionConflictError("人工处置对象已变化或授权已撤销")
+                    "source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id"))):
+            raise ApprovalDecisionConflictError("人工处置对象已变化")
         command = DispositionCommandFactory().build_entity_action_submit(
             action, source_locator=locator, source_concurrency_token=source.current_concurrency_token,
             operator_id=principal.subject, disposition_id=new_disposition_id(), writeback_id="pending",
@@ -739,8 +732,8 @@ class ApprovalEngine:
                     pending = await self._load_pending_record_row(session, action_id)
                     if pending is not None and isinstance(pending.detail, dict):
                         validate_approval_binding(action, pending.detail)
-                        frozen = pending.detail.get("probe_action_sha256")
-                        if frozen is not None and frozen != probe_action_digest(row):
+                        frozen = pending.detail.get("action_sha256")
+                        if frozen is not None and frozen != _action_digest(row):
                             raise InvalidStateTransitionError(
                                 "approval blocked: reviewed operation or target changed",
                                 current=action.status.value, target=target_status.value,
@@ -802,10 +795,8 @@ class ApprovalEngine:
                         )
 
                 now = datetime.now(UTC)
-                from app.adapters.ohos_probe.approval_scope import latest_approval
-                if (await latest_approval(session, row) is not record
+                if (await _latest_approval(session, row) is not record
                         or (expected_approval_id is not None and
-                            (expected_approval_id or (record.detail or {}).get("reviewed_scope")) and
                             record.approval_id != expected_approval_id)):
                     raise ApprovalDecisionConflictError("审批页面已过期，请重新加载当前轮次")
                 manual = bool((record.detail or {}).get("manual_draft"))
@@ -821,45 +812,9 @@ class ApprovalEngine:
                     payload_hash=payload_hash,
                 )
                 if target_status is ActionStatus.APPROVED:
-                    from app.adapters.ohos_probe.dispatch_timing import approval_freeze
-
-                    from app.adapters.ohos_probe.approval_scope import reviewed_scope
-                    from app.core.probe_access import event_is_in_scope, probe_access_policy
-
-                    evt_ref = await session.scalar(select(orm.SecurityEvent.creation_source_ref)
-                        .where(orm.SecurityEvent.event_id == action.event_id))
-                    scope = {}
-                    source = action.disposition_source_ref
-                    probe = isinstance(evt_ref, dict) and evt_ref.get("source_product") in PROBE_PRODUCTS
-                    if probe or (source and source.source_product in PROBE_PRODUCTS):
-                        did = (evt_ref or {}).get("connector_id")
-                        policy = probe_access_policy()
-                        if (not probe or not did or not source or not policy
-                                or not event_is_in_scope(evt_ref, policy, policy.grants_for(principal).respond)
-                                or not event_is_in_scope(row.disposition_source_ref, policy, {did})
-                                or (row.tool_name == "COLLECT_EVIDENCE" and not policy.can(principal, "evidence", did))
-                                or (record.timeout_at and now >= record.timeout_at)
-                                or record.detail.get("probe_action_sha256") != probe_action_digest(row)):
-                            raise ApprovalDecisionConflictError("审批轮次、对象或权限已变化")
-                        scope = await reviewed_scope(session, did, row.tool_name, row.parameters or {})
-                        if (not all(scope.values()) or scope != record.detail.get("reviewed_scope")
-                                or (manual and any(record.detail["manual_draft"].get(k) != v
-                                                   for k, v in scope.items()))):
-                            raise ApprovalDecisionConflictError("设备目标或授权版本改变，请重新预览并审批")
-                    freeze = approval_freeze(
-                        approved_at_ms=int(now.timestamp() * 1000),
-                        business_ttl_seconds=int(get_settings().approval_timeout_minutes) * 60,
-                        **scope,
-                    )
-                    freeze["approval_id"] = record.approval_id
-                    if probe and row.tool_name == "UPDATE_IOC_RULES":
-                        from app.adapters.ohos_probe.ioc_state import freeze_baseline
-
-                        freeze["ioc_baseline"] = await freeze_baseline(session, did)
                     record.detail = {
                         **(record.detail or {}),
-                        "probe_action_sha256": probe_action_digest(row),
-                        "approval_freeze": freeze,
+                        "action_sha256": _action_digest(row),
                     }
                 validate_action_status_transition(
                     action.action_category,
@@ -977,21 +932,11 @@ class ApprovalEngine:
                 "decision_id already used",
                 details={"decision_id": decision_id},
             )
-        if (replay.detail or {}).get("reviewed_scope") is not None:
-            from app.adapters.ohos_probe.approval_scope import latest_approval
-            from app.core.probe_access import probe_dispatch_allowed, probe_access_policy
-
-            locator = action_row.disposition_source_ref or {}
-            did = locator.get("connector_id")
-            policy = probe_access_policy()
+        if (replay.detail or {}).get("manual_draft") is not None:
             if ((expected_approval_id is not None and replay.approval_id != expected_approval_id)
-                    or not did or replay.operator != principal.subject or policy is None
-                    or not policy.can(principal, "respond", did)
-                    or await latest_approval(session, action_row) is not replay
-                    or (operation == "approve" and not await probe_dispatch_allowed(
-                        session, action_row.event_id, action_id, action_row.plan_revision, did, locator,
-                        action_digest=probe_action_digest(action_row), approval_id=replay.approval_id))):
-                raise ApprovalDecisionConflictError("审批轮次、操作人或授权已改变")
+                    or replay.operator != principal.subject
+                    or await _latest_approval(session, action_row) is not replay):
+                raise ApprovalDecisionConflictError("审批轮次或操作人已改变")
         stored = _idempotency_binding_from_record(
             replay,
             action_status=ActionStatus(action_row.status),
@@ -1071,20 +1016,13 @@ class ApprovalEngine:
             "rule_applied": decision.rule_applied,
             "reason": decision.reason,
             **build_approval_binding_detail(action),
-            "probe_action_sha256": probe_action_digest(action),
+            "action_sha256": _action_digest(action),
             "impact_assessment": (
                 action.impact_assessment.model_dump(mode="json")
                 if action.impact_assessment is not None
                 else None
             ),
         }
-        source = action.disposition_source_ref
-        if source and source.source_product in PROBE_PRODUCTS:
-            from app.adapters.ohos_probe.approval_scope import reviewed_scope
-
-            detail["reviewed_scope"] = await reviewed_scope(
-                session, source.connector_id, action.tool_name, action.parameters or {}
-            )
         now = datetime.now(UTC)
         if existing is not None:
             existing.decision = decision.decision.value

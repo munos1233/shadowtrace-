@@ -25,15 +25,14 @@ export type FinalVerdict =
   | "confirmed_threat";
 
 export type EventType =
-  | "A1_PROCESS"
-  | "A2_FILE"
-  | "A3_NETWORK"
-  | "A4_MEM_INJECT"
-  | "A5_PERSISTENCE"
-  | "A7_BASELINE"
-  | "A8_HAP_PERM"
-  | "A9_SYS_LOG"
-  | "B1_DSOFTBUS";
+  | "account_anomaly"
+  | "host_compromise"
+  | "data_exfiltration"
+  | "insider_threat"
+  | "malicious_process"
+  | "suspicious_domain"
+  | "lateral_movement"
+  | "other";
 
 export type ClassificationSource = "source" | "heuristic" | "llm_fallback" | "human";
 
@@ -751,20 +750,8 @@ export interface EventDetailResponse extends SideEffectConvergenceProjection {
   writeback_readiness: WritebackReadiness;
   writeback_overall_status: WritebackStatus | null;
   pending_writeback_count: number;
-  probe_grade?: {
-    original: string;
-    reported: string | null;
-    current: string | null;
-    status: "review" | "retained" | "reclassified";
-    version: string;
-    reason: string;
-    event_name: string;
-    facts: Record<string, string | number>;
-  } | null;
   context_limited?: boolean;
   context_incidents?: { incident_id: string; relation: string }[];
-  probe_scheduling?: import("../services/fleetApi").SchedulingItem[];
-  probe_execution?: import("../services/fleetApi").ReceiptItem[] | null;
   detection_context_snapshot?: DetectionContextSnapshotSummary | null;
   detection_context_projection_error?: DetectionContextProjectionErrorSummary | null;
   analysis_only_complete?: boolean;

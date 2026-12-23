@@ -16,11 +16,6 @@ from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.action_params import (
-    ground_probe_proposal,
-    looks_like_bundle_name,
-    probe_action_targets,
-)
 from app.agents.base import BaseAgent
 from app.agents.prompts.response_prompt import (
     ResponsePlanLLMResponse,
@@ -208,7 +203,7 @@ def build_mock_capability_manifest(
         and not name.startswith(_QUERY_TOOL_PREFIX)
     )
     return CapabilityManifest(
-        provider_name="ohos_probe",
+        provider_name="mock_xdr",
         online=True,
         source_read=CapabilityState.SUPPORTED,
         event_disposition=CapabilityState.SUPPORTED,
@@ -601,23 +596,15 @@ def expand_rule_candidates(
             tool_index=index,
             include_internal_ip=include_internal_ip,
         )
-        probe_rows = probe_action_targets(
-            rule.tool_name,
-            entities,
-            include_internal_ip=include_internal_ip,
-        )
-        rows = (
-            probe_rows
-            if probe_rows is not None
-            else [(target_type, target, {}) for target_type, target in pairs]
-        )
-        for target_type, target, params in rows:
+        if not pairs:
+            continue
+        for target_type, target in pairs:
             candidates.append(
                 ActionCandidate(
                     tool_name=rule.tool_name,
                     target_type=target_type,
                     target=target,
-                    parameters=dict(params),
+                    parameters={},
                     reason="rule fallback",
                     step_order=rule.step_order,
                 )
@@ -666,25 +653,17 @@ def candidates_from_playbook(
             step.tool_name,
             entities,
             tool_index=index,
-            include_internal_ip=playbook.event_type is EventType.B1_DSOFTBUS,
+            include_internal_ip=playbook.event_type is EventType.LATERAL_MOVEMENT,
         )
-        probe_rows = probe_action_targets(
-            step.tool_name,
-            entities,
-            include_internal_ip=playbook.event_type is EventType.B1_DSOFTBUS,
-        )
-        rows = (
-            probe_rows
-            if probe_rows is not None
-            else [(target_type, target, {}) for target_type, target in pairs]
-        )
-        for target_type, target, params in rows:
+        if not pairs:
+            continue
+        for target_type, target in pairs:
             candidates.append(
                 ActionCandidate(
                     tool_name=step.tool_name,
                     target_type=target_type,
                     target=target,
-                    parameters=dict(params),
+                    parameters={},
                     reason=step.action_name,
                     step_order=step.step_order,
                     playbook_id=playbook.playbook_id,
@@ -725,84 +704,6 @@ def sort_candidates(
         return (level_order, item.step_order, item.tool_name)
 
     return sorted(candidates, key=sort_key)
-
-
-def _filter_probe_category_actions(
-    candidates: list[Any],
-    *,
-    event_type: Any,
-    entities: Any,
-) -> list[Any]:
-    """Drop probe operations the event category is not allowed to store."""
-    from app.adapters.ohos_probe.command import (
-        filter_actions_for_category,
-        strip_legacy_enterprise_actions,
-    )
-    from app.adapters.ohos_probe.translator import PROBE_CATEGORIES
-
-    category = event_type.value if hasattr(event_type, "value") else str(event_type or "")
-    if category not in PROBE_CATEGORIES:
-        return candidates
-    has_bundle = any(
-        looks_like_bundle_name((getattr(proc, "attributes", None) or {}).get("bundle_name"))
-        or looks_like_bundle_name((getattr(proc, "attributes", None) or {}).get("bundleName"))
-        or looks_like_bundle_name(getattr(proc, "name", None))
-        for proc in getattr(entities, "processes", []) or []
-    )
-    has_sha = any(
-        bool(getattr(file_ent, "hash", None) or getattr(file_ent, "path", None))
-        for file_ent in getattr(entities, "files", []) or []
-    )
-    kept: list[Any] = []
-    for candidate in candidates:
-        tool_name = str(getattr(candidate, "tool_name", "") or "")
-        if tool_name in {
-            "update_source_event_disposition", "create_ticket", "notify_security_team"
-        }:
-            kept.append(candidate)
-            continue
-        params = getattr(candidate, "parameters", None) or {}
-        allowed = filter_actions_for_category(
-            category,
-            [{"tool_name": tool_name}],
-            has_bundle_name=has_bundle,
-            has_sha256=has_sha,
-            human_confirmed_watch_dir=params.get("human_confirmed_watch_dir") is True,
-        )
-        if allowed:
-            reason = getattr(candidate, "reason", None)
-            if isinstance(reason, str):
-                cleaned_reason = strip_legacy_enterprise_actions(reason)
-                try:
-                    object.__setattr__(candidate, "reason", cleaned_reason)
-                except Exception:
-                    pass
-            kept.append(candidate)
-    return _drop_disable_already_covered_by_mute(kept)
-
-
-def _drop_disable_already_covered_by_mute(candidates: list[Any]) -> list[Any]:
-    """Probe mute already calls SetDisablePolicy for camera and microphone."""
-    covered: set[str] = set()
-    for candidate in candidates:
-        if str(getattr(candidate, "tool_name", "") or "") != "SET_MUTE_POLICY":
-            continue
-        params = getattr(candidate, "parameters", None) or {}
-        caller = str(params.get("callerType") or "").upper()
-        if caller == "CAMERA":
-            covered.add("ohos.permission.CAMERA")
-        elif caller == "MICROPHONE":
-            covered.add("ohos.permission.MICROPHONE")
-    if not covered:
-        return candidates
-    kept: list[Any] = []
-    for candidate in candidates:
-        if str(getattr(candidate, "tool_name", "") or "") == "SET_DISABLE_POLICY":
-            params = getattr(candidate, "parameters", None) or {}
-            if str(params.get("permissionName") or "") in covered:
-                continue
-        kept.append(candidate)
-    return kept
 
 
 def _cap_low_severity_candidates(
@@ -899,38 +800,6 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         self._tool_index = _tool_index_or_baseline(tool_index)
         self.last_generated_by: ResponsePlanGeneratedBy = ResponsePlanGeneratedBy.TEMPLATE
 
-    @staticmethod
-    def _apply_probe_capability_gate(candidates: list[Any], source_locator: Any) -> list[Any]:
-        """P0-03：按设备目录快照过滤探针操作候选。
-
-        目录（适配器声明∩设备近期实证）拒绝的操作不得出现在可执行建议；
-        无会话不能证明可执行。非探针来源仍由对应适配器判定。
-        """
-        if not candidates or getattr(source_locator, "source_product", None) not in (
-            None, "ohos_probe", "ohos_edr_probe"
-        ):
-            return candidates
-        connector_id = getattr(source_locator, "connector_id", None)
-        from app.adapters.ohos_probe.operation_catalog import (
-            OPERATIONS, operation_catalog, target_capability_denial,
-        )
-        from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
-
-        device = (
-            get_ohos_probe_session_manager().get_session(connector_id)
-            if isinstance(connector_id, str) and connector_id else None
-        )
-        catalog = operation_catalog(device)
-        kept: list[Any] = []
-        for candidate in candidates:
-            name = str(getattr(candidate, "tool_name", "") or "")
-            if name in OPERATIONS and target_capability_denial(
-                catalog, name, getattr(candidate, "parameters", None)
-            ):
-                continue
-            kept.append(candidate)
-        return kept
-
     async def _run(self, input: ResponseAgentInput) -> ResponsePlan:
         ctx = await self._load_context(input)
         plan_revision = int(ctx.get("plan_revision") or 1)
@@ -944,7 +813,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         severity = input.risk_assessment.severity
         if triage is not None:
             severity = max(severity, triage.severity, key=_severity_rank)
-        event_type = triage.event_type if triage is not None else EventType.A1_PROCESS
+        event_type = triage.event_type if triage is not None else EventType.OTHER
 
         source_locator = ctx.get("source_locator")
         policy_filter = ResponsePolicyFilter(
@@ -974,14 +843,6 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             )
 
         candidates = policy_filter.filter_candidates(candidates)
-        candidates = _filter_probe_category_actions(
-            candidates,
-            event_type=event_type,
-            entities=entities,
-        )
-        from app.adapters.ohos_probe.command import strip_legacy_enterprise_actions
-
-        strategy = strip_legacy_enterprise_actions(strategy)
         # ISSUE-248: evidence sufficiency has priority over containment alignment.
         # collection_failed / zero-evidence evidence_limited must not encourage
         # or retain L2+ actions even when risk_score/severity floors are high.
@@ -1003,7 +864,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         )
         if containment_needed and (
             not any(item.tool_name in CONTAINMENT_TOOLS for item in rule_actions)
-            or (event_type is EventType.A3_NETWORK and severity is Severity.MEDIUM)
+            or (event_type is EventType.SUSPICIOUS_DOMAIN and severity is Severity.MEDIUM)
         ):
             # Lift fallback pool to HIGH when threat-aligned containment is required.
             rule_actions = get_rule_actions(event_type, Severity.HIGH)
@@ -1012,7 +873,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                 rule_actions,
                 entities,
                 tool_index=policy_filter._tool_index,
-                include_internal_ip=event_type is EventType.B1_DSOFTBUS,
+                include_internal_ip=event_type is EventType.LATERAL_MOVEMENT,
             ),
         )
         if not evidence_high_impact_blocked:
@@ -1057,9 +918,6 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             disposition_only=disposition_only,
         )
         candidates = _enforce_execution_owner_consistency(candidates, policy_filter)
-        # P0-03：生成器与目录/派发共用同一份设备能力快照；
-        # 目录拒绝的探针操作不得进入可执行建议。
-        candidates = self._apply_probe_capability_gate(candidates, source_locator)
 
         if self.capability_manifest.event_disposition != CapabilityState.SUPPORTED:
             candidates = [c for c in candidates if c.tool_name != VIRTUAL_DISPOSITION_TOOL]
@@ -1091,12 +949,6 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         candidates = kept_candidates
         if dropped_source_ips:
             strategy = _strip_dropped_source_block_ips_from_strategy(strategy, dropped_source_ips)
-
-        candidates = _filter_probe_category_actions(
-            candidates,
-            event_type=event_type,
-            entities=entities,
-        )
 
         actions = self._materialize_actions(
             event_id=input.event_id,
@@ -1168,7 +1020,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                     get_rule_actions(event_type, severity),
                     entities,
                     tool_index=self._tool_index,
-                    include_internal_ip=event_type is EventType.B1_DSOFTBUS,
+                    include_internal_ip=event_type is EventType.LATERAL_MOVEMENT,
                 ),
                 ResponsePlanGeneratedBy.TEMPLATE,
                 "playbook_refs_invalid; DEFAULT_RESPONSE_RULES fallback",
@@ -1262,7 +1114,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                 rule_actions,
                 entities,
                 tool_index=self._tool_index,
-                include_internal_ip=event_type is EventType.B1_DSOFTBUS,
+                include_internal_ip=event_type is EventType.LATERAL_MOVEMENT,
             ),
             ResponsePlanGeneratedBy.TEMPLATE,
             strategy,
@@ -1357,25 +1209,16 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                 continue
             params = dict(item.parameters or {})
             params.pop(_EXPLICIT_SOURCE_BLOCK_PARAM, None)
-            grounded = ground_probe_proposal(
-                tool_name,
-                item.target_type,
-                item.target,
-                params,
-                entities,
-                include_internal_ip=triage.event_type is EventType.B1_DSOFTBUS,
-            )
-            for target_type, target, grounded_params in grounded:
-                candidates.append(
-                    ActionCandidate(
-                        tool_name=tool_name,
-                        target_type=target_type or item.target_type,
-                        target=target or item.target,
-                        parameters=grounded_params,
-                        reason=item.reason or "llm proposal",
-                        step_order=idx + 1,
-                    )
+            candidates.append(
+                ActionCandidate(
+                    tool_name=tool_name,
+                    target_type=item.target_type,
+                    target=item.target,
+                    parameters=params,
+                    reason=item.reason or "llm proposal",
+                    step_order=idx + 1,
                 )
+            )
         return candidates, wire.strategy_summary or ""
 
     def _build_deferred_candidate(
@@ -1580,7 +1423,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             )
             if isinstance(ref, dict):
                 ctx["source_locator"] = SourceObjectLocator(
-                    source_product=str(ref.get("source_product") or "ohos_probe"),
+                    source_product=str(ref.get("source_product") or "mock_xdr"),
                     source_tenant_id=str(ref.get("source_tenant_id") or "tenant-1"),
                     connector_id=str(ref.get("connector_id") or "conn-mock"),
                     source_kind=SourceObjectKind(
@@ -1612,7 +1455,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                             if isinstance(dumped, dict):
                                 ctx["source_locator"] = SourceObjectLocator(
                                     source_product=str(
-                                        dumped.get("source_product") or "ohos_probe"
+                                        dumped.get("source_product") or "mock_xdr"
                                     ),
                                     source_tenant_id=str(
                                         dumped.get("source_tenant_id") or "tenant-1"

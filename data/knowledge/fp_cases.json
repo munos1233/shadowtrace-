@@ -91,7 +91,7 @@
   },
   {
     "case_id": "case-0000000a",
-    "event_type": "A1_PROCESS",
+    "event_type": "malicious_process",
     "pattern_summary": "开发环境大规模 npm/pip 包安装触发恶意软件下载告警",
     "alert_signature": "Bulk download of packages from public registries by developer workstations flagged as suspicious binary fetch",
     "entity_pattern": "account=dev-* type=developer; host=DEV-WS-* role=workstation; dst=registry.npmjs.org,pypi.org; behavior=package_install_batch",
@@ -111,7 +111,7 @@
   },
   {
     "case_id": "case-0000000c",
-    "event_type": "A1_PROCESS",
+    "event_type": "malicious_process",
     "pattern_summary": "容器集群自动弹性伸缩触发进程异常创建告警",
     "alert_signature": "Rapid process creation bursts on Kubernetes nodes during horizontal pod autoscaling event",
     "entity_pattern": "host=K8S-NODE-* role=kubernetes_node; container_name=*; image_registry=internal; behavior=hpa_scale_out; process_count=high",

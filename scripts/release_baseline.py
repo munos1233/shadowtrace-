@@ -23,7 +23,6 @@ INPUTS = (
     "frontend",
     "infra/docker-compose.audit.yml",
     "infra/docker-compose.production.yml",
-    "infra/nginx.probe.production.conf.template",
     "infra/postgres/init-vector.sql",
 )
 ASSETS = (
@@ -44,10 +43,6 @@ REQUIRED = {
     "backend/migrations/env.py",
     "backend/migrations/release-head",
     "backend/app/db/release_migration.py",
-    "backend/app/adapters/ohos_probe/file_writer.py",
-    "backend/tests/unit/test_ohos_file_audit.py",
-    "backend/tests/unit/test_ohos_probe_writer_continuity.py",
-    "backend/tests/unit/test_ohos_probe_observations.py",
     "backend/tests/unit/test_release_migration.py",
     "backend/tests/release_legacy.sql",
     "scripts/check_release_image.sh",
@@ -60,22 +55,15 @@ REQUIRED = {
     "backend/migrations/versions/0067_cross_case_identity_scope.py",
     "backend/migrations/versions/0068_cross_case_risk_projection.py",
     "backend/migrations/versions/0069_investigation_queue.py",
+    "backend/migrations/versions/0070_drop_probe_adaptation.py",
     "backend/app/services/incident_work.py",
     "backend/app/services/case_risk.py",
     "frontend/src/components/IncidentWorkPanel.tsx",
     "frontend/tests/pages/IncidentPublication.test.tsx",
-    "backend/app/adapters/ohos_probe/execution_evidence.py",
-    "backend/tests/unit/test_probe_chain_verdict.py",
-    "backend/app/adapters/ohos_probe/event_clock.py",
-    "backend/app/adapters/ohos_probe/telemetry_rollup.py",
     "backend/tests/unit/test_cross_session_regression.py",
     "backend/tests/unit/test_p1_4_case_workbench.py",
-    "backend/tests/unit/test_ohos_probe_dual_calibration.py",
-    "backend/tests/unit/test_ohos_probe_fifth.py",
-    "backend/tests/unit/test_soc_unified_release.py",
     "frontend/Dockerfile",
     "frontend/pnpm-lock.yaml",
-    "frontend/src/components/fleet/CollectionCoveragePanel.tsx",
 }
 Manifest = dict[str, tuple[str, int]]
 

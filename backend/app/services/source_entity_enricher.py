@@ -104,8 +104,6 @@ def _device_id(normalized: dict[str, Any], ref: SourceReference) -> str:
     for raw in (normalized.get("device_id"), _nested_attr(normalized, "device_id")):
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-    if ref.source_product in {"ohos_edr_probe", "ohos_probe"} and ref.connector_id.strip():
-        return ref.connector_id.strip()
     return ""
 
 
@@ -210,13 +208,6 @@ def _project_single(
         bundle = normalized.get("bundle_name") or _nested_attr(normalized, "bundle_name")
         if bundle:
             proc_attrs["bundle_name"] = str(bundle)
-        probe_evidence = normalized.get("probe_policy_evidence")
-        if (
-            ref.source_product in {"ohos_probe", "ohos_edr_probe"}
-            and isinstance(probe_evidence, dict) and probe_evidence.get("complete") is True
-            and isinstance(probe_evidence.get("application"), dict)
-        ):
-            proc_attrs["probe_policy_application"] = probe_evidence["application"]
         if device_id:
             proc_attrs["device_id"] = device_id
         uid = normalized.get("uid")

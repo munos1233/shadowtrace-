@@ -1527,7 +1527,7 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         ec = EventContext()
         ec.event = EventSummary(
             event_id=event_id,
-            event_type=EventType.A1_PROCESS,
+            event_type=EventType.OTHER,
             title=f"Investigation {event_id}",
             status=EventStatus.NEW,
             severity=Severity.MEDIUM,
@@ -1840,7 +1840,7 @@ def _triage_from_context(
             "SuperAgent: triage fallback has no stored event_type event=%s",
             ec.event.event_id if ec.event is not None else "",
         )
-        event_type = EventType.A1_PROCESS
+        event_type = EventType.OTHER
     severity = ec.event.severity if ec.event is not None else default_severity
     return TriageResult(
         event_type=event_type,
@@ -1866,7 +1866,7 @@ def _event_summary_from_record(event_id: str, event: Any) -> EventSummary:
         writeback_required = policy is DispositionPolicy.REQUIRED
         status_raw = event.get("status", EventStatus.NEW)
         status = status_raw if isinstance(status_raw, EventStatus) else EventStatus(str(status_raw))
-        type_raw = event.get("event_type", EventType.A1_PROCESS)
+        type_raw = event.get("event_type", EventType.OTHER)
         event_type = type_raw if isinstance(type_raw, EventType) else EventType(str(type_raw))
         sev_raw = event.get("severity", Severity.MEDIUM)
         severity = sev_raw if isinstance(sev_raw, Severity) else Severity(str(sev_raw))

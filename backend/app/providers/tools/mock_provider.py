@@ -49,40 +49,61 @@ from app.tools.mock_state import (
 from app.tools.specs import ROLLBACK_SOURCE_MAP, baseline_tool_index
 
 PROVIDER_NAME = "mock_tool_provider"
-XDR_PROVIDER_NAME = "ohos_probe"
-DEFAULT_CONNECTOR = "ohos-probe-connector"
+XDR_PROVIDER_NAME = "mock_xdr"
+DEFAULT_CONNECTOR = "mock-tool-connector"
 
 _TOOL_STATE: dict[str, tuple[str, str]] = {
-    "ADD_APP_RUNNING_CONTROL_RULE": ("blocked_processes", "blocked"),
-    "DELETE_APP_RUNNING_CONTROL_RULE": ("blocked_processes", "allowed"),
-    "REVOKE_PERMISSION": ("tokens", "revoked"),
-    "ADD_APP_INSTALL_CONTROL_RULE": ("blocked_processes", "blocked"),
-    "DELETE_APP_INSTALL_CONTROL_RULE": ("blocked_processes", "allowed"),
-    "SET_MUTE_POLICY": ("isolated_hosts", "applied"),
-    "SET_DISABLE_POLICY": ("isolated_hosts", "applied"),
-    "UPDATE_WATCH_DIRS": ("quarantined_files", "applied"),
-    "UPDATE_IOC_RULES": ("blocked_ips", "blocked"),
+    "block_ip": ("blocked_ips", "blocked"),
+    "block_domain": ("blocked_domains", "blocked"),
+    "isolate_host": ("isolated_hosts", "isolated"),
+    "quarantine_file": ("quarantined_files", "quarantined"),
+    "block_process": ("blocked_processes", "blocked"),
+    "scan_host_for_virus": ("scan_results", "completed"),
+    "disable_account": ("accounts", "disabled"),
+    "force_logout": ("sessions", "terminated"),
+    "reset_password": ("accounts", "password_reset"),
+    "revoke_token": ("tokens", "revoked"),
 }
 _TOOL_OBSERVATION_SURFACE: dict[str, str] = {
-    "ADD_APP_RUNNING_CONTROL_RULE": "process_blocks",
-    "DELETE_APP_RUNNING_CONTROL_RULE": "process_blocks",
-    "REVOKE_PERMISSION": "account_status",
-    "ADD_APP_INSTALL_CONTROL_RULE": "process_blocks",
-    "DELETE_APP_INSTALL_CONTROL_RULE": "process_blocks",
-    "SET_MUTE_POLICY": "host_isolation",
-    "SET_DISABLE_POLICY": "host_isolation",
-    "UPDATE_WATCH_DIRS": "file_quarantine",
-    "UPDATE_IOC_RULES": "ip_blocks",
+    "block_ip": "ip_blocks",
+    "block_domain": "domain_blocks",
+    "isolate_host": "host_isolation",
+    "quarantine_file": "file_quarantine",
+    "block_process": "process_blocks",
+    "scan_host_for_virus": "virus_scans",
+    "disable_account": "account_status",
+    "force_logout": "account_status",
+    "reset_password": "account_status",
+    "revoke_token": "account_status",
 }
 _ROLLBACK_EFFECT: dict[
     str,
     tuple[str, str, str | None, str | None, str | None],
 ] = {
-    "DELETE_APP_RUNNING_CONTROL_RULE": ("blocked_processes", "blocked", None, "process_blocks", "allowed"),
-    "DELETE_APP_INSTALL_CONTROL_RULE": ("blocked_processes", "blocked", None, "process_blocks", "allowed"),
-    "SET_MUTE_POLICY": ("isolated_hosts", "applied", None, "host_isolation", "connected"),
-    "SET_DISABLE_POLICY": ("isolated_hosts", "applied", None, "host_isolation", "connected"),
-    "UPDATE_WATCH_DIRS": ("quarantined_files", "applied", None, "file_quarantine", "present"),
+    "unblock_ip": ("blocked_ips", "blocked", None, "ip_blocks", "allowed"),
+    "unblock_domain": (
+        "blocked_domains",
+        "blocked",
+        None,
+        "domain_blocks",
+        "allowed",
+    ),
+    "cancel_host_isolation": (
+        "isolated_hosts",
+        "isolated",
+        None,
+        "host_isolation",
+        "connected",
+    ),
+    "restore_file": (
+        "quarantined_files",
+        "quarantined",
+        None,
+        "file_quarantine",
+        "present",
+    ),
+    "restore_account": ("accounts", "disabled", None, "account_status", "enabled"),
+    "close_false_positive_ticket": ("tickets", "open", "closed", None, None),
 }
 _REVERSED_OBSERVATION_STATUS = {
     "blocked": "allowed",
@@ -1044,7 +1065,7 @@ class MockToolProvider:
         namespace, state_status = _TOOL_STATE[tool_name]
         artifact_id = (
             f"scan-{hashlib.sha256(f'{job.job_id}:{target}'.encode()).hexdigest()[:8]}"
-            if False
+            if tool_name == "scan_host_for_virus"
             else None
         )
         record = MockStateRecord(
@@ -1067,7 +1088,7 @@ class MockToolProvider:
             key=target,
             record=record.model_dump(mode="json"),
             desired_status=state_status,
-            allow_update=True,
+            allow_update=tool_name == "scan_host_for_virus",
             capacity=self.config.capacity_limits.get(namespace),
         )
         if code == "capacity_exceeded":
@@ -1141,7 +1162,7 @@ class MockToolProvider:
                     **common,
                 )
             )
-        if not never_visible and tool_name in {"IOC_BLOCK", "DISCONNECT_WIFI"}:
+        if not never_visible and tool_name in {"block_ip", "isolate_host"}:
             traffic_status = "flowing" if reverse else "dropped"
             await self.state.set_observation(
                 MockObservationRecord(
@@ -1611,7 +1632,7 @@ def get_tool_execution_context(
     now = _utc_now()
     return ToolExecutionContext(
         event_id=new_event_id(f"mock-tool|{digest}", now),
-        action_id=f"act-{digest[:32]}",
+        action_id=f"act-{digest[:8]}",
         idempotency_key=f"mock-tool:{digest}",
     )
 
@@ -1686,7 +1707,7 @@ async def write_xdr_entity_effect_observation(
             **common,
         )
     )
-    if entity_action_code in {"IOC_BLOCK", "DISCONNECT_WIFI"}:
+    if entity_action_code in {"block_ip", "isolate_host"}:
         await state.set_observation(
             MockObservationRecord(
                 surface="traffic",
@@ -1697,37 +1718,7 @@ async def write_xdr_entity_effect_observation(
         )
 
 
-_PROBE_NOT_MOCKED = frozenset(
-    {
-        "ADD_APP_RUNNING_CONTROL_RULE",
-        "DELETE_APP_RUNNING_CONTROL_RULE",
-        "ADD_APP_INSTALL_CONTROL_RULE",
-        "DELETE_APP_INSTALL_CONTROL_RULE",
-        "REVOKE_PERMISSION",
-        "SET_MUTE_POLICY",
-        "SET_DISABLE_POLICY",
-        "UPDATE_WATCH_DIRS",
-        "UPDATE_IOC_RULES",
-        "UNINSTALL_BUNDLE",
-        "GRANT_PERMISSION",
-        "DISCONNECT_WIFI",
-        "DISABLE_BLUETOOTH",
-        "SET_CLIPBOARD_POLICY",
-        "SET_DISALLOWED_RUNNING_BUNDLES",
-        "IOC_BLOCK",
-    }
-)
-
-
 async def execute_mock_response_tool(tool_name: str, params: dict[str, Any]) -> dict[str, Any]:
-    if tool_name in _PROBE_NOT_MOCKED:
-        return {
-            "status": "failed",
-            "provider_code": "not_probe_command",
-            "provider_message": "probe actions succeed only after COMMAND_RECEIPT readback",
-            "simulated": False,
-            "params": params,
-        }
     return await get_mock_tool_provider().execute(tool_name, params)
 
 

@@ -210,7 +210,7 @@ class TriageLLMResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    event_type: EventType = EventType.A1_PROCESS
+    event_type: EventType = EventType.OTHER
     entities: EntitySet = Field(default_factory=EntitySet)
     decision_summary: str = Field(default="", max_length=_MAX_TRIAGE_SUMMARY_CHARS)
     # Deprecated ISSUE-131: legacy key retained for parse compatibility only.
@@ -234,10 +234,10 @@ class TriageLLMResponse(BaseModel):
             return value
         if isinstance(value, str):
             try:
-                return EventType(value.strip().upper())
+                return EventType(value)
             except ValueError:
-                return EventType.A1_PROCESS
-        return EventType.A1_PROCESS
+                return EventType.OTHER
+        return EventType.OTHER
 
     @field_validator("decision_summary")
     @classmethod
@@ -253,26 +253,29 @@ class TriageLLMResponse(BaseModel):
 # Compact contract: one short shape example (not multi-entity few-shots).
 # entity_id is optional — server fills it when omitted (ISSUE-251).
 TRIAGE_SYSTEM_PROMPT: str = (
-    "You are an OpenHarmony EDR security triage specialist. Return a single JSON object only "
+    "You are a security triage specialist. Return a single JSON object only "
     "(no markdown fences, no commentary) with shape:\n"
     '{"event_type":"<enum>","entities":{"accounts":[],"hosts":[],"ips":[],'
     '"domains":[],"processes":[],"files":[]},"decision_summary":"<short>"}\n\n'
-    "event_type must be exactly one of: A1_PROCESS, A2_FILE, A3_NETWORK, "
-    "A4_MEM_INJECT, A5_PERSISTENCE, A7_BASELINE, A8_HAP_PERM, A9_SYS_LOG, B1_DSOFTBUS.\n\n"
+    "event_type must be exactly one of: data_exfiltration, insider_threat, "
+    "malicious_process, suspicious_domain, lateral_movement, host_compromise, "
+    "account_anomaly, other.\n\n"
     "Entity object fields (omit entity_id if unsure — server will assign):\n"
+    '- accounts: {"username":"..."}\n'
     '- hosts: {"hostname":"..."}\n'
     '- ips: {"address":"...","scope":"external|internal|unknown"}\n'
     '- domains: {"fqdn":"..."}\n'
     '- processes: {"name":"..."}\n'
     '- files: {"name":"..."}\n'
-    "Do not emit accounts. Use empty lists for absent categories. decision_summary max 512 chars; "
+    "Use empty lists for absent categories. decision_summary max 512 chars; "
     "never include chain-of-thought.\n\n"
     "When structured ticket fields are provided in the user message, only "
     "extract entities that appear in the alert text or those structured fields.\n\n"
     "Minimal example:\n"
-    '{"event_type":"A1_PROCESS","entities":{"accounts":[],"hosts":[{"hostname":"ohos-dev-01"}],'
-    '"ips":[],"domains":[],"processes":[{"name":"/data/local/tmp/dropper"}],"files":[]},'
-    '"decision_summary":"Suspicious binary executed from /data/local/tmp."}'
+    '{"event_type":"account_anomaly","entities":{"accounts":[{"username":'
+    '"svc-backup"}],"hosts":[{"hostname":"PC-OPS-01"}],"ips":[{"address":'
+    '"10.50.1.10","scope":"internal"}],"domains":[],"processes":[],"files":[]},'
+    '"decision_summary":"Single failed login from internal IP."}'
 )
 
 

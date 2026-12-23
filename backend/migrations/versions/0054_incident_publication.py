@@ -65,7 +65,7 @@ def upgrade() -> None:
                 LATERAL jsonb_array_elements(weak_context) AS step
         ), changed AS (
             SELECT b.observation_id, b.source_tenant_id,
-                CASE WHEN b.source_product IN ('ohos_edr_probe','ohos_probe') THEN
+                CASE WHEN b.source_product IN ('mock_xdr','mock_xdr') THEN
                     nullif(btrim(coalesce(nullif(b.normalized_attributes->>'device_id', ''),
                                          b.normalized_attributes->>'hostname')), '') END AS device
             FROM cited JOIN behavior_observation b ON b.supersedes_observation_id=cited.id

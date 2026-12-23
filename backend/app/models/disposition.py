@@ -29,44 +29,27 @@ from app.models.enums import (
     WritebackStatus,
 )
 
-PROBE_OPERATOR_EFFECT_SPECS: dict[str, tuple[str, str]] = {
-    "ISOLATE_HOST": ("host", "isolated"),
-    "RELEASE_HOST_ISOLATION": ("host", "released"),
-    "GET_HOST_ISOLATION": ("host", "observed"),
-    "KILL_NATIVE_PROCESS": ("process", "terminated"),
-    "QUARANTINE_FILE": ("file", "quarantined"),
-    "RESTORE_QUARANTINED_FILE": ("file", "restored"),
-    "COLLECT_EVIDENCE": ("host", "collected"),
-}
-
 ENTITY_ACTION_EFFECT_SPECS: dict[str, tuple[str, str]] = {
-    **PROBE_OPERATOR_EFFECT_SPECS,
-    "ADD_APP_RUNNING_CONTROL_RULE": ("process", "blocked"),
-    "DELETE_APP_RUNNING_CONTROL_RULE": ("process", "allowed"),
-    "REVOKE_PERMISSION": ("process", "revoked"),
-    "ADD_APP_INSTALL_CONTROL_RULE": ("process", "blocked"),
-    "DELETE_APP_INSTALL_CONTROL_RULE": ("process", "allowed"),
-    "SET_MUTE_POLICY": ("host", "applied"),
-    "SET_DISABLE_POLICY": ("host", "applied"),
-    "UPDATE_WATCH_DIRS": ("file", "applied"),
-    # P0-04：写 IOC 是检测规则更新，不等于防火墙已阻断 IP 流量；
-    # 检测命中与阻断读回必须分开显示，不得据此宣称流量已被阻断。
-    "UPDATE_IOC_RULES": ("ip", "detection_rule_updated"),
+    "block_ip": ("ip", "blocked"),
+    "block_domain": ("domain", "blocked"),
+    "block_process": ("process", "blocked"),
+    "isolate_host": ("host", "isolated"),
+    "quarantine_file": ("file", "quarantined"),
+    "disable_account": ("account", "disabled"),
+    "force_logout": ("account", "logged_out"),
+    "reset_password": ("account", "reset"),
+    "revoke_token": ("account", "revoked"),
+    "scan_host_for_virus": ("host", "scanned"),
 }
 
 # Primary type in ENTITY_ACTION_EFFECT_SPECS is the effect status key.
 # These extras are the other canonical prefixes the same opcode may carry.
 ENTITY_ACTION_EXTRA_TARGET_TYPES: dict[str, frozenset[str]] = {
-    "COLLECT_EVIDENCE": frozenset({"file", "process"}),
-    "ADD_APP_RUNNING_CONTROL_RULE": frozenset({"host"}),
-    "DELETE_APP_RUNNING_CONTROL_RULE": frozenset({"host"}),
-    "REVOKE_PERMISSION": frozenset({"host"}),
-    "ADD_APP_INSTALL_CONTROL_RULE": frozenset({"host"}),
-    "DELETE_APP_INSTALL_CONTROL_RULE": frozenset({"host"}),
-    "SET_MUTE_POLICY": frozenset({"process"}),
-    "SET_DISABLE_POLICY": frozenset({"process"}),
-    "UPDATE_WATCH_DIRS": frozenset({"host", "process"}),
-    "UPDATE_IOC_RULES": frozenset({"domain", "file", "host", "process"}),
+    "block_ip": frozenset({"host"}),
+    "block_domain": frozenset({"host"}),
+    "block_process": frozenset({"host"}),
+    "isolate_host": frozenset({"ip"}),
+    "quarantine_file": frozenset({"host"}),
 }
 
 

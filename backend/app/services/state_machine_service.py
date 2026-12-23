@@ -473,10 +473,8 @@ class StateMachineService:
 
                 # 2. Build authoritative TransitionContext from DB state.
                 reference = row.creation_source_ref or {}
-                native_probe = reference.get("source_product") in ("ohos_edr_probe", "ohos_probe")
-                local_close = target is EventStatus.CLOSED and native_probe and op.startswith("principal:")
                 authoritative_ctx = await _build_authoritative_context(
-                    session, event_id, row, context, local_probe_close=local_close,
+                    session, event_id, row, context,
                 )
 
                 # 3. Validate the edge.

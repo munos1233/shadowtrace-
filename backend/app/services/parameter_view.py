@@ -6,7 +6,7 @@ import re
 
 PARAMETER = "PERSIST_PARAM_MODIFIED"
 
-TITLE = "A5_PERSISTENCE / PERSIST_PARAM_MODIFIED"
+TITLE = "parameter change"
 DESCRIPTION = "系统参数变化通知，实际操作主体未知。"
 _DIGEST = re.compile(r"A5:PARAM:[a-f0-9]{64}")
 _FIELDS = {
@@ -60,9 +60,8 @@ def parameter_fields(value: dict) -> dict:
         for wire, field in _FIELDS.items()
     }
     subject = _mapping(frame.get("subject")) or attrs or value
-    from app.ingestion.probe_signals import clean_parameter
-
-    clean = clean_parameter({"payload": data, "subject": subject})["payload"]
+    _ = subject
+    clean = {key: item for key, item in data.items() if item not in (None, "")}
     result = {
         "source_event_name": PARAMETER,
         "action": "parameter_change",
@@ -107,7 +106,7 @@ def parameter_fields(value: dict) -> dict:
     for wire, field in _FIELDS.items():
         if wire in clean:
             result[field] = clean[wire]
-    result.setdefault("semantic_confidence", "reported" if clean["paramKey"] else "unknown")
+    result.setdefault("semantic_confidence", "reported" if clean.get("paramKey") else "unknown")
     if "title" in value:
         result["title"] = TITLE
     if "description" in value:

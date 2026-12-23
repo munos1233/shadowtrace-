@@ -186,9 +186,6 @@ export const useApprovalStore = create<ApprovalState>((set, get) => {
 
     initGlobalListener() {
       socketClient.connect();
-      // The read-only lab keeps live events but loads approvals only on demand.
-      if (import.meta.env.DEV && import.meta.env.VITE_PROBE_SCOPED === "true" &&
-          import.meta.env.VITE_PROBE_READ_ONLY === "true") return;
       if (!get()._globalSocketUnsub) {
         set({ _globalSocketUnsub: socketClient.onEvent((event) => get()._applySocketEvent(event)) });
       }

@@ -63,7 +63,7 @@ vi.mock("../../src/services/apiClient", async () => {
 function makeItem(over: Partial<EventListItem> = {}): EventListItem {
   return {
     event_id: "evt-1",
-    event_type: "A9_SYS_LOG",
+    event_type: "other",
     title: "Suspicious login",
     status: "new",
     severity: "high",
@@ -144,14 +144,14 @@ describe("EventListPage", () => {
 
   it("passes filter params to listEvents", async () => {
     renderPage(
-      "/events?status=closed&severity=critical&event_type=A9_SYS_LOG&page=2&page_size=10",
+      "/events?status=closed&severity=critical&event_type=other&page=2&page_size=10",
     );
     await waitFor(() => {
       expect(mockListEvents).toHaveBeenCalledWith(
         expect.objectContaining({
           status: "closed",
           severity: "critical",
-          event_type: "A9_SYS_LOG",
+          event_type: "other",
           page: 2,
           page_size: 10,
         }),
@@ -167,13 +167,13 @@ describe("EventListPage", () => {
     const typeSelect = screen.getByTestId("filter-event-type");
     await user.click(within(typeSelect).getByRole("combobox"));
     await waitFor(() => {
-      expect(screen.getByText("A4_MEM_INJECT (内存注入)", { exact: true })).toBeInTheDocument();
+      expect(screen.getByText("恶意进程", { exact: true })).toBeInTheDocument();
     });
-    await user.click(screen.getByText("A4_MEM_INJECT (内存注入)", { exact: true }));
+    await user.click(screen.getByText("恶意进程", { exact: true }));
 
     await waitFor(() => {
       expect(mockListEvents).toHaveBeenLastCalledWith(
-        expect.objectContaining({ event_type: "A4_MEM_INJECT", page: 1 }),
+        expect.objectContaining({ event_type: "malicious_process", page: 1 }),
       );
     });
   });
@@ -232,7 +232,7 @@ describe("EventListPage", () => {
       payload: {
         event_id: "evt-new",
         severity: "critical",
-        event_type: "A4_MEM_INJECT",
+        event_type: "malicious_process",
         created_at: "2026-07-26T10:00:00Z",
       },
     });

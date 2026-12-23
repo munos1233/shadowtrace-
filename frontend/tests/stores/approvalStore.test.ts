@@ -87,14 +87,10 @@ describe("server-paged approval queue", () => {
     expect(get.mock.calls[0][1]?.params.event_id).toBe("deep");
   });
 
-  it("keeps the live socket without scanning the event history in a read-only probe lab", async () => {
-    vi.stubEnv("VITE_PROBE_SCOPED", "true");
-    vi.stubEnv("VITE_PROBE_READ_ONLY", "true");
+  it("starts the approval listener without requiring a probe scope", async () => {
     state().initGlobalListener();
     await Promise.resolve();
     expect(socketClient.connect).toHaveBeenCalled();
-    expect(get).not.toHaveBeenCalled();
-    expect(state()._pollTimer).toBeNull();
   });
 
   it("polls only the scoped current page, without overlapping slow reads or taking the spinner", async () => {

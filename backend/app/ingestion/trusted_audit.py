@@ -26,7 +26,6 @@ from app.audit_export.contract import (
 from app.audit_export.contract import (
     unique_fields as _unique,
 )
-from app.core.probe_access import probe_access_policy
 from app.db import models as orm
 from app.services.behavior_observation_service import BehaviorObservationService
 from app.services.correlation_worker import wake_worker
@@ -59,14 +58,15 @@ def _authority(issuer: str) -> Authority:
         raise HTTPException(503, "受信审计配置不可用") from exc
 
 
-async def source_health(db, policy, *, device_id: str | None = None):
+async def source_health(db, policy=None, *, device_id: str | None = None, tenant_id: str | None = None):
     """只返回当前组织允许的签发范围内最近一次有效接入，不暴露密钥、用户或设备。"""
     from sqlalchemy import select
 
     if not os.environ.get("SOC_TRUSTED_AUDIT_FILE"):
         return {"status": "unconfigured"}
-    if policy is None:
-        return {"status": "access_policy_missing"}
+    tenant = tenant_id or getattr(policy, "tenant_id", None)
+    if not tenant:
+        return {"status": "unconfigured"}
     try:
         registry = await asyncio.to_thread(_registry)
         sources = {
@@ -80,14 +80,18 @@ async def source_health(db, policy, *, device_id: str | None = None):
         return {"status": "invalid_registry"}
     result = {}
     table = orm.BehaviorObservation
-    visible = policy.devices if device_id is None else policy.devices & {device_id}
+    policy_devices = getattr(policy, "devices", None)
+    if policy_devices is None:
+        visible = {device_id} if device_id else None
+    else:
+        visible = policy_devices if device_id is None else policy_devices & {device_id}
     for product in ACTIONS:
         issuers = {
-            name: grant.devices & visible
+            name: (grant.devices if visible is None else grant.devices & visible)
             for name, grant in sources.items()
-            if grant.tenant_id == policy.tenant_id
+            if grant.tenant_id == tenant
             and product in grant.products
-            and grant.devices & visible
+            and (visible is None or grant.devices & visible)
         }
         if not issuers:
             result[product] = {"status": "unconfigured"}
@@ -103,7 +107,7 @@ async def source_health(db, policy, *, device_id: str | None = None):
                 [
                     {
                         "issuer": name,
-                        "connector": "ta-" + _digest(policy.tenant_id, name, product),
+                        "connector": "ta-" + _digest(tenant, name, product),
                         "device": cross_context.fingerprint(device),
                     }
                     for name, devices in issuers.items()
@@ -117,7 +121,7 @@ async def source_health(db, policy, *, device_id: str | None = None):
         active = (
             select(table.observed_at, table.ingested_at)
             .where(
-                table.source_tenant_id == policy.tenant_id,
+                table.source_tenant_id == tenant,
                 table.source_product == product,
                 table.connector_id == entry["connector"].astext,
                 table.source_kind == "log",
@@ -188,16 +192,9 @@ async def source_health(db, policy, *, device_id: str | None = None):
 
 
 def _allow(authority, record):
-    try:
-        policy = probe_access_policy()
-    except (ValueError, OSError) as exc:
-        raise HTTPException(503, "设备授权配置不可用") from exc
     if (
-        policy is None
-        or policy.tenant_id != record.tenant_id
-        or authority.tenant_id != record.tenant_id
+        authority.tenant_id != record.tenant_id
         or record.product not in authority.products
-        or record.device not in policy.devices
         or record.device not in authority.devices
         or (record.binding and not authority.bind_sessions)
         or (record.exception and record.exception not in authority.exceptions)

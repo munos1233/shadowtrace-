@@ -197,11 +197,7 @@ export function useEventDetail(eventId: string | undefined) {
         setEvidenceDetail(null);
       }
 
-      const newProbe = nextEvent?.event.status === "new" &&
-        ["ohos_edr_probe", "ohos_probe"].includes(nextEvent.event.creation_source_ref?.source_product ?? "");
-      if (isAll && newProbe && !nextEvent?.event.event_context_snapshot?.report) {
-        setReport(null);
-      } else if (isAll || resource === "event") {
+      if (isAll || resource === "event") {
         try {
           const reportResult = await getReport(eventId);
           if (mountedRef.current) {

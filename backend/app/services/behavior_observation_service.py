@@ -12,7 +12,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.errors import ResourceNotFoundError, ValidationError
-from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.models.behavior_observation import (
     BehaviorEntityRef,
@@ -197,7 +196,7 @@ class BehaviorObservationService:
         attrs = row.normalized_attributes
         device = attrs.get("device_id") or attrs.get("hostname")
         key = None
-        if row.source_product in PROBE_PRODUCTS and isinstance(device, str) and device.strip():
+        if isinstance(device, str) and device.strip():
             key = hashlib.sha256(device.strip().encode()).hexdigest()
         bound = attrs.get("account_session_id")
         session_key = (

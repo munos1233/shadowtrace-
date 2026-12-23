@@ -94,14 +94,6 @@ def current_evidence(ids):
         .exists()
     )
     active = ~replaced & ~pending
-    if ids is orm.ProbeIncident.observation_ids:
-        # 旧版没有执行判词。迁移触发重算，完成前不允许用旧版研判或读取当前详情。
-        timeline = orm.ProbeIncident.timeline
-        checked = timeline.contains(
-            [{"relation_code": "execution", "execution_status": "observed"}]
-        )
-        renamed = timeline.contains([{"relation_code": "object_rename"}])
-        active &= checked & case((renamed, ~_move_conflict(evidence)), else_=True)
     return active
 
 
@@ -190,13 +182,12 @@ def current_candidate():
 
 
 def archive(
-    db: AsyncSession, row: orm.ProbeIncident | orm.CrossDomainIncident, revision: int, reason: str
+    db: AsyncSession, row: orm.CrossDomainIncident, revision: int, reason: str
 ) -> None:
     from app.services.incident_model_review import case_version
 
     if row.publication_version >= revision:
         raise StaleSnapshot()
-    probe = isinstance(row, orm.ProbeIncident)
     # 仅冻结已公开的案件字段和证据引用。原始观察、人工结论保留各自的访问边界。
     snapshot_body = {}
     for field in row.__table__.columns:
@@ -209,8 +200,8 @@ def archive(
             source_tenant_id=row.source_tenant_id,
             incident_id=row.incident_id,
             revision=row.publication_version,
-            family="probe" if probe else "cross",
-            scope_key=row.device_id if probe else row.account_id,
+            family="cross",
+            scope_key=row.account_id,
             retired_by=revision,
             reason=reason,
             case_version=case_version(row) if probe else None,

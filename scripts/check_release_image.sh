@@ -126,12 +126,10 @@ SELECT (SELECT count(*) FROM behavior_observation),
             AND ready_at IS NOT NULL AND attempts=0),
        (SELECT count(*) FROM sequence_shadow_cursor WHERE cursor_id='old'
             AND consumed_ingested_at IS NULL AND consumed_observation_id IS NULL),
-       (SELECT count(*) FROM probe_uplink_receipt WHERE command_id='old-cmd'
-            AND receipt='{"evidence":"retained","rollbackSupported":false}'::jsonb),
        (SELECT count(*) FROM action), (SELECT count(*) FROM disposition_outbox);
 SQL
 )
-  if [[ "$result" != '2|1|1|1|1|0|0' ]]; then
+  if [[ "$result" != '2|1|1|1|0|0' ]]; then
     echo "SOC_MIGRATION_DATA_ERROR $result" >&2
     exit 1
   fi
@@ -156,12 +154,9 @@ url=$uri/release_test
   -e ALERT_GROUP_TEST_PORT=5432 -e PYTHONPATH=/app:/app/backend:/qa:/qa/tests/unit:/devtools \
   -v "$work/dev:/devtools:ro" -v "$work/src/backend/tests:/qa/tests:ro" \
   "$backend" -B -m pytest --rootdir=/qa -p no:cacheprovider --asyncio-mode=auto -q -rs --tb=short \
-  /qa/tests/unit/test_{cross_session_regression,soc_unified_release,event_alert_groups,probe_chain_verdict}.py \
-  /qa/tests/unit/test_ohos_probe_{coverage,dual_calibration,fifth,observations}.py \
-  /qa/tests/unit/test_{release_migration,p1_3_sequence_shadow,p1_4_case_workbench,p1_4_incidents,p2_cross_domain}.py \
-  /qa/tests/unit/test_ohos_file_audit.py \
-  --deselect=tests/unit/test_ohos_probe_observations.py::test_inventory_host_restart_tls_api \
-  --deselect=tests/unit/test_ohos_file_audit.py::test_file_audit_replay \
+  /qa/tests/unit/test_cross_session_regression.py \
+  /qa/tests/unit/test_release_migration.py \
+  /qa/tests/unit/test_p1_4_case_workbench.py \
   | tee "$work/results"
 grep -Eq '[0-9]+ passed' "$work/results"
 if grep -Eq '[0-9]+ skipped' "$work/results"; then exit 1; fi

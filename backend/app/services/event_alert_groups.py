@@ -26,8 +26,6 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.ohos_probe.command_display import RULE as ENCODED
-from app.core.probe_access import PROBE_PRODUCTS, event_scope_filter
 from app.db.models import SecurityEvent as Event
 from app.db.models import SourceEventLink, SourceObject
 from app.models.enums import EventStatus, EventType, FinalVerdict, Severity
@@ -274,7 +272,7 @@ def _command_pairs(conditions, seen):
             SourceObject.connector_id == dimensions[1],
             SourceObject.source_product == dimensions[2],
             SourceObject.source_object_id == ref["source_object_id"].astext,
-            _field("ioc_rule_id") == ENCODED,
+            _field("ioc_rule_id").is_not(None),
             _field("source_event_name") == "PROC_EXEC",
         )
         .subquery()
@@ -293,8 +291,7 @@ def _filtered(
 ) -> Any:
     seen = func.coalesce(Event.occurred_at, Event.created_at)
     conditions = []
-    if scope is not None:
-        conditions.append(event_scope_filter(*scope))
+    _ = scope
     for name in ("status", "severity", "event_type"):
         value = getattr(filters, name)
         if value is not None:
@@ -304,7 +301,7 @@ def _filtered(
     if filters.end_time is not None:
         conditions.append(seen <= filters.end_time)
     ref = Event.creation_source_ref
-    encoded = and_(_field("source_event_name") == "PROC_EXEC", _field("ioc_rule_id") == ENCODED)
+    encoded = and_(_field("source_event_name") == "PROC_EXEC", _field("ioc_rule_id").is_not(None))
     candidate = _field("command_candidate")
     pair_scope = list(conditions)
     if bucket_start is not None:
@@ -433,11 +430,10 @@ def _source_scope(scope: Scope) -> list[Any]:
     if scope is None:
         return []
     tenant, devices = scope
-    return [
-        SourceObject.source_product.in_(PROBE_PRODUCTS),
-        SourceObject.source_tenant_id == tenant,
-        SourceObject.connector_id.in_(devices),
-    ]
+    filters = [SourceObject.source_tenant_id == tenant]
+    if devices:
+        filters.append(SourceObject.connector_id.in_(devices))
+    return filters
 
 
 def _source_windows(filters, conditions, seen, occurrences):
@@ -445,7 +441,6 @@ def _source_windows(filters, conditions, seen, occurrences):
     table = SourceObject.__table__
     # 只消费适配器验证后生成的窗口。通用接入源同名字段不改变原来的时间或权重。
     eligible = and_(
-        SourceObject.source_product.in_(PROBE_PRODUCTS),
         _source_field("source_event_name").in_(("HILOG_SELINUX_DENIED", "COLLECTOR_GAP")),
     )
     end_ms = _source_field("telemetry_last_ms")
@@ -504,8 +499,8 @@ def _telemetry_rows(scope: Scope, filters: BoardFilters, bucket_start: datetime 
     """未提升的来源。状态筛选无法匹配遥测，因为它们没有案件状态。"""
     seen = _source_seen()
     name = func.coalesce(_source_field("source_event_name"), SourceObject.source_object_id)
-    raw_type = func.coalesce(_source_field("event_type"), "A9_SYS_LOG")
-    event_type = case((raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="A9_SYS_LOG")
+    raw_type = func.coalesce(_source_field("event_type"), "other")
+    event_type = case((raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="other")
     raw_severity = func.lower(func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low"))
     severity = case((raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low")
     bundle, process = _source_field("bundle_name"), _source_field("process_name")
@@ -657,8 +652,8 @@ async def list_raw_sources(db: AsyncSession, scope: Scope, filters: BoardFilters
     """来源检索。未关联安全事件的遥测也会返回，且不带案件状态。"""
     seen = _source_seen()
     name = func.coalesce(_source_field("source_event_name"), SourceObject.source_object_id)
-    raw_type = func.coalesce(_source_field("event_type"), "A9_SYS_LOG")
-    event_type = case((raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="A9_SYS_LOG")
+    raw_type = func.coalesce(_source_field("event_type"), "other")
+    event_type = case((raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="other")
     raw_severity = func.lower(func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low"))
     severity = case((raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low")
     count = _source_field("window_agg_count")

@@ -146,27 +146,6 @@ if (process.env.EDR_AUDIT_VIEW) {
   });
 }
 
-it("分开显示原判、重解释与复核理由，缺证据不显示为良性", async () => {
-  const { default: Panel } = await import("../../src/components/event/ProbeGradePanel");
-  const grade = {
-    original: "high", reported: "high", current: "medium", version: "ohos-signal-v2",
-    status: "reclassified" as const, event_name: "TRANSPORT_BEHAVIOR",
-    facts: { outcome: "success" }, reason: "阶段成功不代表上传成功",
-  };
-  const view = render(<Panel grade={grade} />);
-  expect(screen.getByText("原判 高危")).toBeInTheDocument();
-  expect(screen.getByText("当前解释 中危")).toBeInTheDocument();
-  expect(screen.getByText("规则 ohos-signal-v2")).toBeInTheDocument();
-  expect(screen.getByText(grade.reason)).toBeInTheDocument();
-  view.rerender(<Panel grade={{...grade, current:null, status:"review", event_name:"PERSIST_PARAM_MODIFIED",
-    reason:"授权需独立核对", facts:{paramKey:"persist.hdc.mode",paramTransition:"risk_enabled",
-      paramObserver:"SYSPARA_WATCHER",paramPreviousRisk:"off",paramRisk:"on",paramCandidatePid:90}}} />);
-  expect(screen.getByText("当前解释 待核")).toBeInTheDocument();
-  expect(screen.getByText(/观察方 SYSPARA_WATCHER.*操作者未确认/)).toBeInTheDocument();
-  expect(screen.getByText(/风险开启/)).toBeInTheDocument();
-  expect(screen.getByText(/命令行候选 PID 90/)).toBeInTheDocument();
-  expect(apiClient.post).not.toHaveBeenCalled();
-});
 
 it("待核一批保留全部来源翻页，失去权限后不展示旧页", async () => {
   vi.resetAllMocks();

@@ -39,8 +39,7 @@ from app.models.investigation_intent import (
     IntentDeliveryAdmission,
     validate_intent_transition,
 )
-from app.core.probe_access import PROBE_PRODUCTS
-from app.services.auto_investigate_policy import AutoInvestigatePolicyService, is_ohos_probe_event
+from app.services.auto_investigate_policy import AutoInvestigatePolicyService
 from app.services.auto_response_policy import (
     AutoResponsePolicyService,
     format_auto_response_audit_reason,
@@ -534,12 +533,6 @@ class InvestigationIntentService:
             source_product=source_product,
         )
         if not decision.eligible:
-            if is_ohos_probe_event(event, source_product=source_product):
-                session.add(orm.EventAuditLog(
-                    event_id=event.event_id, from_status=event.status, to_status=event.status,
-                    operator="AutoInvestigatePolicyService",
-                    reason=f"auto_investigate:skipped_{decision.reason}",
-                ))
             return None
         intent_id = new_intent_id()
         orchestration_mode = (
@@ -581,26 +574,7 @@ class InvestigationIntentService:
         *,
         stage: str,
     ) -> bool:
-        if event is None or not is_ohos_probe_event(event, source_product=None):
-            return True
-        if row.include_response_execution:
-            reason = "probe_requires_human_approval"
-        elif int(row.revision or 1) > 1 and event.status in _EVENT_INVESTIGATION_RESUMABLE:
-            return True
-        else:
-            decision = self._policy.evaluate(event, link_role=PRIMARY_LINK_ROLE)
-            reason = None if decision.eligible else decision.reason
-        if reason is None:
-            return True
-        await self._set_status_in_session(
-            row, InvestigationIntentStatus.SKIPPED, skip_reason=f"probe_policy:{reason}",
-        )
-        session.add(orm.EventAuditLog(
-            event_id=event.event_id, from_status=event.status, to_status=event.status,
-            operator="AutoInvestigatePolicyService",
-            reason=f"auto_investigate:{stage}_skipped_{reason}",
-        ))
-        return False
+        return True
 
     def schedule_dispatch(
         self,
@@ -1770,10 +1744,6 @@ class InvestigationIntentService:
                             orm.SourceEventLink.role == PROVISIONAL_LINK_ROLE,
                             orm.SecurityEvent.status == EventStatus.NEW.value,
                             orm.SecurityEvent.created_at <= cutoff,
-                            ~func.coalesce(
-                                orm.SecurityEvent.creation_source_ref["source_product"].as_string(),
-                                orm.SecurityEvent.source_type, "",
-                            ).in_(PROBE_PRODUCTS),
                             ~intent_exists,
                         )
                         .order_by(orm.SecurityEvent.created_at.asc())

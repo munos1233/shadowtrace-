@@ -34,58 +34,12 @@ from app.db.base import Base
 _TS = DateTime(timezone=True)
 
 
-class ProbeUplinkReceipt(Base):
-    """同一探针交付 ID 的回执和处置结果在一个事务内提交。"""
 
-    __tablename__ = "probe_uplink_receipt"
-    __table_args__ = (
-        Index("ix_probe_receipt_device_command_time", "device_id", "command_id", "committed_at"),
-        Index("ix_probe_receipt_device_time", "device_id", "committed_at"),
-    )
-
-    device_id: Mapped[str] = mapped_column(String, primary_key=True)
-    delivery_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    command_id: Mapped[str] = mapped_column(String, nullable=False)
-    receipt: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
-    committed_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-
-
-class ProbeEvidenceDownloadAudit(Base):
-    __tablename__ = "probe_evidence_download_audit"
-    __table_args__ = (Index("ix_probe_evidence_audit_device_command", "device_id", "command_id"),)
-
-    download_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    device_id: Mapped[str] = mapped_column(String, nullable=False)
-    command_id: Mapped[str] = mapped_column(String, nullable=False)
-    artifact_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    principal: Mapped[str] = mapped_column(String, nullable=False)
-    status: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-
-
-class ProbeObservation(Base):
-    """每设备每种观测一行，确认记录、待组装页和已发布快照在同一事务。"""
-
-    __tablename__ = "probe_observation"
-    __table_args__ = (
-        Index(
-            "ix_probe_signature_waiting", "device_id",
-            postgresql_where=text("kind = 'SIGNATURE_PENDING' AND state->'waiting' <> '{}'::jsonb"),
-        ),
-    )
-
-    device_id: Mapped[str] = mapped_column(String, primary_key=True)
-    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
-    state: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
 
 
 class SecurityEvent(Base):
     __tablename__ = "security_event"
     __table_args__ = (
-        Index("ix_probe_command_pair", text("(coalesce(occurred_at,created_at))"), "event_id",
-              postgresql_where=text(
-                  "raw_alert_snapshot#>>'{normalized,command_candidate}' IS NOT NULL"
-              )),
         Index("ix_event_correlation", text("(creation_source_ref->>'source_tenant_id')"),
               text("(creation_source_ref->>'source_object_id')")),
     )
@@ -129,20 +83,6 @@ class SecurityEvent(Base):
     row_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
-class ProbeEvidenceReview(Base):
-    """冻结一次人工发起的证据复核。旧结论保留，不覆盖案件状态或原始告警。"""
-
-    __tablename__ = "probe_evidence_review"
-    event_id: Mapped[str] = mapped_column(
-        String, ForeignKey("security_event.event_id"), primary_key=True
-    )
-    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
-    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
-    principal: Mapped[str] = mapped_column(String, nullable=False)
-    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
-    assessment: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-
 
 class SourceObject(Base):
     """Stores the SourceReference full field set plus mutable current_* state.
@@ -155,19 +95,6 @@ class SourceObject(Base):
     __table_args__ = (
         Index("ix_trusted_audit_health", "source_tenant_id", "source_product", "ingested_at",
               postgresql_where=text("source_object_type='trusted-audit-v1' AND source_kind='log'")),
-        Index("ix_probe_collector_gaps", "source_tenant_id", "connector_id",
-              text("(raw_payload#>>'{source,layer}')"), "ingested_at", "source_record_id",
-              postgresql_where=text(
-                  "source_kind='alert' AND source_product IN ('ohos_edr_probe','ohos_probe') "
-                  "AND raw_payload#>>'{source,eventName}'='COLLECTOR_GAP' "
-                  "AND raw_payload#>>'{source,layer}' IN ('KERNEL_AUDIT','KERNEL_INOTIFY')"
-              )),
-        Index("ix_probe_ransomware_window", "source_tenant_id", "source_product", "connector_id",
-              text("(left(raw_payload->>'bootId', 37))"),
-              text("(md5(raw_payload#>>'{payload,directory}'))"), "source_updated_at",
-              postgresql_where=text(
-                  "source_kind='alert' AND raw_payload#>>'{source,eventName}'='RANSOMWARE_ACTIVITY'"
-              )),
         UniqueConstraint(
             "source_product",
             "source_tenant_id",
@@ -220,16 +147,6 @@ class SourceObject(Base):
         _TS, server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
-
-class ProbeSignatureArchive(Base):
-    """每个来源修订仅一行，保留旧修订并随来源清理。"""
-
-    __tablename__ = "probe_signature_archive"
-    source_record_id: Mapped[str] = mapped_column(
-        String, ForeignKey("source_object.source_record_id", ondelete="CASCADE"), primary_key=True
-    )
-    source_revision: Mapped[int] = mapped_column(Integer, primary_key=True)
-    evidence: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
 
 
 class SourceConnector(Base):
@@ -447,13 +364,6 @@ class ActionTargetResult(Base):
     raw_result: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 
 
-class ProbeDeliveryHealth(Base):
-    __tablename__ = "probe_delivery_health"
-    consumer: Mapped[str] = mapped_column(String, primary_key=True)
-    completed_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
-    last_claim_at: Mapped[datetime | None] = mapped_column(_TS)
-    claimed: Mapped[int] = mapped_column(Integer, nullable=False)
-
 
 class DispositionOutbox(Base):
     """Reliable writeback outbox; the source of truth for writeback delivery.
@@ -485,20 +395,11 @@ class DispositionOutbox(Base):
                 "superseded_by_disposition_id IS NULL AND intent_kind = 'event_status_update'"
             ),
         ),
-        Index("ix_probe_ready_age", "created_at",
-              postgresql_where=text("delivery_status='ready' AND intent_kind='entity_action_submit' "
-                                    "AND probe_command_id IS NULL AND superseded_by_disposition_id IS NULL")),
         Index("ix_disposition_outbox_delivery_status", "delivery_status"),
         Index("ix_disposition_outbox_latest_writeback_status", "latest_writeback_status"),
         Index("ix_disposition_outbox_next_retry_at", "next_retry_at"),
         Index("ix_disposition_outbox_lease_expires_at", "lease_expires_at"),
         Index("ix_disposition_outbox_disposition_id", "disposition_id"),
-        Index("uq_disposition_outbox_probe_command", "probe_command_id", unique=True,
-              postgresql_where=text("probe_command_id IS NOT NULL")),
-        Index("ix_disposition_outbox_probe_queue", "probe_device_id", "created_at",
-              postgresql_where=text("probe_dispatch_state = 'queued'")),
-        Index("ix_disposition_outbox_probe_timeout", "probe_claimed_at",
-              postgresql_where=text("probe_dispatch_state = 'in_flight'")),
     )
 
     outbox_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -538,12 +439,6 @@ class DispositionOutbox(Base):
         _TS, server_default=func.now(), onupdate=func.now(), nullable=False
     )
     delivered_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
-    # 探针输送与审批共用 outbox。领取记录提交后，才允许写入设备连接。
-    probe_command_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    probe_device_id: Mapped[str | None] = mapped_column(String, nullable=True)
-    probe_dispatch_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    probe_command_body: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
-    probe_claimed_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
 
 
 class DispositionReceipt(Base):
@@ -837,8 +732,6 @@ class BehaviorObservation(Base):
               postgresql_where=text("source_product='business_audit'")),
         Index("ix_observation_superseded", "supersedes_observation_id",
               postgresql_where=text("supersedes_observation_id IS NOT NULL")),
-        Index("ix_probe_mapping_source", text("(provenance->>'source_record_id')"),
-              postgresql_where=text("action='mapping_signal'")),
         Index("ix_observation_process", "source_tenant_id", "connector_id",
               text("(coalesce(normalized_attributes->>'pid', "
                    "normalized_attributes#>>'{attributes,pid}'))"),
@@ -846,21 +739,6 @@ class BehaviorObservation(Base):
                    "normalized_attributes#>>'{attributes,process_start_ticks}'))"),
               text("(coalesce(nullif(normalized_attributes->>'boot_id',''), "
                    "normalized_attributes#>>'{attributes,boot_id}'))")),
-        Index("ix_probe_fact_link", "source_tenant_id", "connector_id",
-              text("(coalesce(nullif(normalized_attributes->>'boot_id',''), normalized_attributes#>>'{attributes,boot_id}'))"),
-              text("(left(coalesce(normalized_attributes#>>'{attributes,conn_id}', normalized_attributes#>>'{attributes,fileObjectId}'),512))"), "observed_at",
-              postgresql_where=text("left(coalesce(normalized_attributes#>>'{attributes,conn_id}', normalized_attributes#>>'{attributes,fileObjectId}'),512) IS NOT NULL")),
-        Index(
-            "ix_probe_file_path", "source_tenant_id", "connector_id",
-            text("(coalesce(nullif(normalized_attributes->>'boot_id',''), "
-                 "normalized_attributes#>>'{attributes,boot_id}'))"),
-            text("(left(coalesce(normalized_attributes->>'file_path', "
-                 "normalized_attributes#>>'{attributes,file_path}'),512))"),
-            "observed_at",
-            postgresql_where=text("left(coalesce(normalized_attributes->>'file_path', "
-                                  "normalized_attributes#>>'{attributes,file_path}'),512) "
-                                  "IS NOT NULL"),
-        ),
         Index("ix_observation_audit", "source_tenant_id", "source_product",
               text("(normalized_attributes->>'account_id')")),
         Index("ix_audit_process_binding", "source_tenant_id",
@@ -1257,85 +1135,7 @@ class IncidentRevision(Base):
     retired_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
-class ProbeIncident(Base):
-    """Investigation case that references telemetry and detections without copying them."""
 
-    __tablename__ = "probe_incident"
-    __table_args__ = (
-        Index("ix_probe_incident_facts", "observation_ids", postgresql_using="gin"),
-        UniqueConstraint("identity_key", name="uq_probe_incident_identity"),
-    )
-
-    publication_version: Mapped[int] = mapped_column(
-        BigInteger, server_default=text("1"), nullable=False
-    )
-    incident_id: Mapped[str] = mapped_column(String, primary_key=True)
-    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
-    device_id: Mapped[str] = mapped_column(String, nullable=False)
-    boot_id: Mapped[str] = mapped_column(String, nullable=False)
-    file_path: Mapped[str] = mapped_column(String, nullable=False)
-    pid: Mapped[int] = mapped_column(Integer, nullable=False)
-    start_ticks: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    exec_gen: Mapped[int] = mapped_column(Integer, nullable=False)
-    identity_key: Mapped[str] = mapped_column(String, nullable=False)
-    title: Mapped[str] = mapped_column(String, nullable=False)
-    evidence_strength: Mapped[str] = mapped_column(String, nullable=False)
-    missing_steps: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    timeline: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    observation_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    source_object_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    security_event_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    candidate_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    first_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
-    last_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-
-
-class ProbePendingCorrelation(Base):
-    """FD or live-lookup evidence that must not be shown as an established case."""
-
-    __tablename__ = "probe_pending_correlation"
-    __table_args__ = (
-        Index("ix_probe_pending_batch", "source_tenant_id", "device_id", "batch_id"),
-        Index("ix_probe_pending_tail", "batch_id",
-              postgresql_where=text("jsonb_array_length(observation_ids) < 64")),
-        Index("ix_probe_pending_facts", "observation_ids", postgresql_using="gin"),
-        UniqueConstraint("idempotency_key", name="uq_probe_pending_correlation_key"),
-    )
-
-    batch_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    note_id: Mapped[str] = mapped_column(String, primary_key=True)
-    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
-    device_id: Mapped[str] = mapped_column(String, nullable=False)
-    file_path: Mapped[str] = mapped_column(String, nullable=False)
-    reason: Mapped[str] = mapped_column(String, nullable=False)
-    observation_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
-    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-
-
-class ProbeIncidentReview(Base):
-    """One successful model reading of a strong case. It does not change the case."""
-
-    __tablename__ = "probe_incident_review"
-    __table_args__ = (
-        UniqueConstraint(
-            "incident_id",
-            "case_version",
-            name="uq_probe_incident_review_version",
-        ),
-    )
-
-    review_id: Mapped[str] = mapped_column(String, primary_key=True)
-    incident_id: Mapped[str] = mapped_column(String, nullable=False)
-    case_version: Mapped[str] = mapped_column(String(64), nullable=False)
-    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
-    model_name: Mapped[str] = mapped_column(String, nullable=False)
-    conclusion: Mapped[str] = mapped_column(String, nullable=False)
-    step_references: Mapped[list[Any]] = mapped_column(JSONB, nullable=False)
-    principal: Mapped[str] = mapped_column(String, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
 class AuditSessionBaseline(Base):

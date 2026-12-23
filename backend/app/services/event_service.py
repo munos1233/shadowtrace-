@@ -347,16 +347,6 @@ def _entities_from_source_ref(
     return validated.entity_set.model_dump(mode="json")
 
 
-_OHOS_USER_SESSION_FIELDS = (
-    "user_id", "previous_user_id", "user_context_source", "account_operation",
-    "account_operation_code", "previous_state", "new_state",
-)
-_OHOS_EXEC_EVIDENCE_FIELDS = (
-    "command_line_signal", "hap_signature", "executable_integrity", "signature_source_event_id",
-    "signature_evidence",
-)
-
-
 def _normalized_baseline_from_dict(
     normalized: dict[str, Any] | None,
     *,
@@ -406,13 +396,10 @@ def _normalized_baseline_from_dict(
             "process_name",
             "device_id",
             "uid",
-            *_OHOS_EXEC_EVIDENCE_FIELDS,
         ):
             value = normalized.get(key)
             if value is not None and value != "":
                 baseline[key] = value
-        if normalized.get("user_context_source"):
-            baseline.update({key: normalized[key] for key in _OHOS_USER_SESSION_FIELDS if key in normalized})
     if event_type and "event_type" not in baseline:
         baseline["event_type"] = event_type
     return baseline or None
@@ -477,20 +464,16 @@ def _attributes_from_event_row(row: orm.SecurityEvent, creation: SourceReference
         if isinstance(candidate, str) and candidate.strip():
             device_id = candidate.strip()
             break
-    if device_id and creation.source_product in {"ohos_edr_probe", "ohos_probe"}:
-        attributes["device_id"] = device_id
-    elif isinstance(normalized.get("device_id"), str) and str(normalized.get("device_id")).strip():
+    if isinstance(normalized.get("device_id"), str) and str(normalized.get("device_id")).strip():
         attributes["device_id"] = str(normalized.get("device_id")).strip()
+    elif device_id:
+        attributes["device_id"] = device_id
     for key in ("uid", "pid", "bundle_name", "cmdline", "comm", "exe_path"):
         value = normalized.get(key)
         if value in (None, ""):
             value = nested.get(key)
         if value not in (None, ""):
             attributes[key] = value
-    if creation.source_product in {"ohos_edr_probe", "ohos_probe"}:
-        if normalized.get("user_context_source"):
-            attributes.update({key: normalized[key] for key in _OHOS_USER_SESSION_FIELDS if key in normalized})
-        attributes.update({key: normalized[key] for key in _OHOS_EXEC_EVIDENCE_FIELDS if key in normalized})
     return attributes
 
 
@@ -674,7 +657,7 @@ class EventService:
         source_type: str = "file",
         *,
         title: str | None = None,
-        event_type: EventType = EventType.A1_PROCESS,
+        event_type: EventType = EventType.OTHER,
         severity: Severity = Severity.LOW,
         occurred_at: datetime | None = None,
         primary_entity: str | None = None,
@@ -1050,13 +1033,10 @@ class EventService:
         sort_order: str | None = None,
         probe_scope: tuple[str, frozenset[str]] | None = None,
     ) -> EventListResult:
+        _ = probe_scope
         page = max(1, page)
         page_size = min(max(1, page_size), 200)
         filters: list[Any] = []
-        if probe_scope is not None:
-            from app.core.probe_access import event_scope_filter
-
-            filters.append(event_scope_filter(*probe_scope))
         if status is not None:
             filters.append(
                 orm.SecurityEvent.status
@@ -2696,21 +2676,6 @@ class EventService:
                     if promoted is not None:
                         return promoted
 
-                # 探针遥测只保留来源。同一对象的后续版本出现告警条件时才提升一次。
-                from app.ingestion.probe_telemetry import is_probe_product, requires_security_event
-
-                if is_probe_product(ref.source_product, source.source_type):
-                    alert = requires_security_event(source.normalized or {})
-                    if not alert or source_state == "unchanged":
-                        return _CreateBundle(
-                            event=None,
-                            source_record_id=source_record_id,
-                            created=source_state == "insert" and not alert,
-                            idempotent=source_state == "unchanged",
-                            source_object_id=ref.source_object_id,
-                            source_revision=int(obj.current_state_version),
-                        )
-
                 # Fresh event (provisional for orphan alert; primary for incident/other).
                 event = await self._create_new_event(
                     session, source, obj, source_record_id, occurred
@@ -2727,12 +2692,11 @@ class EventService:
                     link_role=link_role,
                     created_or_promoted=True,
                 )
-                probe_update = is_probe_product(ref.source_product, source.source_type) and source_state == "update"
                 return _CreateBundle(
                     event=event,
                     source_record_id=source_record_id,
-                    created=not probe_update,
-                    promoted=probe_update,
+                    created=True,
+                    promoted=False,
                     intent_ids=(intent_id,) if intent_id else (),
                     source_object_id=ref.source_object_id,
                     source_revision=int(obj.current_state_version),
@@ -2791,10 +2755,6 @@ class EventService:
             return connector
         settings = get_settings()
         is_mock = ref.source_product == "mock_xdr" or settings.source_mode == "mock_xdr"
-        is_ohos = (
-            ref.source_product in {"ohos_edr_probe", "ohos_probe"}
-            or settings.source_mode in {"ohos_edr_probe", "ohos_probe"}
-        )
         is_file_or_manual = (source.source_type or "").strip().lower() in {
             "file",
             "manual",
@@ -2804,7 +2764,7 @@ class EventService:
             source_product=ref.source_product,
             source_mode=settings.source_mode,
         )
-        if is_live and not is_ohos:
+        if is_live:
             raise ValidationError(
                 "live connector must be provisioned with explicit disposition_policy_default",
                 error_code="adapter_validation_error",
@@ -2819,7 +2779,7 @@ class EventService:
             display_name=ref.connector_id,
             disposition_policy_default=(
                 DispositionPolicy.REQUIRED.value
-                if is_mock or is_ohos
+                if is_mock
                 else DispositionPolicy.NOT_REQUIRED.value
                 if is_file_or_manual
                 else None
@@ -2854,17 +2814,12 @@ class EventService:
             .with_for_update()
         )
         if existing is not None:
-            apply_revision = None
-            if ref.source_product == "ohos_edr_probe" and ref.source_kind == SourceObjectKind.ALERT:
-                from app.adapters.ohos_probe.exec_revision import revision_update
-
-                apply_revision = revision_update(existing, source)
-            if apply_revision is False or (apply_revision is None and not should_apply_source_update(
+            if not should_apply_source_update(
                 stored_updated_at=existing.current_source_updated_at,
                 stored_token=existing.current_concurrency_token,
                 incoming_updated_at=ref.source_updated_at,
                 incoming_token=ref.source_concurrency_token,
-            )):
+            ):
                 return existing, "unchanged"
             # Mutable current_* only — never overwrite investigation snapshot.
             existing.current_source_status_raw = ref.source_status_raw
@@ -3003,7 +2958,7 @@ class EventService:
             disposition_ref = None
 
         title = source.title or f"{ref.source_kind.value}:{ref.source_object_id}"
-        event_type = source.event_type or EventType.A1_PROCESS
+        event_type = source.event_type or EventType.OTHER
         severity = source.severity or Severity.LOW
         raw_alert_ids = [ref.source_object_id] if ref.source_kind is SourceObjectKind.ALERT else []
         raw_alert_snapshot: dict[str, Any] | None = None
@@ -3023,9 +2978,6 @@ class EventService:
             raw_alert_snapshot = dict(fp_meta)
             if normalized_baseline:
                 raw_alert_snapshot["normalized"] = normalized_baseline
-                probe_severity = normalized_baseline.get("probe_severity")
-                if isinstance(probe_severity, str) and probe_severity:
-                    raw_alert_snapshot["severity"] = probe_severity
 
         row = orm.SecurityEvent(
             event_id=event_id,

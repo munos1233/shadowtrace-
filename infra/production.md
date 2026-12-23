@@ -1,4 +1,4 @@
-# OpenHarmony 中控生产部署
+# ShadowTrace 中控生产部署
 
 此配置运行单组织、单活探针网关。PostgreSQL 和 Redis 只接入数据网。业务 Web 入口绑定宿主机回环地址，由站点的 HTTPS 入口代理。RK3568 的 TLS 入口单独发布到受管网地址。
 
@@ -52,7 +52,7 @@ cd infra
 
 ```bash
 docker run --pull=never --rm --network none --entrypoint python \
-  "ohos-probe-soc-backend:${SOC_IMAGE_TAG:?}" -B -m app.db.release_migration --check
+  "shadowtrace-core-backend:${SOC_IMAGE_TAG:?}" -B -m app.db.release_migration --check
 ```
 
 ## 启动已验收的版本

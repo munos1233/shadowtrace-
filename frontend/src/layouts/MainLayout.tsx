@@ -13,8 +13,6 @@ import {
   DashboardOutlined,
   BookOutlined,
   SafetyCertificateOutlined,
-  CloudServerOutlined,
-  SendOutlined,
 } from "@ant-design/icons";
 import { useApprovalStore } from "../stores/approvalStore";
 import GlobalSearchBox from "../components/search/GlobalSearchBox";
@@ -26,15 +24,10 @@ const menuItems = [
   { key: "/incidents", icon: <FileSearchOutlined />, label: "待调查案件" },
   { key: "/approvals", icon: <CheckCircleOutlined />, label: "审批中心" },
   { key: "/tools-audit", icon: <ToolOutlined />, label: "工具审计" },
-  { key: "/fleet", icon: <CloudServerOutlined />, label: "设备 Fleet" },
-  { key: "/commands", icon: <SendOutlined />, label: "命令回执" },
   { key: "/knowledge/reviews", icon: <BookOutlined />, label: "知识审核" },
   { key: "/detection/governance", icon: <SafetyCertificateOutlined />, label: "影子治理" },
   { key: "/dashboard", icon: <DashboardOutlined />, label: "SOC 大屏" },
 ] satisfies MenuProps["items"];
-
-const scopedMenu = import.meta.env.VITE_PROBE_SCOPED === "true";
-const probePages = new Set(["/events", "/incidents", "/approvals", "/fleet", "/commands"]);
 
 export default function MainLayout() {
   const [collapsed, setCollapsed] = useState(false);
@@ -83,7 +76,7 @@ export default function MainLayout() {
           theme="dark"
           mode="inline"
           selectedKeys={[selectedKey]}
-          items={scopedMenu ? menuItems.filter(({ key }) => probePages.has(key)) : menuItems}
+          items={menuItems}
           onClick={({ key }) => navigate(key)}
         />
       </Sider>
@@ -102,7 +95,7 @@ export default function MainLayout() {
         >
           <span>ShadowTrace — 多 Agent 安全运营系统</span>
           <Space size="middle">
-            {!scopedMenu && <GlobalSearchBox />}
+            <GlobalSearchBox />
             <Badge count={unreadCount} overflowCount={99} onClick={handleBellClick}>
               <BellOutlined style={{ fontSize: 18, cursor: "pointer" }} />
             </Badge>

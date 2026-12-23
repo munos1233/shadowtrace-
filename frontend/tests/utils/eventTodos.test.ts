@@ -12,7 +12,7 @@ import {
 function baseDetail(overrides: Partial<EventDetailResponse> = {}): EventDetailResponse {
   const event = {
     event_id: "evt-1",
-    event_type: "A9_SYS_LOG" as const,
+    event_type: "other" as const,
     title: "test",
     description: "test",
     status: "reporting" as const,

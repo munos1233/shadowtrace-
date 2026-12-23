@@ -2,10 +2,8 @@
 
 import asyncio
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,53 +51,6 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     # production and any mock/simulation mode is active.
     settings = get_settings()
     assert_orchestration_mode(settings)
-    if settings.is_production():
-        from app.adapters.ohos_probe.server import load_device_registry
-        from app.core.probe_access import probe_access_policy
-
-        access_policy = probe_access_policy()
-        if access_policy is None or not settings.trusted_auth_proxy_enabled:
-            raise RuntimeError("生产探针中控需要设备授权清单与可信身份代理")
-        if settings.ohos_probe_enabled:
-            registry_path = os.environ.get("OHOS_PROBE_DEVICE_REGISTRY", "")
-            if (settings.ohos_probe_tls_mode not in {"tls", "mtls"}
-                    or not os.environ.get("OHOS_PROBE_TOKEN")
-                    or os.environ.get("OHOS_PROBE_DEVICES")
-                    or not registry_path or not Path(registry_path).is_file()
-                    or set(load_device_registry()) != access_policy.devices):
-                raise RuntimeError("生产探针接入需要 TLS、设备凭据文件与一致的授权设备清单")
-
-    probe_server = None
-    if settings.ohos_probe_enabled:
-        from app.adapters.ohos_probe import get_probe_server
-        from app.adapters.ohos_probe.runtime import install_probe_hooks
-        from app.adapters.ohos_probe.server import ProbeTlsConfig
-
-        probe_server = get_probe_server(
-            bind_host=settings.ohos_probe_bind_host,
-            bind_port=settings.ohos_probe_bind_port,
-            tls_config=ProbeTlsConfig(
-                mode=settings.ohos_probe_tls_mode,
-                certificate=settings.ohos_probe_tls_cert,
-                private_key=settings.ohos_probe_tls_key,
-                client_ca=settings.ohos_probe_tls_client_ca,
-            ),
-        )
-        install_probe_hooks(probe_server)
-        try:
-            await probe_server.start()
-            if settings.is_production() and not probe_server.is_running:
-                raise RuntimeError("生产探针 TLS 监听无法启动")
-        except OSError as exc:
-            if settings.is_production():
-                raise
-            probe_server.bind_error = str(exc)
-            logger.error(
-                "OhosProbeServer failed to bind %s:%s: %s",
-                settings.ohos_probe_bind_host,
-                settings.ohos_probe_bind_port,
-                exc,
-            )
 
     # Start the Redis→Socket.IO bridge background task.
     await _socketio_manager.start()
@@ -143,8 +94,6 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await correlation.stop()
-        if probe_server is not None:
-            await probe_server.stop()
         scan_task.cancel()
         with suppress(asyncio.CancelledError):
             await scan_task

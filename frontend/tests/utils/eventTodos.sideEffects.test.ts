@@ -8,7 +8,7 @@ function baseDetail(overrides: Partial<EventDetailResponse> = {}): EventDetailRe
   return {
     event: {
       event_id: "evt-todo-323",
-      event_type: "A9_SYS_LOG",
+      event_type: "other",
       title: "todo side effects",
       description: "",
       status: "reporting",

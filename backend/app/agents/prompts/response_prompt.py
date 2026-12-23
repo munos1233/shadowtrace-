@@ -91,15 +91,31 @@ def build_response_plan_messages(
 ) -> list[LLMMessage]:
     """Build JSON-mode messages requesting candidate response actions only."""
     system = (
-        "You are OpenHarmony EDR SOC ResponseAgent. Propose a conservative disposition "
-        "plan using ONLY the OpenHarmony probe operations in available_tools. "
-        "Return a single JSON object only (no markdown fences, no commentary) "
+        "You are ShadowTrace ResponseAgent. Propose a conservative disposition "
+        "plan. Return a single JSON object only (no markdown fences, no commentary) "
         "with shape:\n"
         '{"actions":[{"tool_name":"...","target_type":"...","target":"...",'
         '"parameters":{},"reason":"..."}],"strategy_summary":"..."}\n'
         "Each action must use a tool_name from available_tools, include "
-        "target_type and target when required, and must not invent tools or targets. "
-        "Prefer lower-risk actions first.\n"
+        "target_type and target when the tool requires an entity target, and must "
+        "not invent tools or targets. Do not include "
+        "update_source_event_disposition — the server appends deferred writeback "
+        "actions when required. Prefer lower-risk actions first. "
+        "When risk_severity is high or risk_score >= 65, plan containment for "
+        "EntitySet hosts/accounts even if triage severity is medium.\n"
+        "block_ip policy (ISSUE-361): use block_ip only for external exfiltration "
+        "or C2 destination IPs (entities whose attributes.normalized_field is "
+        "dst_ip). Do not block VPN egress or other source IPs (src_ip, source_ip) — "
+        "blocking egress can lock legitimate VPN paths and has higher blast radius "
+        "than blocking a remote destination. For compromised identity or account "
+        "paths prefer disable_account. The server drops default source block_ip; "
+        "do not set explicit_source_block (analyst/playbook only). Still block "
+        "external exfil/C2 destinations and malicious domains. Exception: for "
+        "event_type lateral_movement, also block internal pivot destination IPs "
+        "(dst_ip) — those are the lateral path, not VPN egress.\n"
+        "For the same account, do not stack disable_account with force_logout, "
+        "reset_password, or revoke_token — pick disable_account. The server "
+        "collapses redundant identity tools on the same account."
     )
     verdict: FinalVerdict | None = None
     if final_verdict is not None:
@@ -113,10 +129,13 @@ def build_response_plan_messages(
             verdict = None
     if verdict is FinalVerdict.CONFIRMED_THREAT:
         system += (
-            " For confirmed threats, plan only allowed OpenHarmony probe operations for the event category."
+            " For confirmed threats, plan isolate_host for every host listed in "
+            "entities.hosts (EntitySet hosts only — not asset inventory or decoys). "
+            "You may sequence lower-risk actions first, but do not omit identified "
+            "compromised hosts from isolation. strategy_summary must reflect the "
+            "final containment actions and must not claim a host remains online if "
+            "you isolate it."
         )
-    from app.adapters.ohos_probe.command import strip_legacy_enterprise_actions
-
     evidence_block: dict[str, Any] = {}
     if evidence_output is not None:
         evidence_block = evidence_prompt_block(evidence_output)
@@ -129,8 +148,8 @@ def build_response_plan_messages(
         "entities": entities_summary,
         "available_tools": sorted(available_tools),
         "evidence": evidence_block,
-        "decision_summary": strip_legacy_enterprise_actions(bounded_decision_summary(triage_result)),
-        "triage_reasoning": strip_legacy_enterprise_actions(bounded_triage_reasoning(triage_result)),
+        "decision_summary": bounded_decision_summary(triage_result),
+        "triage_reasoning": bounded_triage_reasoning(triage_result),
     }
     if verdict is not None and should_flag_triage_risk_inconsistency(
         triage=triage_result,

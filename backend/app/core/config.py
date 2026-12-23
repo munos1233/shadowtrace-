@@ -24,9 +24,9 @@ _ModeField = Literal[
 # ``"mock" in value`` are forbidden — they false-positive on values such as
 # ``not_mock`` or ``mockish`` (ISSUE-344 / #987).
 _MOCK_MODE_VALUES: dict[_ModeField, frozenset[str]] = {
-    "source_mode": frozenset({"mock"}),
+    "source_mode": frozenset({"mock", "mock_xdr"}),
     "tool_mode": frozenset({"mock"}),
-    "disposition_mode": frozenset({"mock"}),
+    "disposition_mode": frozenset({"mock", "mock_xdr"}),
     "disposition_adapter_kind": frozenset({"mock"}),
     "llm_mode": frozenset({"mock"}),
     "embedding_mode": frozenset({"mock"}),
@@ -101,22 +101,13 @@ class Settings(BaseSettings):
     opensearch_url: str = Field(default="http://opensearch:9200", alias="OPENSEARCH_URL")
     opensearch_index_prefix: str = Field(default="shadowtrace", alias="OPENSEARCH_INDEX_PREFIX")
 
-    source_mode: str = Field(default="ohos_probe", alias="SOURCE_MODE")
-    ohos_probe_bind_host: str = Field(default="127.0.0.1", alias="OHOS_PROBE_BIND_HOST")
-    ohos_probe_bind_port: int = Field(default=9527, alias="OHOS_PROBE_BIND_PORT")
-    ohos_probe_enabled: bool = Field(default=True, alias="OHOS_PROBE_ENABLED")
-    ohos_probe_tls_mode: str = Field(default="tls", alias="OHOS_PROBE_TLS_MODE")
-    ohos_probe_tls_cert: str = Field(default="", alias="OHOS_PROBE_TLS_CERT")
-    ohos_probe_tls_key: str = Field(default="", alias="OHOS_PROBE_TLS_KEY")
-    ohos_probe_tls_client_ca: str = Field(default="", alias="OHOS_PROBE_TLS_CLIENT_CA")
-    ohos_probe_token: str = Field(default="", alias="OHOS_PROBE_TOKEN")
-    ohos_probe_state_path: str = Field(default="", alias="OHOS_PROBE_STATE_PATH")
+    source_mode: str = Field(default="mock_xdr", alias="SOURCE_MODE")
     source_read_only: bool = Field(default=True, alias="SOURCE_READ_ONLY")
 
     tool_mode: str = Field(default="mock", alias="TOOL_MODE")
 
-    disposition_mode: str = Field(default="ohos_probe", alias="DISPOSITION_MODE")
-    disposition_adapter_kind: str = Field(default="ohos_probe", alias="DISPOSITION_ADAPTER_KIND")
+    disposition_mode: str = Field(default="mock_xdr", alias="DISPOSITION_MODE")
+    disposition_adapter_kind: str = Field(default="mock", alias="DISPOSITION_ADAPTER_KIND")
     disposition_base_url: str = Field(default="", alias="DISPOSITION_BASE_URL")
     disposition_credential_ref: str = Field(default="", alias="DISPOSITION_CREDENTIAL_REF")
 

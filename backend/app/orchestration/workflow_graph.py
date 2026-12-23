@@ -686,7 +686,7 @@ def _event_context_from_state(state: InvestigationState) -> EventContext:
             "investigation state has no stored event_type event=%s",
             state.get("event_id"),
         )
-        event_type = EventType.A1_PROCESS
+        event_type = EventType.OTHER
     title = str(state.get("title") or "").strip() or event_type.value
     try:
         risk_score = int(state.get("risk_score") or 0)
@@ -1467,13 +1467,6 @@ def build_investigation_graph(
 
         escalated = bool(state.get("escalated", False))
         await _persist_analysis_only_complete_flag()
-        # 探针执行回执不能代替事件关单。调查完成后保留报告和人工确认入口。
-        current_event = await snapshot_svc.get_event(event_id) if snapshot_svc is not None else None
-        reference = getattr(current_event, "creation_source_ref", None)
-        if getattr(reference, "source_product", None) in ("ohos_edr_probe", "ohos_probe"):
-            return _patch_state(_trace(NODE_CLOSE), state, {
-                "report_generated": report_generated, "final_verdict": final_verdict,
-            })
         status = await _transition_status(
             services,
             state,
@@ -2957,7 +2950,7 @@ def _synthesized_fallback_triage(
             "planner fallback has no stored event_type event=%s",
             event_context.event.event_id if event_context.event is not None else "",
         )
-        event_type = EventType.A1_PROCESS
+        event_type = EventType.OTHER
     return TriageResult(
         event_type=event_type,
         severity=event_context.event.severity if event_context.event else Severity.MEDIUM,
