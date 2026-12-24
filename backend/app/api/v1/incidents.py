@@ -7,7 +7,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,10 +17,18 @@ from app.api.v1.deps import _get_session_factory
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
 from app.core.probe_access import probe_access_policy
 from app.db import models as orm
-from app.services import cross_context, cross_domain_case, investigation_queue, pending_activity
+from app.services import (
+    cross_context,
+    cross_domain_case,
+    file_activity_case,
+    investigation_queue,
+    investigation_search,
+    pending_activity,
+)
 from app.services import incident_work as work
 from app.services.incident_model_review import case_version
 from app.services.incident_publication import current_evidence
+from app.services.risk_verdict_projection import assessment_values, detection_severity
 
 
 async def _private_response(response: Response):
@@ -70,6 +78,8 @@ class IncidentListResponse(BaseModel):
     incident_total: int = 0
     pending_total: int = 0
     cross_domain_total: int = 0
+    file_activity: list[dict[str, Any]] = Field(default_factory=list)
+    file_activity_total: int = 0
     page: int = 1
     page_size: int = 50
 
@@ -154,6 +164,19 @@ def _summary(row: orm.ProbeIncident, task=None) -> IncidentSummary:
     )
 
 
+def _alert_severity(item):
+    return detection_severity(
+        {
+            "severity": item.initial_grade,
+            "normalized": {"probe_severity": item.probe_grade},
+        }
+    )
+
+
+def _alert_score(item):
+    return assessment_values(item.assessment, item.risk_score, None)["assessment_score"]
+
+
 @router.get("/incidents", response_model=IncidentListResponse)
 async def list_incidents(
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
@@ -172,7 +195,7 @@ async def list_incidents(
     overdue: bool = False,
     since: AwareDatetime | None = None,
     until: AwareDatetime | None = None,
-    priority: bool = False,
+    priority: bool = True,
     event_id: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
     queue_snapshot: Annotated[
         str | None, Query(min_length=32, max_length=32, pattern="^[A-Za-z0-9_-]+$")
@@ -199,7 +222,27 @@ async def list_incidents(
         # 计数、三类结果与分页共享一个已提交快照，避免读到同一次撤回的前后两版。
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
 
+        matches = await investigation_search.facets(session, tenant, devices, device, rule, asset)
+
         def filtered(table):
+            def linked(event_ids):
+                if table is work.Urgent:
+                    return table.event_id.in_(event_ids)
+                return (
+                    work.linked_events(tenant, devices)
+                    .where(
+                        orm.SecurityEvent.event_id.in_(event_ids),
+                        table.observation_ids.op("?")(orm.BehaviorObservation.observation_id),
+                    )
+                    .correlate(table)
+                    .exists()
+                )
+
+            def source_match(key):
+                if matches is None or key not in matches.c:
+                    return False
+                return linked(select(matches.c.event_id).where(matches.c[key]))
+
             filters = [
                 table.source_tenant_id == tenant,
                 work.standalone(tenant, devices)
@@ -226,38 +269,42 @@ async def list_incidents(
                 if account:
                     filters.append(table.account_id == account)
                 if rule:
-                    filters.append(table.sequence_ids.contains([rule]))
+                    filters.append(
+                        or_(table.sequence_ids.contains([rule]), source_match("rule_match"))
+                    )
                 if asset:
                     filters.append(
                         or_(
+                            source_match("asset_match"),
                             *(
                                 table.timeline.contains([{"evidence": {key: asset}}])
                                 for key in ("object_class", "resource_alias", "destination_alias")
-                            )
+                            ),
                         )
                     )
             elif table is work.Urgent:
-                if account or rule or asset:
+                if account or (asset and not asset.startswith("/")):
+                    # 告警无可信账号或业务别名，不能从目录名推导。
                     filters.append(False)
+                elif matches is not None:
+                    required = [
+                        matches.c[k] for k in ("rule_match", "asset_match") if k in matches.c
+                    ]
+                    filters.append(linked(select(matches.c.event_id).where(*required)))
             else:
                 if account:
                     filters.append(False)
                 if rule:
-                    filters.append(table.timeline.contains([{"relation_code": rule}]))
-                if asset:
-                    filters.append(table.file_path == asset)
-            if event_id and table is work.Urgent:
-                filters.append(table.event_id == event_id)
-            elif event_id:
-                filters.append(
-                    work.linked_events(tenant, devices)
-                    .where(
-                        orm.SecurityEvent.event_id == event_id,
-                        table.observation_ids.op("?")(orm.BehaviorObservation.observation_id),
+                    filters.append(
+                        or_(
+                            table.timeline.contains([{"relation_code": rule}]),
+                            source_match("rule_match"),
+                        )
                     )
-                    .correlate(table)
-                    .exists()
-                )
+                if asset:
+                    filters.append(or_(table.file_path == asset, source_match("asset_match")))
+            if event_id:
+                filters.append(linked([event_id]))
             if investigator:
                 filters.append(or_(last.owner == investigator, last.assignee == investigator))
             if state:
@@ -367,6 +414,7 @@ async def list_incidents(
             if event_id:
                 for alert, task in alert_rows:
                     task["history"] = await work.history(session, alert)
+                    await work.add_pending(session, alert, task, principal)
             _check_scope(principal, scope)
             if principal.has_any_role([ROLE_ANALYST]) and work.grants(principal) != investigate:
                 raise HTTPException(403, "调查权限已变更")
@@ -380,12 +428,17 @@ async def list_incidents(
                 exported[item.incident_id] = dict(
                     incident_id=item.incident_id,
                     kind=name,
+                    event_id=item.event_id if name == "alert" else None,
+                    device_id=item.device_id if name != "cross" else None,
                     publication_version=item.publication_version,
                     state=task["state"],
                     owner=task["owner"],
                     due_at=task["due_at"],
-                    risk_level=task["risk_level"],
-                    risk_score=task["risk_score"],
+                    priority_level=task["priority_level"],
+                    priority_score=task["priority_score"],
+                    detection_severity=_alert_severity(item) if name == "alert" else None,
+                    assessment_score=_alert_score(item) if name == "alert" else None,
+                    sequence_risk_score=item.risk_score if name == "cross" else None,
                     revision=task["revision"],
                 )
     return IncidentListResponse(
@@ -397,6 +450,8 @@ async def list_incidents(
                 device_id=item.device_id,
                 publication_version=item.publication_version,
                 title=item.title,
+                detection_severity=_alert_severity(item),
+                assessment_score=_alert_score(item),
                 first_seen=item.first_seen.isoformat(),
                 last_seen=item.last_seen.isoformat(),
                 work=task,
@@ -432,6 +487,81 @@ async def list_incidents(
     )
 
 
+@router.get("/incidents/file-activity")
+async def list_file_activity(
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+    device: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    directory: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    since: AwareDatetime | None = None,
+    until: AwareDatetime | None = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict[str, Any]:
+    """按设备、启动实例和目录查看文件活动案件，写者未知仍可见。"""
+    scope = _scope(principal)
+    devices = scope[1] if scope else None
+    if device and devices is not None and device not in devices:
+        raise HTTPException(404, "设备或文件活动不可用")
+    if since and until and since > until:
+        raise HTTPException(422, "起始时间晚于结束时间")
+    query = select(orm.ProbeFileActivityCase).where(
+        orm.ProbeFileActivityCase.source_tenant_id == principal.tenant_id
+    )
+    if devices is not None:
+        query = query.where(orm.ProbeFileActivityCase.device_id.in_(devices))
+    if device:
+        query = query.where(orm.ProbeFileActivityCase.device_id == device)
+    if directory:
+        query = query.where(orm.ProbeFileActivityCase.directory == directory)
+    if since:
+        query = query.where(orm.ProbeFileActivityCase.last_seen >= since)
+    if until:
+        query = query.where(orm.ProbeFileActivityCase.first_seen <= until)
+    async with session_factory() as db:
+        total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = (
+            await db.scalars(
+                query.order_by(
+                    orm.ProbeFileActivityCase.last_seen.desc(),
+                    orm.ProbeFileActivityCase.activity_id,
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    _check_scope(principal, scope)
+    return {
+        "items": [file_activity_case.case_view(row) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "scope": "device_authorized" if devices is not None else "tenant",
+    }
+
+
+@router.get("/incidents/file-activity/{activity_id}")
+async def get_file_activity(
+    activity_id: Annotated[str, Path(min_length=1, max_length=128)],
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+) -> dict[str, Any]:
+    scope = _scope(principal)
+    devices = scope[1] if scope else None
+    async with session_factory() as db:
+        query = select(orm.ProbeFileActivityCase).where(
+            orm.ProbeFileActivityCase.activity_id == activity_id,
+            orm.ProbeFileActivityCase.source_tenant_id == principal.tenant_id,
+        )
+        if devices is not None:
+            query = query.where(orm.ProbeFileActivityCase.device_id.in_(devices))
+        row = await db.scalar(query)
+    if row is None:
+        raise HTTPException(404, "文件活动案件不存在")
+    _check_scope(principal, scope)
+    return file_activity_case.case_view(row)
+
+
 async def _detail(db, table, query, principal):
     investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
     query, *_ = work.projection(table, query, principal.tenant_id, investigate)
@@ -441,6 +571,7 @@ async def _detail(db, table, query, principal):
     item = result[0]
     task = work.view(result, principal.subject, probe_access_policy())
     task["history"] = await work.history(db, item)
+    await work.add_pending(db, item, task, principal)
     return item, task
 
 
@@ -673,7 +804,7 @@ async def get_work_history(
         # 紧急告警并案或办结后，仍按不可变来源引用检查旧工作记录。
         current = select(work.Event.event_id).where(
             work.Event.event_id == incident_id[6:],
-            work.Event.row_version >= version,
+            work.Event.investigation_version >= version,
             work.ref["source_tenant_id"].astext == tenant,
             work.ref["source_product"].astext.in_(work.PROBE_PRODUCTS),
         )

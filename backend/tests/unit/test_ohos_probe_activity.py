@@ -243,6 +243,43 @@ async def test_rule_to_store(incident_db, monkeypatch, tmp_path):
     evidence = current.entries[0][0].ransomware
     assert len(evidence.windows) == 2 and evidence.windows[0].matched_objects >= 3, evidence
     assert "combination" not in evidence.gaps
+    # 真实规则帧的改名目标必须经锚点自己的代表引用核对，修订失效后不能继续命中。
+    async with incident_db() as db:
+        anchor = await db.scalar(
+            select(models.SecurityEvent).where(
+                models.SecurityEvent.creation_source_ref["source_object_id"].astext == key
+            )
+        )
+    investigator = Principal(
+        subject="a", tenant_id=anchor.creation_source_ref["source_tenant_id"], roles=["analyst"]
+    )
+    target = next(
+        r
+        for r in evidence.windows[0].references
+        if r.paired and r.file_path != combo["payload"]["filePath"]
+    )
+
+    async def filtered(path):
+        result = await incidents.list_incidents(
+            investigator,
+            incident_db,
+            priority=True,
+            event_id=anchor.event_id,
+            asset=path,
+            rule=combo["detection"]["ruleId"],
+            export_page=True,
+        )
+        assert len(result.export_rows) == result.alert_total
+        return result.alert_total
+
+    assert await filtered(target.file_path) == 1
+    assert await filtered(target.from_path) == 1
+    assert await filtered(target.file_path + ".alias") == 0
+    async with incident_db() as db, db.begin():
+        (await db.get(models.SourceObject, target.source_record_id)).current_state_version = 2
+    assert await filtered(target.file_path) == 0
+    async with incident_db() as db, db.begin():
+        (await db.get(models.SourceObject, target.source_record_id)).current_state_version = 1
     view, _ = snapshot(current, [], "board", key)
     assert "activity" in view["gaps"] and "/private/" not in json.dumps(model_facts(view))
     async with incident_db() as db:

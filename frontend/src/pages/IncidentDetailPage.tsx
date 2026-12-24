@@ -1,3 +1,4 @@
+import PrivilegeEvidence from "../components/PrivilegeEvidence";
 import IncidentWorkPanel, { EventReferences } from "../components/IncidentWorkPanel";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
@@ -23,7 +24,8 @@ const objects: Record<string, string> = {
 };
 
 const exceptions: Record<string, string> = {
-  approved_task: "任务、目标与审批时段吻合", signed_record: "签发方仅豁免本条操作",
+  approved_task: "任务、目标与审批时段吻合", signed_record: "旧签发方限时兼容，仅豁免本条操作",
+  legacy_expired: "旧签发方例外已过期",
   device_shared: "只解释共享设备", result_not_success: "操作未成功",
   login_location: "仅解释登录位置", revocation: "正常收权", action_mismatch: "动作不符",
   task_mismatch: "任务不符", target_mismatch: "目标不符", outside_window: "不在审批时段", scope_missing: "缺少审批范围",
@@ -48,15 +50,35 @@ function AuditStep({ step, scored }: { step: BusinessStep; scored: boolean }) {
     `权限方向 ${directions[evidence.privilege_direction] ?? "未知"} · 级别 ${levels[evidence.privilege_level ?? ""] ?? "未知"}`);
   if (evidence.exception_declared) details.push(
     `${evidence.audit_exception || evidence.location_exception || evidence.device_exception ? "已应用" : "未应用"}例外 ${evidence.exception_declared} · ${exceptions[evidence.exception_reason ?? ""] ?? "范围待核"}`);
+  if (evidence.privilege_valid_until) details.push(
+    `授权时段 ${new Date(evidence.privilege_valid_from ?? step.observed_at ?? "").toLocaleString()} 至 ${new Date(evidence.privilege_valid_until).toLocaleString()}，截止时刻失效`);
+  if (evidence.approval_valid_from && evidence.approval_valid_until) details.push(
+    `审批时段 ${new Date(evidence.approval_valid_from).toLocaleString()} 至 ${new Date(evidence.approval_valid_until).toLocaleString()}`);
+  if (evidence.legacy_exception_until) details.push(`兼容截止 ${new Date(evidence.legacy_exception_until).toLocaleString()}`);
+  if (evidence.grant_alias) details.push(`授权 ${evidence.grant_alias}`);
+  if (evidence.privilege_resource_alias) details.push(`授权资源 ${evidence.privilege_resource_alias}`);
+  if (evidence.decision_alias) details.push(
+    `鉴权决定 ${evidence.decision_alias} · 引用 ${evidence.used_grant_alias ?? "未知授权"} · ${evidence.used_privilege_alias ?? "未知权限"}` +
+    (evidence.use_attested ? "" : " · 签发方无证明权"));
   if (evidence.excepted_action) details.push(`适用动作 ${evidence.excepted_action}`);
-  for (const alias of [evidence.resource_alias, evidence.destination_alias, evidence.task_alias, evidence.approval_alias, evidence.privilege_alias]) {
+  for (const alias of [evidence.resource_alias, evidence.destination_alias, evidence.task_alias, evidence.approval_alias, evidence.privilege_alias,
+    evidence.transfer_alias, evidence.part_alias]) {
     if (alias) details.push(alias);
   }
   const window = evidence.read_window;
-  if (window) details.push(
+  if (window?.session_only) details.push(
+    `同会话 ${window.distinct_resources} 个资源，仅共现，单次最多 ${window.reported_quantity} 项`);
+  else if (window) details.push(
     `上传前 ${window.seconds / 60} 分钟内${window.lower_bound ? "至少" : ""} ${window.read_count} 次读取，合计 ${window.reported_quantity} 项，` +
     `涉及 ${window.distinct_resources} 个资源别名，计数可能重复`);
   if (evidence.device_fingerprint) details.push(`设备指纹 ${evidence.device_fingerprint.slice(0, 12)}`);
+  if (evidence.volume_kind) details.push({
+    delta: "分片增量", snapshot: "累计快照，单独计量", retry: "重试，未增加计量",
+  }[evidence.volume_kind]);
+  const sent = evidence.upload_window;
+  if (sent) details.push(
+    `${sent.seconds / 60} 分钟内 ${sent.upload_count} 条上传记录，${sent.estimated ? "估算" : "分片去重合计"} ${sent.reported_bytes} 字节` +
+    (sent.mode === "legacy" ? "，缺少分片标识，可能重复" : sent.estimated ? "，任务或会话实例待核" : ""));
   if (evidence.upload_bytes !== undefined) details.push(`记录量 ${evidence.upload_bytes} 字节`);
   if (evidence.object_count !== undefined) details.push(`对象 ${evidence.object_count} 个`);
   const color = step.action === "egress_review" ? "gold" : step.action === "egress_failed" ? "red" : "blue";
@@ -66,6 +88,7 @@ function AuditStep({ step, scored }: { step: BusinessStep; scored: boolean }) {
     <Typography.Text strong>{step.statement}</Typography.Text>
     {step.observed_at && <Typography.Text type="secondary"> · {new Date(step.observed_at).toLocaleString()}</Typography.Text>}
     {details.length > 0 && <div>{details.join(" · ")}</div>}
+    {evidence.privilege_check && <PrivilegeEvidence check={evidence.privilege_check} />}
     {step.source_id && <Typography.Text copyable type="secondary">{step.source_id}</Typography.Text>}
   </div>;
 }
@@ -162,7 +185,7 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
         {scope.authorization_mode === "explicit_devices" ? " · 已按设备授权过滤" : " · 已按组织授权过滤"}
       </Typography.Paragraph>
       <Typography.Paragraph type="secondary">
-        风险 {detail.risk_level ?? "待评估"} {detail.risk_score ?? 0}
+        风险 {detail.risk_score == null ? "未评估" : `${detail.risk_level ?? ""} ${detail.risk_score} 分`}
         {` · 基线 ${detail.baseline_state?.status === "established" ? "已建立" : "冷启动"}`}
         {` · 签发方登录样本 ${detail.baseline_state?.sample_count ?? 0} · 历史读取样本 ${detail.baseline_state?.read_samples ?? 0}`}
         {detail.baseline_state?.median_read_quantity != null && ` · 读取中位数 ${detail.baseline_state.median_read_quantity}`}

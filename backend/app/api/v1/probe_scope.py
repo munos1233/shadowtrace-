@@ -31,7 +31,7 @@ async def enforce_probe_scope(request: Request) -> None:
         or principal.subject not in policy.subjects
     ):
         raise HTTPException(403, "组织或操作者未授权")
-    if path in ("/ops/health", "/ops/correlation"):
+    if path in ("/ops/health", "/ops/correlation", "/ops/correlation/weak/{note_id}"):
         if (
             not grants.ops
             or grants.read != policy.devices
@@ -54,6 +54,8 @@ async def enforce_probe_scope(request: Request) -> None:
         "/events/raw-sources",
         "/incidents",
         "/incidents/pending/{batch_id}",
+        "/incidents/file-activity",
+        "/incidents/file-activity/{activity_id}",
         "/incidents/{incident_id}",
         "/incidents/{incident_id}/revisions",
         "/incidents/{incident_id}/work-history",

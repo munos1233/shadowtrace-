@@ -137,6 +137,8 @@ export interface DetectionCandidate {
 }
 
 export interface SequenceWeakContext {
+  reference_count?: number;
+  has_more?: boolean;
   note_id: string;
   reason: string;
   subject_strength: string;

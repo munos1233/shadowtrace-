@@ -45,10 +45,20 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     """)
     )
     for columns, table in (
+        ("activity_id, device_id, writer, assessment, state", "probe_file_activity_case"),
+        ("shadow_cursor_id, retry_at, resolved_at", "detection_rule_runtime_error"),
+        ("last_success, weak_windows", "sequence_shadow_cursor"),
+        ("reference_count, first_seen, last_seen", "sequence_weak_context"),
+        ("cursor_id, note_id, observation_id, observed_at, user_key", "sequence_weak_member"),
         ("observation_id, queued_at, rebuild", "correlation_entry"),
         ("source_tenant_id, sampled_at, completed_at, stats", "correlation_progress"),
         ("observation_id, source_tenant_id, queued_at", "shadow_retry"),
-        ("work_owner, work_due_at, work_floor", "probe_incident"),
+        ("work_owner, work_due_at, work_floor, recheck_pending", "probe_incident"),
+        ("investigation_version", "security_event"),
+        (
+            "source_tenant_id, command_id, event_id, incident_ids, binding, actor, pending",
+            "incident_obligation",
+        ),
         ("incident_id, observation_id", "incident_background"),
         (
             "token, actor, scope, expires_at, ordered_ids, family_counts, signature",
@@ -57,6 +67,14 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     ):
         connection.execute(text(f"SELECT {columns} FROM {table} LIMIT 0"))
     for table, name in (
+        ("probe_file_activity_case", "ix_probe_file_activity_scope"),
+        ("probe_file_activity_case", "ix_probe_file_activity_directory"),
+        ("detection_rule_runtime_error", "ix_shadow_gap_due"),
+        ("sequence_weak_member", "ix_weak_page"),
+        ("sequence_weak_member", "ix_weak_changed"),
+        ("incident_obligation", "ix_obligation_cases"),
+        ("incident_obligation", "ix_obligation_event"),
+        ("incident_work_log", "ix_work_other_responses"),
         ("incident_work_log", "ix_work_response_command"),
         ("source_object", "ix_ops_source_object"),
         ("source_object", "ix_ops_probe_history"),
@@ -77,6 +95,13 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
             {"idx": name, "tbl": table},
         ):
             raise ValueError(f"历史关联索引缺失或无效 {name}")
+    if not connection.scalar(
+        text("""
+        SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='security_event'::regclass
+        AND tgname='soc_evidence_version' AND tgenabled IN ('O','A'))
+    """)
+    ):
+        raise ValueError("调查证据版本触发器不可用")
 
 
 def main() -> None:

@@ -60,13 +60,19 @@ def _authority(issuer: str) -> Authority:
 
 
 async def source_health(db, policy, *, device_id: str | None = None):
-    """只返回当前组织允许的签发范围内最近一次有效接入，不暴露密钥、用户或设备。"""
-    from sqlalchemy import select
+    """单设备按授权签发者取最近有效事实。运维汇总不返回设备明细。"""
+    from sqlalchemy import column, func, literal, select, true
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    from app.services import cross_context
+
+    def unavailable(reason):
+        return {"status": reason, "sources": {p: {"status": reason} for p in ACTIONS}}
 
     if not os.environ.get("SOC_TRUSTED_AUDIT_FILE"):
-        return {"status": "unconfigured"}
+        return unavailable("unconfigured")
     if policy is None:
-        return {"status": "access_policy_missing"}
+        return unavailable("access_policy_missing")
     try:
         registry = await asyncio.to_thread(_registry)
         sources = {
@@ -76,46 +82,36 @@ async def source_health(db, policy, *, device_id: str | None = None):
             and 0 < len(name) <= 96
             and all(c.isalnum() or c in "_.-" for c in name)
         }
+        if len(sources) != len(registry):
+            return unavailable("invalid_registry")
     except (HTTPException, ValueError, RecursionError):
-        return {"status": "invalid_registry"}
-    result = {}
-    table = orm.BehaviorObservation
+        return unavailable("invalid_registry")
     visible = policy.devices if device_id is None else policy.devices & {device_id}
+    now = datetime.now(UTC)
+    table = orm.BehaviorObservation
+    attrs = table.normalized_attributes
+    result = {}
     for product in ACTIONS:
-        issuers = {
-            name: grant.devices & visible
-            for name, grant in sources.items()
-            if grant.tenant_id == policy.tenant_id
-            and product in grant.products
-            and grant.devices & visible
-        }
-        if not issuers:
+        bindings = [
+            {
+                "issuer": name,
+                "connector": "ta-" + _digest(policy.tenant_id, name, product),
+                "device": cross_context.fingerprint(device),
+            }
+            for name, grant in sorted(sources.items())
+            if grant.tenant_id == policy.tenant_id and product in grant.products
+            for device in sorted(grant.devices & visible)
+        ]
+        if not bindings:
             result[product] = {"status": "unconfigured"}
             continue
-        # 每个签发方与设备只查最新发生和最新接收记录，避免健康查询扫描历史。
-        from sqlalchemy import column, func, literal, true
-        from sqlalchemy.dialects.postgresql import JSONB
-
-        from app.services import cross_context
-
-        bindings = func.jsonb_array_elements(
-            literal(
-                [
-                    {
-                        "issuer": name,
-                        "connector": "ta-" + _digest(policy.tenant_id, name, product),
-                        "device": cross_context.fingerprint(device),
-                    }
-                    for name, devices in issuers.items()
-                    for device in devices
-                ],
-                type_=JSONB,
-            )
-        ).table_valued(column("value", JSONB))
-        entry = bindings.c.value
-        attrs = table.normalized_attributes
-        active = (
-            select(table.observed_at, table.ingested_at)
+        # 两个独立索引探测。最新接收的补传记录与最新发生的事件可能不同。
+        bound = func.jsonb_array_elements(literal(bindings, type_=JSONB)).table_valued(
+            column("value", JSONB)
+        )
+        entry = bound.c.value
+        base = (
+            select(table.observed_at, table.ingested_at, table.created_at)
             .where(
                 table.source_tenant_id == policy.tenant_id,
                 table.source_product == product,
@@ -127,63 +123,100 @@ async def source_health(db, policy, *, device_id: str | None = None):
                 attrs["withdrawn"].as_boolean().is_not(True),
                 cross_context.active(table),
             )
-            .correlate(bindings)
+            .correlate(bound)
         )
-        newest = active.order_by(table.observed_at.desc()).limit(1).lateral()
-        received = active.order_by(table.ingested_at.desc()).limit(1).lateral()
-        base = (
+        occurred = base.order_by(table.observed_at.desc(), table.observation_id).limit(1).lateral()
+        received = base.order_by(table.ingested_at.desc(), table.observation_id).limit(1).lateral()
+        rows = await db.execute(
             select(
-                entry["issuer"].astext.label("issuer"),
-                newest.c.observed_at.label("occurred"),
-                received.c.ingested_at.label("ingested"),
-                received.c.observed_at.label("delivered_observation"),
-            )
-            .select_from(bindings)
-            .join(newest, true())
-            .join(received, true())
+                entry["issuer"].astext,
+                occurred.c.observed_at,
+                received.c.observed_at,
+                received.c.ingested_at,
+                received.c.created_at,
+            ).select_from(bound.outerjoin(occurred, true()).outerjoin(received, true()))
         )
-        now = datetime.now(UTC)
-        coverage = {
-            name: {
-                "expected": len(devices),
-                "observed": 0,
-                "stale": 0,
-                "expected_interval_seconds": sources[name].expected_interval_seconds,
-            }
-            for name, devices in issuers.items()
-        }
-        last = at = None
-        delayed = 0
-        stream = await db.stream(base.execution_options(yield_per=256))
-        async for item in stream:
-            stats = coverage[item.issuer]
-            stats["observed"] += 1
-            interval = stats["expected_interval_seconds"]
-            if item.ingested:
-                at = max(at, item.ingested) if at else item.ingested
-            if item.occurred:
-                last = max(last, item.occurred) if last else item.occurred
-                if (
-                    item.ingested
-                    and interval
-                    and (item.ingested - item.delivered_observation).total_seconds() > interval
-                ):
-                    delayed += 1
-            if interval and (not item.occurred or (now - item.occurred).total_seconds() > interval):
-                stats["stale"] += 1
+        coverage = {}
+        details = []
+        states = []
+        latest_event = latest_receipt = None
+        for issuer, event_at, replay_at, received_at, projected_at in rows:
+            interval = sources[issuer].expected_interval_seconds
+            stats = coverage.setdefault(
+                issuer,
+                dict(
+                    expected=0,
+                    observed=0,
+                    missing=0,
+                    stale=0,
+                    delayed=0,
+                    expected_interval_seconds=interval,
+                ),
+            )
+            stats["expected"] += 1
+            age = max(0, int((now - event_at).total_seconds())) if event_at else None
+            due = event_at + timedelta(seconds=interval) if interval and event_at else None
+            stale = bool(due and due < now)
+            lag = max(0, int((received_at - replay_at).total_seconds())) if received_at else None
+            delayed = bool(interval and lag is not None and lag > interval)
+            stats["observed" if event_at else "missing"] += 1
+            stats["stale"] += int(stale)
+            stats["delayed"] += int(delayed)
+            state = (
+                "missing"
+                if not event_at
+                else "stale"
+                if stale
+                else "delayed"
+                if delayed
+                else "observed"
+            )
+            states.append(state)
+            if event_at and (not latest_event or event_at > latest_event):
+                latest_event = event_at
+            if received_at and (not latest_receipt or received_at > latest_receipt):
+                latest_receipt = received_at
+            if device_id is not None:
+                details.append(
+                    {
+                        "issuer": issuer,
+                        "device_id": device_id,
+                        "status": state,
+                        "last_received_at": received_at.isoformat() if received_at else None,
+                        "last_occurred_at": event_at.isoformat() if event_at else None,
+                        "last_projected_at": projected_at.isoformat() if projected_at else None,
+                        "age_seconds": age,
+                        "expected_interval_seconds": interval,
+                        "last_ingest_lag_seconds": lag,
+                        "delayed": delayed,
+                        "gap_since": due.isoformat() if stale else None,
+                    }
+                )
+        status = (
+            "not_observed"
+            if set(states) == {"missing"}
+            else next(s for s in ("missing", "stale", "delayed", "observed") if s in states)
+        )
         result[product] = {
-            "status": "observed" if at else "not_observed",
-            "last_ingested_at": at.isoformat() if at else None,
-            "last_occurred_at": last.isoformat() if last else None,
-            "age_seconds": max(0, int((now - last).total_seconds())) if last else None,
-            "delayed_device_sources": delayed,
+            "status": status,
+            "last_ingested_at": latest_receipt.isoformat() if latest_receipt else None,
+            "last_occurred_at": latest_event.isoformat() if latest_event else None,
+            "age_seconds": max(0, int((now - latest_event).total_seconds()))
+            if latest_event
+            else None,
+            "delayed_device_sources": sum(s["delayed"] for s in coverage.values()),
             "coverage_by_issuer": coverage,
+            **({"devices": details} if device_id is not None else {}),
         }
+    states = {item["status"] for item in result.values()}
     return {
         "status": "observed"
-        if all(x["status"] == "observed" for x in result.values())
+        if states == {"observed"}
+        else "unconfigured"
+        if states == {"unconfigured"}
         else "incomplete",
         "sources": result,
+        "sampled_at": now.isoformat(),
     }
 
 
@@ -249,7 +282,7 @@ async def authenticate(request: Request):
     return issuer, authority, record
 
 
-def _normalized(issuer, record):
+def _normalized(issuer, record, authority=None, accepted_at=None):
     fields = {
         "account": record.account,
         "tenant_id": record.tenant_id,
@@ -267,12 +300,26 @@ def _normalized(issuer, record):
         "result": record.result,
         "withdrawn": record.withdrawn,
     }
+    # 兼容授权只来自本机注册表，冻结接收时的决定，迟到重放不延长例外。
+    if record.exception and not record.task_id and not record.exception_scope:
+        until = getattr(authority, "legacy_exception_until", {}).get(record.exception)
+        if until and record.exception in authority.exceptions and accepted_at:
+            fields["legacy_exception_until"] = until.isoformat()
+            fields["exception_received_at"] = accepted_at.isoformat()
     if record.product == "account_audit":
         fields.update(
             login_result=record.result,
             privilege=record.privilege,
             privilege_direction=record.privilege_direction,
             privilege_level=record.privilege_level,
+            grant_id=record.grant_id,
+            privilege_resource=record.privilege_resource,
+            privilege_valid_from=record.privilege_valid_from.isoformat()
+            if record.privilege_valid_from
+            else None,
+            privilege_valid_until=record.privilege_valid_until.isoformat()
+            if record.privilege_valid_until
+            else None,
             new_device=record.new_device,
             coarse_location=record.coarse_location,
             baseline_samples=record.baseline_samples,
@@ -283,8 +330,14 @@ def _normalized(issuer, record):
                 ohos_user_id=record.binding.ohos_user_id,
             )
     elif record.product == "business_audit":
+        if record.authorization_use:
+            # 普通签发者可继续报告读取事实，但不能给自己授予鉴权决定的证明权。
+            fields["use_attested"] = getattr(authority, "attest_authorization_use", False) is True
         fields.update(
             read_object=record.read_object,
+            authorization_use=record.authorization_use.model_dump()
+            if record.authorization_use
+            else None,
             quantity=record.quantity,
             object_class=record.object_class,
         )
@@ -295,6 +348,9 @@ def _normalized(issuer, record):
             destination_trust=record.destination_trust,
             destination_new=record.destination_new,
             upload_bytes=record.upload_bytes,
+            volume_kind=record.volume_kind,
+            transfer_ref=record.transfer_ref,
+            part_id=record.part_id,
             object_count=record.object_count,
         )
     return {k: v for k, v in fields.items() if v is not None}
@@ -313,13 +369,21 @@ async def ingest(request: Request, factory):
         "exception_scope",
         "privilege_direction",
         "privilege_level",
+        "grant_id",
+        "privilege_resource",
+        "privilege_valid_from",
+        "privilege_valid_until",
+        "authorization_use",
         "destination_new",
+        "volume_kind",
+        "transfer_ref",
+        "part_id",
     ):
         if data[key] is None:
             data.pop(key)
     digest = _digest(data)
     now = datetime.now(UTC)
-    normalized = _normalized(issuer, record)
+    normalized = _normalized(issuer, record, authority, now)
     if realm := getattr(authority, "audit_realm", None):
         normalized["audit_realm"] = realm
     async with factory() as db, db.begin():

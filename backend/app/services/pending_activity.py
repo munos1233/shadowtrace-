@@ -84,6 +84,7 @@ async def append(db, notes):
 
 
 REASONS = (
+    "object_unknown",
     "fd_candidate",
     "audit_open_candidate",
     "live_lookup",

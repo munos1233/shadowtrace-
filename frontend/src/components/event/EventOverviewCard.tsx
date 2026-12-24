@@ -1,5 +1,6 @@
 /** Event overview: type chip, low-confidence, reclassify modal (ISSUE-209). */
 
+import { assessed } from "../../utils/assessment";
 import {
   Alert,
   Button,
@@ -77,6 +78,8 @@ export default function EventOverviewCard({
   primaryActionTool,
 }: Props) {
   const { event } = detail;
+  const score = assessed(detail.assessment_score, event.risk_score);
+  const confidence = assessed(detail.assessment_confidence, event.confidence);
   const roles = currentAuthRoles();
   const canReclassify =
     !hasKnownAuthRoles() || roles.includes("analyst") || roles.includes("admin");
@@ -176,6 +179,9 @@ export default function EventOverviewCard({
             <Typography.Text type="secondary">{event.event_id}</Typography.Text>
             <Space wrap>
               <StatusBadge status={event.status} />
+              {detail.detection_severity && <Tag>
+                检测等级 {getSeverityConfig(detail.detection_severity).label}
+              </Tag>}
               <SeverityTag severity={outwardSeverity} />
               {showTriageSeverityChip && triageSeverity ? (
                 <Tag data-testid="overview-triage-severity-tag">
@@ -194,11 +200,11 @@ export default function EventOverviewCard({
         </Col>
         <Col xs={24} sm={8} md={6}>
           <Typography.Text type="secondary">综合风险</Typography.Text>
-          <Progress
-            percent={Math.round(event.risk_score ?? 0)}
-            status={event.risk_score >= 80 ? "exception" : "normal"}
-            strokeColor={event.risk_score >= 60 ? "#fa8c16" : "#1677ff"}
-          />
+          {score === undefined ? <div>未评估</div> : <Progress
+            percent={score} format={() => `${score} 分`}
+            status={score >= 80 ? "exception" : "normal"}
+            strokeColor={score >= 60 ? "#fa8c16" : "#1677ff"}
+          />}
           {showDemotionNotice ? (
             <Typography.Paragraph
               type="secondary"
@@ -243,7 +249,7 @@ export default function EventOverviewCard({
           </Space>
         </Descriptions.Item>
         <Descriptions.Item label="置信度">
-          {Number.isFinite(event.confidence) ? `${Math.round(event.confidence * 100)}%` : "暂无数据"}
+          {confidence === undefined ? "未提供" : `${Math.round(confidence * 100)}%`}
         </Descriptions.Item>
         <Descriptions.Item label="发生时间">{event.occurred_at || "暂无数据"}</Descriptions.Item>
         <Descriptions.Item label="外部写回">

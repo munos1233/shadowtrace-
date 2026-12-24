@@ -10,8 +10,13 @@ export const riskReasons: Record<string, string> = {
   above_read_baseline: "达到历史读取中位数四倍", privilege_change: "权限变更",
   shared_device_explained: "已解释共享设备，保留独立风险",
   location_explained: "位置异常已解释，保留登录事实",
+  privilege_used: "已核实本次读取使用授权", privilege_active_at_read: "读取时授权有效",
+  privilege_unproven: "曾获授权，未核实本次使用",
   privilege_direction_unknown: "权限变化方向待核", privilege_granted: "权限已授予或提升", admin_granted: "涉及管理权限",
   untrusted_destination: "明确不受信目的地", destination_needs_review: "目标信任待补证",
+  cumulative_upload: "同一目标的上传量达到阈值", estimated_upload: "分片计量待核",
+  transfer_scope_incomplete: "任务或会话实例不完整，仅作共现线索",
+  resource_cooccurrence_only: "不同资源仅在会话中共现，未合量",
   cumulative_read_may_repeat: "窗口读取量可能重复", exception_out_of_scope: "例外不适用",
   new_destination: "新目的地", egress_confirmed: "审计记录上传成功", large_upload: "大额上传",
   bound_endpoint: "端侧进程已绑定", trusted_minimal_transfer: "可信目的地微量传输",
@@ -21,7 +26,7 @@ export const riskReasons: Record<string, string> = {
 export const riskText: Record<string, string> = {
   critical: "紧急", high: "高", medium: "中", low: "低",
 };
-export type Operation = "claim" | "release" | "review" | "resolve" | "escalate" | "reopen";
+export type Operation = "claim" | "release" | "review" | "resolve" | "escalate" | "reopen" | "waive";
 export type WorkOutcome = "no_action" | "risk_accepted" | "response_required";
 export interface WorkEntry {
   operation: Operation; actor: string; reason: string; at: string; revision: number;
@@ -29,6 +34,8 @@ export interface WorkEntry {
   details?: {
     from_owner?: string; assignee?: string; outcome?: WorkOutcome; reviewer?: string;
     response_required?: boolean;
+    waived?: { command_id: string }; evidence_ref?: string;
+    replaces?: { command_id: string };
     response?: {
       command_id: string; event_id: string; device_id: string; action_id: string;
       operations: string[]; approval_id: string; approval_cycle: number;
@@ -43,14 +50,18 @@ export async function workHistory(id: string, version: number, before?: number) 
   return data;
 }
 export interface CaseWork {
+  pending_commands?: { command_id: string; operations: string[]; can_waive: boolean }[];
+  evidence_refs?: string[];
   independent_review?: boolean; assignee?: string | null; response_required?: boolean;
   state: string; owner: string | null; mine: boolean; can_work: boolean; overdue: boolean;
-  revision: number; due_at: string; risk_score: number; risk_level: string;
+  revision: number; due_at: string;
+  priority_level?: string; priority_score?: number;
+  risk_score?: number; risk_level?: string;
   history?: WorkEntry[];
 }
 export function updateIncidentWork(id: string, body: {
   operation: Operation; publication_version: number; revision: number; reason: string;
-  assignee?: string; command_id?: string; outcome?: WorkOutcome;
+  assignee?: string; command_id?: string; outcome?: WorkOutcome; evidence_ref?: string;
 }) {
   return apiClient.post(`/incidents/${encodeURIComponent(id)}/work`, body);
 }
@@ -59,6 +70,8 @@ export type QueueFilters = Partial<Record<
 >> & { overdue?: boolean; priority?: boolean; export_page?: boolean };
 
 export interface AlertTask {
+  detection_severity?: string;
+  assessment_score?: number | null;
   event_id: string;
   incident_id: string;
   publication_version: number;
@@ -147,6 +160,22 @@ export interface IncidentModelReview {
   } | null;
 }
 
+interface AuditReference {
+  observation_id: string;
+  source_revision: number;
+}
+
+export interface PrivilegeCheck {
+  granted: boolean;
+  effective_at_read: boolean | null;
+  use_proven: boolean;
+  reason: string;
+  grant_ref: AuditReference;
+  read_ref: AuditReference;
+  counter_ref?: AuditReference;
+  closed_at?: string;
+}
+
 export interface BusinessStep {
   source_id?: string;
   source_object_id?: string;
@@ -172,6 +201,18 @@ export interface BusinessStep {
     privilege_alias?: string;
     privilege_direction?: string;
     privilege_level?: string;
+    grant_alias?: string;
+    privilege_resource_alias?: string;
+    privilege_valid_from?: string;
+    privilege_valid_until?: string;
+    used_grant_alias?: string;
+    used_privilege_alias?: string;
+    decision_alias?: string;
+    use_attested?: boolean;
+    privilege_check?: PrivilegeCheck;
+    approval_valid_from?: string;
+    approval_valid_until?: string;
+    legacy_exception_until?: string;
     device_exception?: string;
     location_exception?: string;
     exception_declared?: string;
@@ -179,7 +220,12 @@ export interface BusinessStep {
     audit_exception?: string;
     excepted_action?: string;
     read_window?: { seconds: number; read_count: number; reported_quantity: number; distinct_resources: number;
-      lower_bound: boolean; first_at: string; last_at: string };
+      lower_bound: boolean; first_at: string; last_at: string; session_only?: boolean };
+    upload_window?: { seconds: number; upload_count: number; reported_bytes: number; estimated: boolean;
+      mode: "delta" | "legacy"; first_at: string; last_at: string };
+    volume_kind?: "snapshot" | "retry" | "delta";
+    transfer_alias?: string;
+    part_alias?: string;
 
     upload_bytes?: number;
     object_count?: number;
@@ -216,7 +262,7 @@ export interface CrossDomainCase {
   risk_score?: number;
   risk_level?: "critical" | "high" | "medium" | "low";
   risk_reasons?: string[];
-  baseline_state?: { status?: string; sample_count?: number; kinds?: string[];
+  baseline_state?: { privilege_check?: PrivilegeCheck; status?: string; sample_count?: number; kinds?: string[];
     scored_observation_ids?: string[]; read_samples?: number; median_read_quantity?: number; unique_facts?: number; review_only?: boolean };
   identity_scope?: {
     authority?: string | null;
@@ -246,6 +292,56 @@ export interface CrossDomainCase {
   }[];
   weak_context_count?: number;
   weak_context_next?: string | null;
+}
+
+export interface FileActivityCase {
+  activity_id: string;
+  publication_version: number;
+  device_id: string;
+  boot_id: string | null;
+  directory: string;
+  first_seen: string;
+  last_seen: string;
+  observation_count: number;
+  object_count: number;
+  object_ids: string[];
+  writer: {
+    strength?: string;
+    candidate_count?: number;
+    pid_only_count?: number;
+    truncated?: boolean;
+    candidates?: { pid: number; start_ticks: number; exec_gen: number; strength: string }[];
+  };
+  assessment: {
+    detected_level?: string;
+    confidence?: string;
+    risk_basis?: string;
+    false_positive_contexts?: string[];
+    evidence_completeness?: string;
+    automatic_action_allowed?: boolean;
+    review_required?: boolean;
+  };
+  evidence_truncated: boolean;
+  state: "active" | "withdrawn" | string;
+  withdrawal_reason: string | null;
+  observation_ids: string[];
+  source_object_ids: string[];
+}
+
+export function listFileActivityCases(filters: {
+  device?: string;
+  since?: string;
+  until?: string;
+  page?: number;
+  page_size?: number;
+} = {}) {
+  return apiClient.get<{
+    items: FileActivityCase[];
+    total: number;
+    page: number;
+    page_size: number;
+    scope: string;
+  }>("/incidents/file-activity", { params: filters });
 }
 
 export function listIncidents(tenantId?: string, page = 1, pageSize = 20, filters: QueueFilters = {}) {
@@ -312,7 +408,7 @@ export interface IncidentRevision {
     rule_id: string; rule_version: number; sequence_hash: string;
     execution_policy?: { version: number; selection?: string; policy_hash: string } | null;
     trigger_refs: { observation_id: string; source_revision: number }[];
-    ordered_steps: { observation_id: string; source_revision?: number; action?: string; observed_at?: string }[];
+    ordered_steps: { privilege_check?: PrivilegeCheck; observation_id: string; source_revision?: number; action?: string; observed_at?: string }[];
   }>;
 }
 

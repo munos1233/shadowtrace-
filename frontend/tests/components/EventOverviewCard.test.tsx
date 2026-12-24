@@ -116,6 +116,18 @@ describe("EventOverviewCard", () => {
     });
   });
 
+  it("默认零与真实零分独立展示", () => {
+    const detail = makeDetail({ severity: "critical", risk_score: 0, confidence: 0 });
+    const card = renderCard({ ...detail, assessment_score: null, assessment_confidence: null });
+    expect(screen.getByText("未评估")).toBeVisible();
+    expect(screen.getByText("未提供")).toBeVisible();
+    expect(screen.queryByText("0%")).toBeNull();
+    card.unmount();
+    renderCard({ ...detail, assessment_score: 0, assessment_confidence: 0 });
+    expect(screen.getByText("0 分")).toBeVisible();
+    expect(screen.getByText("0%")).toBeVisible();
+  });
+
   it("shows low-confidence chip and reclassify entry for analyst", () => {
     renderCard(makeDetail());
     expect(screen.getByTestId("low-confidence-chip")).toBeInTheDocument();

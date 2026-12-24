@@ -32,6 +32,22 @@ it("交接按版本提交，拒绝空理由，要求独立复核时负责人不�
   });
 });
 
+it("新版本没有复核记录时仍显示原命令，豁免需要独立权限和本版主证据", () => {
+  const pending = { command_id: "cmd-old", operations: ["ISOLATE_HOST"], can_waive: false };
+  const task = { revision: 0, state: "reopened", owner: "reader", mine: false, can_work: true, overdue: false,
+    due_at: "2026-12-23T12:00:00Z", independent_review: true, risk_score: 90, risk_level: "high", history: [],
+    evidence_refs: ["obs-2"], response_required: true, pending_commands: [pending] };
+  const panel = (can_waive: boolean) => <App><IncidentWorkPanel id="case"
+    task={{ ...task, pending_commands: [{ ...pending, can_waive }] }} version={2} reload={vi.fn()} /></App>;
+  const { rerender } = render(panel(false));
+  expect(screen.getByText(/待核命令 cmd-old/)).toBeVisible();
+  expect(screen.queryByText("确认豁免处置要求")).toBeNull();
+  rerender(panel(true));
+  fireEvent.change(screen.getByPlaceholderText(/填写复核依据/), { target: { value: "复核后目标已变更" } });
+  expect(screen.getByRole("button", { name: "确认豁免处置要求" })).toBeDisabled();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
 it("历史版本记录分开读取，撤权清空前页", async () => {
   vi.mocked(apiClient.get).mockResolvedValueOnce({ data: { history: [
     { revision: 4, actor: "alice", at: "2026-12-23T12:00:00Z", operation: "review", reason: "查验留存记录" },

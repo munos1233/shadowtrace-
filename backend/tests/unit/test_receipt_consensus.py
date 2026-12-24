@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy import func, select
 
 from app.adapters.ohos_probe import server
@@ -387,12 +387,38 @@ async def test_backend_binds_boot_epoch_and_response_scope(timeline_db, tmp_path
         assert view["execution_verified"]
         return view["current_effect_verified"]
 
+    async def history():
+        return await connectors.last_command_history(d.DEVICE, reader, Response())
+
+    # 旧心跳自报成功，当前数据库没有此命令。另一个命令的网络读回不能用于证明效果。
+    device.disposition_json.update(
+        lastCommandId="old", lastCommandMs=1797480182696, lastAllSucceeded=True
+    )
+    async with db() as session, session.begin():
+        session.add(ops.delivery(1, ops.receipt("old", "hidden"), now))
+    missing = await history()
+    assert missing["reported_at_ms"] == 1797480182696 and missing["reported_status"] == "succeeded"
+    assert missing["archived"] is False and missing["execution_result"] == "unknown"
+    assert missing["review_status"] == "unknown" and missing["checked_at_ms"] is None
+    assert "command_id" not in missing and "results" not in missing
+    device.disposition_json.update(lastCommandId="cmd-epoch", lastCommandMs=stamp)
+    good = await history()
+    assert good["archived"] and good["execution_result"] == "succeeded"
+    assert good["review_status"] == "effective" and good["checked_at_ms"] == stamp + 1000
+    device.disposition_json["lastAllSucceeded"] = False
+    conflict = await history()
+    assert conflict["conflict"] and conflict["review_status"] == "unknown"
+    device.disposition_json["lastAllSucceeded"] = True
+    with pytest.raises(HTTPException) as invisible:
+        await connectors.last_command_history(d.DEVICE, denied, Response())
+    assert invisible.value.status_code == 404
     assert await current()
     with pytest.raises(HTTPException) as revoked:
         await current(denied)
     assert revoked.value.status_code == 403
     device.boot_id = "boot-next"
     assert not await current()
+    assert (await history())["review_status"] != "effective"
     device.boot_id = "boot"
     async with db() as session, session.begin():
         epoch = await session.get(m.ProbeObservation, (d.DEVICE, "ACTION_EPOCH"))

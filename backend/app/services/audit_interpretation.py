@@ -16,7 +16,12 @@ async def interpret(db, observations):
         and o.source_ref.connector_id.startswith("ta-")
         and o.provenance.source_record_id.startswith("audit-")
         and o.normalized_attributes.get("audit_issuer")
-        and not o.normalized_attributes.get("behavior_policy")
+        and (
+            not o.normalized_attributes.get("behavior_policy")
+            or o.normalized_attributes.get("behavior_policy") == 1
+            and o.normalized_attributes.get("audit_exception")
+            in ("authorized_backup", "software_upgrade", "permission_revocation")
+        )
     ]
     for offset in range(0, len(pending), 512):
         page = pending[offset : offset + 512]

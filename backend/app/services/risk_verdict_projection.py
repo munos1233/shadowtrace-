@@ -16,6 +16,41 @@ EVIDENCE_LIMITED_DEMOTED_FROM_CONFIRMED_THREAT = "evidence_limited_demoted_from_
 RISK_ASSESSMENT_SNAPSHOT_KEY = "risk_assessment"
 
 
+def detection_severity(snapshot: Any) -> str | None:
+    """初始检测等级取自冻结快照，后续研判可独立调整事件等级。"""
+    if not isinstance(snapshot, dict):
+        return None
+    normalized = snapshot.get("normalized")
+    detected = normalized.get("probe_severity") if isinstance(normalized, dict) else None
+    for candidate in (detected, snapshot.get("severity")):
+        if isinstance(candidate, str) and candidate.lower() in (
+            "critical",
+            "high",
+            "medium",
+            "low",
+        ):
+            return candidate.lower()
+    return None
+
+
+def assessment_values(assessment, score, confidence):
+    """默认零表示缺值。仅有明确数值来源时才展示零分或零置信度。"""
+    evidence = assessment if isinstance(assessment, dict) else {}
+
+    def value(key, stored):
+        if type(stored) not in (float, int):
+            return None
+        if stored != 0:
+            return stored
+        raw = evidence.get(key)
+        return 0 if type(raw) in (float, int) and raw == 0 else None
+
+    return {
+        "assessment_score": value("risk_score", score),
+        "assessment_confidence": value("confidence", confidence),
+    }
+
+
 def normalize_verdict_reason_codes(raw: Any) -> list[str]:
     """Return a bounded list of non-empty reason-code strings."""
     if not isinstance(raw, list):
@@ -79,6 +114,8 @@ def merge_risk_assessment_into_snapshot(
 __all__ = [
     "EVIDENCE_LIMITED_DEMOTED_FROM_CONFIRMED_THREAT",
     "RISK_ASSESSMENT_SNAPSHOT_KEY",
+    "assessment_values",
+    "detection_severity",
     "merge_risk_assessment_into_snapshot",
     "normalize_verdict_reason_codes",
     "parse_scoring_mode",

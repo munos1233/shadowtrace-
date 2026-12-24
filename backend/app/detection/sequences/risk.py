@@ -5,9 +5,9 @@ from statistics import median
 from app.detection.sequences.releases import (
     BULK_MINIMUM,
     DEVICE_REVIEWS,
-    LARGE_UPLOAD,
     TRANSFER_RULES,
 )
+from app.detection.sequences.volume import large
 
 HISTORY_DAYS = 30
 HISTORY_BONUS = 7
@@ -21,6 +21,15 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
     logins = grouped.get("login", []) + grouped.get("anomalous_login", [])
     reads = grouped.get("sensitive_access", []) + grouped.get("bulk_read", [])
     uploads = grouped.get("egress", [])
+    uploaded = next((a["upload_window"] for a in uploads if a.get("upload_window")), None)
+    scope_missing = bool(
+        reads
+        and uploads
+        and any(
+            a.get("audit_issuer") and (not a.get("task_alias") or not a.get("session_instance"))
+            for a in reads + uploads
+        )
+    )
     samples = max(
         (
             a["baseline_samples"]
@@ -35,7 +44,9 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
     if aggregate:
         amount = aggregate["reported_quantity"]
     changes = grouped.get("privilege_change", [])
-    elevated = any(a.get("privilege_direction") in ("grant", "elevate") for a in changes)
+    check = next((a["privilege_check"] for a in changes if a.get("privilege_check")), None)
+    used = bool(check and check["use_proven"])
+    elevated = bool(check and check["granted"])
     typical = median(prior) if len(prior) >= 3 else None
     anomaly = "anomalous_login" in grouped
     new = any(
@@ -66,10 +77,15 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
             6,
         ),
         (aggregate, "cumulative_read_may_repeat", 0),
+        (aggregate and aggregate.get("session_only"), "resource_cooccurrence_only", 0),
+        (scope_missing, "transfer_scope_incomplete", 0),
+        (uploaded, "cumulative_upload", 0),
+        (uploaded and uploaded["estimated"], "estimated_upload", 0),
         (
             any(
                 a.get("exception_reason", "").endswith("mismatch")
-                or a.get("exception_reason") in ("outside_window", "scope_missing")
+                or a.get("exception_reason")
+                in ("outside_window", "scope_missing", "legacy_expired")
                 for group in grouped.values()
                 for a in group
             ),
@@ -84,11 +100,14 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
         ),
         (amount >= BULK_MINIMUM, "large_read", 10),
         (not aggregate and typical and amount >= 4 * typical, "above_read_baseline", HISTORY_BONUS),
-        (changes, "privilege_change", 12 if elevated else 4),
+        (changes, "privilege_change", 0),
         (changes and not elevated, "privilege_direction_unknown", 0),
-        (elevated, "privilege_granted", 0),
+        (elevated and not used, "privilege_unproven", 0),
+        (check and check["effective_at_read"] is True, "privilege_active_at_read", 0),
+        (used, "privilege_granted", 0),
+        (used, "privilege_used", 12),
         (
-            elevated and any(a.get("privilege_level") == "admin" for a in changes),
+            used and any(a.get("privilege_level") == "admin" for a in changes),
             "admin_granted",
             5,
         ),
@@ -105,7 +124,7 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
         (new, "new_destination", 12),
         (success, "egress_confirmed", 12),
         (
-            success and any((a.get("upload_bytes") or 0) >= LARGE_UPLOAD for a in uploads),
+            success and any(large(a) for a in uploads),
             "large_upload",
             7,
         ),
@@ -120,9 +139,15 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
             reasons.append(reason)
     baseline = {
         "policy_version": 3,
+        **({"privilege_check": check} if check else {}),
         **(
             {"read_window": {k: v for k, v in aggregate.items() if k != "refs"}}
             if aggregate
+            else {}
+        ),
+        **(
+            {"upload_window": {k: v for k, v in uploaded.items() if k != "refs"}}
+            if uploaded
             else {}
         ),
         "sample_count": samples,
@@ -130,8 +155,13 @@ def score_chain(facts, release, *, trusted, prior=(), bound=False):
         "read_samples": len(prior),
         "median_read_quantity": typical,
         "history_days": HISTORY_DAYS,
-        "unique_facts": len(facts) + (aggregate["read_count"] - 1 if aggregate else 0),
-        "review_only": review,
+        "unique_facts": len(facts)
+        + (aggregate["read_count"] - 1 if aggregate else 0)
+        + (uploaded["upload_count"] - 1 if uploaded else 0),
+        "review_only": review
+        or scope_missing
+        or bool(uploaded and uploaded["estimated"])
+        or bool(changes and not used),
     }
     score = max(0, min(100, score))
     level = (

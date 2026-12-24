@@ -10,6 +10,7 @@ import type { AuditScope, CollectionCoverage, InventoryDetail } from "../../src/
 
 vi.mock("../../src/services/fleetApi", () => ({
   listConnectors: vi.fn(),
+  getCommandHistory: vi.fn(),
   getCollectionCoverage: vi.fn(),
   getCollectorGaps: vi.fn(),
   getInventory: vi.fn(),
@@ -104,6 +105,45 @@ describe("DeviceFleetPage", () => {
   });
 
   afterEach(cleanup);
+
+  it("旧心跳的成功位不证明处置有效，展开后独立核对回执", async () => {
+    const stamp = 1797480182696;
+    vi.mocked(fleetApi.listConnectors).mockResolvedValue([{
+      connector_id: "board-b", source_product: "ohos_probe", display_name: "Board B",
+      capabilities: {}, status: "online", last_command_status: "succeeded", last_command_at_ms: stamp,
+    }]);
+    vi.mocked(fleetApi.getCommandHistory).mockResolvedValue({
+      source: "heartbeat", reported_status: "succeeded", reported_at_ms: stamp,
+      archived: false, execution_result: "unknown", executed_at_ms: null,
+      review_status: "unknown", checked_at_ms: null, conflict: false,
+    });
+    render(<DeviceFleetPage />);
+    expect(await screen.findByText(/设备自报 · 命令执行成功/)).toBeVisible();
+    expect(screen.queryByText("最近处置成功")).toBeNull();
+    expect(screen.getByText(/执行时间/)).toHaveTextContent(new Date(stamp).toLocaleString());
+    expect(fleetApi.getCommandHistory).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Expand row" }));
+    expect(await screen.findByText("本库回执 · 未找到")).toBeVisible();
+    expect(screen.getByText("最近同目标复核 · 无法确认")).toBeVisible();
+    expect(screen.queryByText(/复核时仍生效/)).toBeNull();
+  });
+
+  it("设备总成功位为假时区分部分执行与全部失败", async () => {
+    vi.mocked(fleetApi.listConnectors).mockResolvedValue([{
+      connector_id: "board-b", source_product: "ohos_probe", display_name: "Board B",
+      capabilities: {}, status: "online", last_command_status: "failed", last_command_at_ms: sampled,
+    }]);
+    vi.mocked(fleetApi.getCommandHistory).mockResolvedValue({
+      source: "heartbeat", reported_status: "failed", reported_at_ms: sampled,
+      archived: true, execution_result: "partial", executed_at_ms: sampled,
+      review_status: "unknown", checked_at_ms: null, conflict: false,
+    });
+    render(<DeviceFleetPage />);
+    expect(await screen.findByText(/设备自报 · 命令未全部成功/)).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "Expand row" }));
+    expect(await screen.findByText(/本库回执 · 已归档 · 部分成功/)).toBeVisible();
+    expect(screen.queryByText(/复核时仍生效/)).toBeNull();
+  });
 
   it("separates missing file identity snapshots from dropped file events", async () => {
     const gap = {
@@ -431,6 +471,26 @@ describe("DeviceFleetPage", () => {
     expect(await screen.findByText("接口读取失败，显示上次结果")).toBeVisible();
     expect(screen.queryByText("路由状态未知")).toBeNull();
   });
+  it("区分稳定设备标识、系统版本和设备级清单的身份缺口", async () => {
+    vi.mocked(fleetApi.listConnectors).mockResolvedValue([{
+      connector_id: "rk3.2-001", source_product: "ohos_probe", display_name: "board",
+      status: "online", capabilities: {}, os_version: "7.0.0.39", probe_build_version: null,
+    }]);
+    vi.mocked(fleetApi.getInventory).mockResolvedValue({
+      software_inventory: { total: 48, pageCount: 1 },
+      inventory_health: { status: "current", reason: "", pending: [], baselineComplete: true },
+      asset_identity: { scope: "device_aggregate", state: "unknown", asset_count: 48,
+        complete_count: 0, partial_count: 0, unknown_count: 48, users: [], duplicate_bundle_names: [],
+        missing_fields: { user: 48, signature: 48 }, assets: [] },
+    });
+    render(<DeviceFleetPage />);
+    expect(await screen.findByText("rk3.2-001")).toBeVisible();
+    expect(screen.getByText(/系统版本 7.0.0.39 · 探针构建 未上报/)).toBeVisible();
+    await userEvent.click(await screen.findByRole("button", { name: "Expand row" }));
+    expect(await screen.findByText(/设备聚合清单.*用户未知 48.*签名状态未知 48/)).toBeVisible();
+    expect(screen.queryByText(/按用户安装实例展示|已核齐/)).toBeNull();
+  });
+
   it("keeps same-name installations separate for different users", async () => {
     vi.mocked(fleetApi.getInventory).mockResolvedValue({
       software_inventory: {

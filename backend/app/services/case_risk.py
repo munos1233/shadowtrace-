@@ -9,6 +9,7 @@ from app.db import models as orm
 from app.detection.sequences.releases import ACCOUNT_EXFIL_SEQUENCE_V1, GEO_SENSITIVE_SEQUENCE_V1
 from app.detection.sequences.risk import HISTORY_DAYS, score_chain
 from app.detection.sequences.selection import paired_paths
+from app.detection.sequences.volume import expand, windows
 from app.services import cross_context
 
 HISTORY_LIMIT = 32
@@ -53,6 +54,8 @@ async def historical_reads(db, match, first):
             attrs["result"].astext == "success",
             attrs["withdrawn"].astext.is_distinct_from("true"),
             attrs["audit_exception"].astext.is_(None),
+            # 未验证的例外声明参与调查，不作为正常读取样本。
+            attrs["exception_declared"].astext.is_(None),
             row.observed_at < first,
             row.observed_at >= first - timedelta(days=HISTORY_DAYS),
             cross_context.active(row),
@@ -98,31 +101,38 @@ def project(
                 prior=prior,
                 bound=bound,
             )
-            refs = []
-            for o in steps:
-                if window := o.normalized_attributes.get("read_window"):
-                    refs.extend(window["refs"])
-                else:
-                    refs.append(
-                        dict(
-                            observation_id=o.observation_id,
-                            source_revision=getattr(
-                                getattr(o, "source_ref", None), "source_revision", None
-                            ),
-                        )
-                    )
-            ids = [r["observation_id"] for r in refs]
-            baseline["scored_observation_ids"] = ids
-            baseline["scored_source_revisions"] = [r["source_revision"] for r in refs]
             baseline["scored_rules"] = (
                 [GEO_SENSITIVE_SEQUENCE_V1.sequence_id, ACCOUNT_EXFIL_SEQUENCE_V1.sequence_id]
                 if item["release"] == ACCOUNT_EXFIL_SEQUENCE_V1 and len(steps) == 3
                 else [item["release"].sequence_id]
             )
-            # 同分选步骤完整的链，再以有序引用稳定破平。独立命中保留各自候选。
-            yield (
-                (-score, -len(ids), len(baseline["scored_rules"]), ids),
-                (score, level, reasons, baseline),
+            # 同分优先完整证据和独立规则。引用只展开一次，避免每条备选重复遍历分片。
+            order = (
+                -score,
+                "transfer_scope_incomplete" in reasons,
+                "estimated_upload" in reasons,
+                -baseline["unique_facts"],
+                len(baseline["scored_rules"]),
+                [o.observation_id for o in steps],
             )
+            yield order, steps, (score, level, reasons, baseline)
 
-    return min(scored(), key=lambda entry: entry[0])[1]
+    _, steps, result = min(scored(), key=lambda entry: entry[0])
+    refs = []
+    for step in steps:
+        proof = windows(expand(step))
+        if proof:
+            for window in proof.values():
+                refs.extend(window["refs"])
+        else:
+            refs.append(
+                dict(
+                    observation_id=step.observation_id,
+                    source_revision=getattr(
+                        getattr(step, "source_ref", None), "source_revision", None
+                    ),
+                )
+            )
+    result[3]["scored_observation_ids"] = [r["observation_id"] for r in refs]
+    result[3]["scored_source_revisions"] = [r["source_revision"] for r in refs]
+    return result

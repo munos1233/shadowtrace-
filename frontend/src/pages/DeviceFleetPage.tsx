@@ -1,3 +1,4 @@
+import AuditSourcePanel from "../components/fleet/AuditSourcePanel";
 /** F1: live device fleet view — sessions, capabilities, inventory / net / coverage. */
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
@@ -9,6 +10,8 @@ import CorrelationHealth from "../components/fleet/CorrelationHealth";
 import CollectionCoveragePanel, { CollectorGapPanel } from "../components/fleet/CollectionCoveragePanel";
 import {
   getCollectionCoverage,
+  getCommandHistory,
+  type CommandHistory,
   getCollectorGaps,
   getInventory,
   getNetSnapshot,
@@ -107,12 +110,13 @@ function LoadFailure({ title, error, updatedAt, loading, retry }: {
   );
 }
 
-function DevicePanel<T>({ title, deviceId, revision, load, children, refreshMs }: {
+function DevicePanel<T>({ title, deviceId, revision, load, children, refreshMs, hideOnError }: {
   title: string;
   deviceId: string;
   revision: number;
   load: (id: string, signal: AbortSignal) => Promise<T>;
   children: (data: T) => ReactNode;
+  hideOnError?: boolean;
   refreshMs?: number;
 }) {
   const fetchPanel = useCallback((signal: AbortSignal) => load(deviceId, signal), [deviceId, load]);
@@ -121,7 +125,7 @@ function DevicePanel<T>({ title, deviceId, revision, load, children, refreshMs }
     <Card size="small" title={title} extra={refreshMs && `${title === "采集覆盖" ? "覆盖心跳 · " : ""}每 ${refreshMs / 1000} 秒刷新`}>
       {loading && !error && <Spin size="small" aria-label={`正在加载${title}`} />}
       {error && <LoadFailure title={title} error={error} updatedAt={snapshot?.updatedAt} loading={loading} retry={retry} />}
-      {snapshot && children(snapshot.data)}
+      {snapshot && !(error && hideOnError) && children(snapshot.data)}
     </Card>
   );
 }
@@ -247,10 +251,16 @@ function InventoryPanel({ inventory }: { inventory: InventoryDetail }) {
           {health.reason === "baseline_lost" && (
             <Alert type="warning" showIcon message="清单基线已失效，等待设备重新上报全量清单" />
           )}
-          <Typography.Text>按用户安装实例展示 · 同名包不会合并不同用户状态</Typography.Text>
+          {inventory.asset_identity ? <Typography.Text type={inventory.asset_identity.unknown_count ? "warning" : "secondary"}>
+            {{ device_aggregate: "设备聚合清单", mixed: "用户明细与聚合记录混合", device_user_install: "按已知用户展示安装实例" }[inventory.asset_identity.scope]}
+            {" · "}用户未知 {inventory.asset_identity.missing_fields.user ?? 0}
+            {" · "}签名状态未知 {inventory.asset_identity.missing_fields.signature ?? 0}
+            {inventory.asset_identity.stale ? " · 来自上一份可用快照" : ""}
+          </Typography.Text> : <Typography.Text>清单身份粒度未知</Typography.Text>}
+          <Typography.Text type="secondary">聚合记录无法确认每个用户的安装或卸载，签名状态仅为来源自报。</Typography.Text>
           {health.baselineComplete && (
             <Typography.Text>
-              {health.status === "current" ? "已核齐" : "保留上次完整基线"} · {String(snap.total)} 个包 ·
+              {health.status === "current" ? "分片已收齐" : "保留上次完整基线"} · {String(snap.total)} {inventory.asset_identity && inventory.asset_identity.scope !== "device_aggregate" ? "条记录" : "个包"} ·
               最近扫描 {String(snap.pageCount)} 页 · {timestamp(snap.timestampMs)}
             </Typography.Text>
           )}
@@ -288,9 +298,42 @@ function InventoryPanel({ inventory }: { inventory: InventoryDetail }) {
   );
 }
 
-function DeviceDetails({ deviceId, revision, archived }: { deviceId: string; revision: number; archived?: boolean }) {
+const selfReport = {
+  none: "无命令记录", succeeded: "命令执行成功", failed: "命令未全部成功", unknown: "命令结果未知",
+};
+
+function commandTime(ms?: number | null) {
+  return ms && Number.isFinite(new Date(ms).getTime()) ? new Date(ms).toLocaleString() : "时间未知";
+}
+
+function CommandHistoryPanel({ data }: { data: CommandHistory }) {
+  const execution = { succeeded: "执行已核验成功", failed: "执行失败", partial: "部分成功", unknown: "结果待核" };
+  const review = {
+    effective: "复核时仍生效", stale: "读回已过期", superseded: "后续命令已替代",
+    not_applicable: "不适用", unverified: "读回与预期不符", unknown: "无法确认",
+  };
+  return <Space direction="vertical" size={4}>
+    <div>设备自报 · {selfReport[data.reported_status]} · {commandTime(data.reported_at_ms)}</div>
+    <div>本库回执 · {data.archived == null ? "无法核对" : data.archived
+      ? `已归档 · ${execution[data.execution_result]} · ${commandTime(data.executed_at_ms)}`
+      : "未找到"}</div>
+    {data.conflict && <Tag color="warning">执行记录冲突，需人工核对</Tag>}
+    <div>最近同目标复核 · {review[data.review_status] ?? "无法确认"}
+      {data.checked_at_ms != null && ` · ${commandTime(data.checked_at_ms)}`}</div>
+  </Space>;
+}
+
+function DeviceDetails({ deviceId, revision, archived, command }: {
+  deviceId: string; revision: number; archived?: boolean; command?: ConnectorItem["last_command_status"];
+}) {
   return (
     <Space direction="vertical" style={{ width: "100%" }}>
+      {!archived && command && command !== "none" && (
+        <DevicePanel title="历史命令核对" deviceId={deviceId} revision={revision} hideOnError
+          load={getCommandHistory} refreshMs={COVERAGE_REFRESH_MS}>
+          {(data) => <CommandHistoryPanel data={data} />}
+        </DevicePanel>
+      )}
       {archived ? <Alert type="info" message="没有实时会话，下方仅显示留存的历史数据" /> : <DevicePanel title="采集覆盖" deviceId={deviceId} revision={revision} load={getCollectionCoverage} refreshMs={COVERAGE_REFRESH_MS}>
         {(coverage) => <CollectionCoveragePanel view={coverage} />}
       </DevicePanel>}
@@ -303,6 +346,7 @@ function DeviceDetails({ deviceId, revision, archived }: { deviceId: string; rev
       <DevicePanel title="网络环境" deviceId={deviceId} revision={revision} load={getNetSnapshot} refreshMs={60_000}>
         {(net) => <NetworkPanel net={net} />}
       </DevicePanel>
+      <AuditSourcePanel deviceId={deviceId} />
     </Space>
   );
 }
@@ -348,7 +392,8 @@ function DeviceHealth({ device }: { device: ConnectorItem }) {
         : status === "never_connected" ? <Tag>未接入</Tag>
         : <Tag>未知状态（{status}）</Tag>}
       {device.last_command_status && <Typography.Text type="secondary">
-        {{ none: "暂无处置", succeeded: "最近处置成功", failed: "最近处置失败", unknown: "处置状态未知" }[device.last_command_status]}
+        设备自报 · {selfReport[device.last_command_status]}
+        {device.last_command_status !== "none" && <div>执行时间 {commandTime(device.last_command_at_ms)} · 展开核对回执和效果</div>}
       </Typography.Text>}
       {device.uptime_sec != null && <Typography.Text type="secondary">
         上次心跳时探针已运行 {device.uptime_sec} 秒
@@ -385,7 +430,9 @@ export default function DeviceFleetPage() {
       render: (_, device) => (
         <Space direction="vertical" size={2}>
           <Typography.Text strong>{device.connector_id}</Typography.Text>
-          <Typography.Text type="secondary">{device.display_name}</Typography.Text>
+          <Typography.Text type="secondary">{device.source_product === "ohos_probe"
+            ? `${device.health === "offline" ? "上次" : ""}系统版本 ${device.os_version || "未上报"} · 探针构建 ${device.probe_build_version || "未上报"}`
+            : device.display_name}</Typography.Text>
         </Space>
       ),
     },
@@ -442,7 +489,7 @@ export default function DeviceFleetPage() {
             expandable={{
               rowExpandable: (record) => record.source_product === "ohos_probe" && record.status !== "never_connected",
               expandedRowRender: (record, _index, _indent, expanded) => (
-                expanded ? <DeviceDetails archived={record.health_reasons?.includes("historical_only")} key={record.connector_id} deviceId={record.connector_id} revision={revision} /> : null
+                expanded ? <DeviceDetails command={record.last_command_status} archived={record.health_reasons?.includes("historical_only")} key={`${record.connector_id}:${record.last_command_at_ms ?? ""}`} deviceId={record.connector_id} revision={revision} /> : null
               ),
             }}
           />

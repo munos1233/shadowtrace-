@@ -224,7 +224,9 @@ async def list_detection_candidates(
         page=result.page,
         page_size=result.page_size,
         items=[item.model_dump(mode="json") for item in result.items],
-        weak_contexts=await runtime.list_weak_contexts(tenant_id),
+        weak_contexts=await runtime.list_weak_contexts(
+            tenant_id, package_id=package_id, detection_scope_id=detection_scope_id
+        ),
     )
 
 

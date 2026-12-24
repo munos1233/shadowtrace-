@@ -24,6 +24,7 @@ from app.api.v1 import deps
 from app.api.v1.timeline import get_probe_timeline
 from app.core.auth import Principal
 from app.db import models, session
+from app.db.orm import detection_promotion  # noqa: F401 事件详情依赖该表，建库前注册
 from app.models.agent_io import EvidenceAgentInput, TriageResult
 from app.models.enums import EventType, EvidenceSource, Severity
 from app.services.context_service import EventContextStore

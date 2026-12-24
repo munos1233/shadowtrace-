@@ -19,7 +19,7 @@ from sqlalchemy.sql.elements import ColumnClause
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.ingestion.audit_sources import AUDIT_PRODUCTS, process_key
-from app.services import case_risk, cross_context
+from app.services import case_risk, cross_context, file_activity_case
 from app.services import cross_domain_case as cross
 from app.services import incident_publication as publication
 from app.services import probe_fact_links as links
@@ -70,7 +70,7 @@ def _active() -> Any:
     )
 
 
-async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
+async def _probe_batch(db: AsyncSession, changes: list[Observation], *, rebuild=()):
     facts = [fact for row in changes if (fact := probe._fact(row)) is not None]
     seeds = [
         r
@@ -82,7 +82,7 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
         )
     ]
     if not facts and not seeds:
-        return
+        return {}
     # 先由对象找到执行者，再按出生实例补齐其余步骤。只再扩一次，禁止递归跨进程遍历。
     selected = {}
     loaded: set[tuple[Any, int, int]] = set()
@@ -245,14 +245,25 @@ async def _probe_batch(db: AsyncSession, changes: list[Observation]) -> None:
             if (fact := probe._fact(row)) is not None:
                 selected[row.observation_id] = fact
     current = list(selected.values())
+    unknown, deferred = set(), set()
+    cases = probe._cases(
+        current, retired=retired, unknown=unknown, deferred=deferred, rebuild=rebuild
+    )
+    executions = {f["observation_id"] for f in current if f["kind"] == "exec"}
     await probe._apply_cases(
         db,
-        probe._cases(current, retired=retired),
+        cases,
         scopes=scopes,
         expected=expected,
         retired=retired,
+        executions=executions,
+        unknown=unknown,
+        deferred=deferred,
     )
-    await probe._insert_pending(db, probe._pending(current))
+    await probe.sync_pending(
+        db, [f for f in current if f["observation_id"] not in deferred], unknown
+    )
+    return {oid: selected[oid]["tenant"] for oid in deferred}
 
 
 async def _owners(db: AsyncSession, tenant: str, sessions: set[str]) -> set[tuple[str, str, str]]:
@@ -448,12 +459,31 @@ async def _apply(db: AsyncSession, ids: list[str]) -> None:
         tenants[row.source_tenant_id].append(row)
     for tenant, changes in sorted(tenants.items()):
         await _cross_batch(db, tenant, changes)
-    await _probe_batch(db, rows)
+    rebuild = set(
+        await db.scalars(
+            select(Entry.observation_id).where(Entry.observation_id.in_(ids), Entry.rebuild)
+        )
+    )
+    deferred = await _probe_batch(db, rows, rebuild=rebuild)
+    # 文件活动案件与强执行案件同一事务提交。缺少可信 PID 时保留对象调查，
+    # 不把文件案件升级成进程处置资格。
+    await file_activity_case.sync(db, rows)
     # 与案件同事务完成。只确认本批 ID，处理期间到达的其他观察仍然就绪。
     await db.execute(delete(Entry).where(Entry.observation_id.in_(ids), Entry.device_key.is_(None)))
     await db.execute(
-        update(Entry).where(Entry.observation_id.in_(ids)).values(ready_at=None, attempts=0)
+        update(Entry)
+        .where(Entry.observation_id.in_(ids))
+        .values(ready_at=None, attempts=0, rebuild=False)
     )
+    # 超过实时元数据预算时只挂起当前执行。续算与批次确认原子提交，重启可继续。
+    for oid, tenant in deferred.items():
+        await db.execute(
+            insert(Entry)
+            .values(observation_id=oid, source_tenant_id=tenant, ready_at=func.now(), rebuild=True)
+            .on_conflict_do_update(
+                index_elements=["observation_id"], set_={"ready_at": func.now(), "rebuild": True}
+            )
+        )
 
 
 async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = False) -> int:
@@ -561,10 +591,16 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                 db.add(current)
             current.sampled_at = now
             stats = dict(current.stats or {})
+            detail = progress.get(tenant, {})
+            inputs = detail.get("processed", 0) + detail.get("replayed", 0)
             stats.update(
                 shadow_failed=shadow_failed,
                 shadow_ms=round((online_start - shadow_start) * 1000, 2),
                 shadow=progress.get(tenant, {}),
+                shadow_run_at=now.isoformat(),
+                shadow_run_status="failed" if shadow_failed or detail.get("errors") else
+                    "succeeded" if inputs else "empty",
+                shadow_input_count=inputs,
             )
             if count:
                 stats.update(online_ms=online_ms, processed=len(done), failed=count - len(done))

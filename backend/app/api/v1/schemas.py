@@ -264,8 +264,13 @@ class IngestSourceRecordRequest(_StrictRequest):
 # imported above.
 
 
+class EventListView(EventListItem):
+    # 仅供界面读取，不写入 Agent 的 EventSummary。
+    assessment_score: int | None = None
+
+
 class EventListResponse(PageMeta):
-    items: list[EventListItem] = Field(default_factory=list)
+    items: list[EventListView] = Field(default_factory=list)
 
 
 class DetectionContextSnapshotSummary(BaseModel):
@@ -305,6 +310,9 @@ class ProbeGrade(BaseModel):
 
 
 class EventDetailResponse(BaseModel):
+    detection_severity: str | None = None
+    assessment_score: int | None = None
+    assessment_confidence: float | None = None
     probe_grade: ProbeGrade | None = None
     event: SecurityEvent
     writeback_required: bool
@@ -618,6 +626,20 @@ class SourceRecordResponse(BaseModel):
     source_sync_state: str | None = None
 
 
+class CommandHistory(BaseModel):
+    source: Literal["heartbeat"]
+    reported_status: Literal["none", "succeeded", "failed", "unknown"]
+    reported_at_ms: int | None
+    archived: bool | None
+    execution_result: Literal["unknown", "succeeded", "failed", "partial"]
+    executed_at_ms: int | None
+    review_status: Literal[
+        "unknown", "effective", "stale", "unverified", "superseded", "not_applicable"
+    ]
+    checked_at_ms: int | None
+    conflict: bool
+
+
 class ConnectorPublic(BaseModel):
     """Connector view exposing capability/health but NEVER credential refs."""
 
@@ -633,8 +655,12 @@ class ConnectorPublic(BaseModel):
     last_sync_at: datetime | None = None
     # P1-12：多信号健康（online/degraded/offline）与原因，status 保留兼容。
     health: str | None = None
+    # 仅表示心跳自报，不能作为回执或当前效果使用。
     last_command_status: str | None = None
+    last_command_at_ms: int | None = None
     uptime_sec: int | None = None
+    os_version: str | None = None
+    probe_build_version: str | None = None
     health_reasons: list[str] = Field(default_factory=list)
 
 

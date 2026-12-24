@@ -16,16 +16,19 @@ from app.detection.operators.base import (
     unique_user_subject,
 )
 from app.detection.sequences.evidence import current_evidence
+from app.detection.sequences.privileges import FIELDS, proof, resolve_grants
 from app.detection.sequences.releases import (
     ALL_SEQUENCES as SEQUENCES,
 )
 from app.detection.sequences.releases import (
+    PRIVILEGE_RULES,
     TRANSFER_RULES,
     SequenceRelease,
-    eligible_step,
+    eligible_rows,
     execution_policy,
 )
 from app.detection.sequences.selection import select_evidence
+from app.detection.sequences.volume import metered, windows
 from app.models.behavior_observation import BehaviorObservation
 from app.models.detection_rule import DetectionRuleDefinition, RuleOperatorKind
 
@@ -223,11 +226,15 @@ def selected_sequences(observations, release, window_seconds=None):
     if release in TRANSFER_RULES:
         from app.detection.sequences.transfers import transfers
 
-        yield from transfers(_dedupe_observations(observations), release, window)
+        yield from transfers(metered(_dedupe_observations(observations)), release, window)
         return
     rows = _dedupe_observations(
         [o for o in observations if any(_matches_step(o, s) for s in steps)]
     )
+    if release in PRIVILEGE_RULES:
+        rows = list(resolve_grants(rows))
+    if steps[-1]["action"] == "egress":
+        rows = metered(rows)
     # 无法跨越的空档切成独立分量。不同分量不争用触发名额。
     start = 0
     for end in range(1, len(rows) + 1):
@@ -239,7 +246,7 @@ def selected_sequences(observations, release, window_seconds=None):
             continue
         segment = rows[start:end]
         triggers = find_ordered_sequence_matches(
-            segment,
+            [r for r in segment if not r.normalized_attributes.get("fragment_only")],
             steps,
             max_step_gap_seconds=release.max_step_gap_seconds,
             max_window_seconds=window,
@@ -278,6 +285,7 @@ def find_ordered_sequence_match(
 def weak_host_contexts(
     observations: list[BehaviorObservation],
     steps: list[dict[str, object]],
+    members: list | None = None,
 ) -> list[dict[str, Any]]:
     """Same host without one user is context only, not a completed chain."""
     by_host: dict[str, list[BehaviorObservation]] = {}
@@ -293,6 +301,11 @@ def weak_host_contexts(
         }
         for host in hosts:
             by_host.setdefault(host, []).append(observation)
+            if members is not None:
+                users = {ref.entity_id.strip() for ref in observation.entity_refs
+                         if ref.entity_type == "user" and ref.entity_id and ref.entity_id.strip()}
+                members.append((host, observation.observation_id, observation.observed_at,
+                                next(iter(users)) if len(users) == 1 else None))
     notes: list[dict[str, Any]] = []
     for host, rows in by_host.items():
         if len(rows) < 2:
@@ -329,11 +342,8 @@ def _build_step_match_records(
     for index, (observation, step) in enumerate(zip(matched, steps, strict=True)):
         records.append(
             {
-                **(
-                    {"read_window": observation.normalized_attributes["read_window"]}
-                    if "read_window" in observation.normalized_attributes
-                    else {}
-                ),
+                **windows(observation),
+                **proof(observation),
                 "step_index": index,
                 "observation_id": observation.observation_id,
                 "source_revision": observation.source_revision
@@ -375,10 +385,11 @@ class EventSequenceOperator:
         steps = [dict(step) for step in release.sequence_steps]
         eligible = [
             observation
-            for observation in map(current_evidence, observations)
-            if should_process_observation(rule, observation) and eligible_step(release, observation)
+            for observation in eligible_rows(release, map(current_evidence, observations))
+            if should_process_observation(rule, observation)
         ]
-        self.weak_contexts = weak_host_contexts(eligible, steps)
+        self.weak_members = []
+        self.weak_contexts = weak_host_contexts(eligible, steps, self.weak_members)
         # 分页仅索引命中步骤的最小引用，跨页不复制正文，不按候选个数截断。
         for observation in eligible:
             subject = unique_user_subject(observation)
@@ -410,6 +421,16 @@ class EventSequenceOperator:
                             "destination_new",
                             "new_device",
                             "resource_alias",
+                            "audit_issuer",
+                            "task_alias",
+                            "session_instance",
+                            "destination_alias",
+                            "destination_fingerprint",
+                            "transfer_alias",
+                            "part_alias",
+                            "volume_kind",
+                            "fragment_only",
+                            *FIELDS,
                             "privilege_level",
                             "privilege_direction",
                             "quantity",

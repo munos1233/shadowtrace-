@@ -10,10 +10,32 @@ export interface ConnectorItem {
   status: string;
   health?: string | null;
   health_reasons?: string[];
+  last_command_at_ms?: number | null;
   last_command_status?: "none" | "succeeded" | "failed" | "unknown" | null;
+  os_version?: string | null;
+  probe_build_version?: string | null;
   uptime_sec?: number | null;
   capabilities: Record<string, string>;
   last_sync_at?: string | null;
+}
+
+export interface CommandHistory {
+  source: "heartbeat";
+  reported_status: NonNullable<ConnectorItem["last_command_status"]>;
+  reported_at_ms: number | null;
+  archived: boolean | null;
+  execution_result: "succeeded" | "failed" | "partial" | "unknown";
+  executed_at_ms: number | null;
+  review_status: "unknown" | "effective" | "superseded" | "stale" | "not_applicable" | "unverified";
+  checked_at_ms: number | null;
+  conflict: boolean;
+}
+
+export async function getCommandHistory(device: string, signal: AbortSignal): Promise<CommandHistory> {
+  const { data } = await apiClient.get<CommandHistory>(
+    `/connectors/${encodeURIComponent(device)}/last-command`, { signal, skipGlobalErrorToast: true },
+  );
+  return data;
 }
 
 export interface SchedulingItem {
@@ -183,6 +205,19 @@ export async function listConnectors(
 
 export interface InventoryDetail {
   software_inventory: Record<string, unknown>;
+  asset_identity?: {
+    scope: "device_user_install" | "mixed" | "device_aggregate";
+    state: "complete" | "partial" | "unknown";
+    asset_count: number;
+    complete_count: number;
+    partial_count: number;
+    unknown_count: number;
+    users: number[];
+    duplicate_bundle_names: string[];
+    missing_fields: Record<string, number>;
+    assets: Record<string, unknown>[];
+    stale?: boolean;
+  };
   // 每个用户的安装实例。旧版本只有 bundles 时由页面降级为 unknown 用户。
   inventory_health?: {
     status: string;
@@ -198,6 +233,36 @@ export interface InventoryDetail {
     };
     pending: { scanId: string; lastPageKnown: boolean; missingPages: number[] }[];
   };
+}
+
+export interface AuditSourceHealth {
+  device_id?: string | null;
+  status: string;
+  sampled_at?: string;
+  sources: Record<string, {
+    status: string;
+    last_ingested_at?: string | null;
+    last_occurred_at?: string | null;
+    devices?: { issuer: string; device_id: string; status: string; gap_since?: string | null;
+      expected_interval_seconds?: number | null; last_ingest_lag_seconds?: number | null; delayed?: boolean;
+      last_received_at?: string | null; last_occurred_at?: string | null;
+      last_projected_at?: string | null; age_seconds?: number | null }[];
+    coverage_by_issuer?: Record<string, { expected: number; observed: number; missing: number;
+      stale: number; delayed: number; expected_interval_seconds?: number | null }>;
+  }>;
+}
+
+export async function getAuditSourceHealth(
+  deviceId: string, signal?: AbortSignal,
+): Promise<AuditSourceHealth> {
+  const { data } = await apiClient.get<AuditSourceHealth>(`/connectors/${encodeURIComponent(deviceId)}/audit-health`, {
+    signal,
+    skipGlobalErrorToast: true,
+  });
+  if (!data || data.device_id !== deviceId || typeof data.status !== "string" || !data.sources) {
+    throw new Error("审计源健康响应格式异常");
+  }
+  return data;
 }
 
 export async function getInventory(deviceId: string, signal?: AbortSignal): Promise<InventoryDetail> {

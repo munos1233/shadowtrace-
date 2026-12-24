@@ -1,3 +1,5 @@
+import AuditSourcePanel from "../components/fleet/AuditSourcePanel";
+import PrivilegeEvidence from "../components/PrivilegeEvidence";
 import IncidentWorkPanel, { EventReferences, WorkStatus, WorkHistory } from "../components/IncidentWorkPanel";
 import MappingContext from "../components/event/MappingContext";
 import { useEffect, useRef, useState } from "react";
@@ -19,6 +21,8 @@ import {
   type IncidentModelReview,
   type IncidentSummary,
   type PendingCorrelation,
+  type FileActivityCase,
+  listFileActivityCases,
 } from "../services/incidentApi";
 
 const strengthLabel: Record<string, string> = {
@@ -31,6 +35,7 @@ const strengthLabel: Record<string, string> = {
 const reasonLabel: Record<string, string> = {
   missing_file_identity: "路径写入，缺少文件身份",
   object_only: "已有文件身份，写者待核",
+  object_unknown: "文件对象版本或属性依据不足，待补证",
   audit_open_candidate: "Audit 可写打开，写者待核",
   fd_candidate: "只有 FD 写者候选",
   live_lookup: "只有 live_lookup",
@@ -74,7 +79,14 @@ export default function IncidentListPage() {
   const [crossTotal, setCrossTotal] = useState(0);
   const [alerts, setAlerts] = useState<AlertTask[]>([]);
   const [alertTotal, setAlertTotal] = useState(0);
+  const [fileActivity, setFileActivity] = useState<FileActivityCase[]>([]);
+  const [fileActivityTotal, setFileActivityTotal] = useState(0);
+  const [fileActivityFailed, setFileActivityFailed] = useState(false);
+  const [fileActivityLoading, setFileActivityLoading] = useState(false);
   const [active, setActive] = useState<AlertTask>();
+  const [edited, setEdited] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportWarning, setExportWarning] = useState(false);
   const [changed, setChanged] = useState(false);
   const [loading, setLoading] = useState(true);
   const snapshot = useRef<string>();
@@ -99,16 +111,34 @@ export default function IncidentListPage() {
     }
   };
   const exportPage = async () => {
+    if (edited || exporting || loading || !queue.length) return;
+    setExporting(true);
     const current = generation.current;
     try {
       const { data } = await listIncidents(undefined, page, 20, {
         ...filters, event_id: eventId, queue_snapshot: snapshot.current, export_page: true,
       });
       if (current !== generation.current) return;
-      if (!data.export_rows || JSON.stringify(data.queue_order) !== JSON.stringify(order)) {
+      // 快照只冻结顺序。同编号的内容、办理进度或授权也可能在导出前改变。
+      const rows = data.export_rows;
+      if (!rows || rows.length !== queue.length || JSON.stringify(data.queue_order) !== JSON.stringify(order)
+        || queue.some((item, i) => {
+          const row = rows[i];
+          const work = item.work;
+          return !row || !work || row.incident_id !== item.incident_id
+            || row.publication_version !== item.publication_version || row.revision !== work.revision
+            || row.state !== work.state || row.owner !== work.owner || row.due_at !== work.due_at
+            || row.priority_level !== work.priority_level || row.priority_score !== work.priority_score
+            || ("device_id" in item && row.device_id !== item.device_id)
+            || ("event_id" in item && (row.event_id !== item.event_id || row.detection_severity !== item.detection_severity
+              || row.assessment_score !== item.assessment_score))
+            || ("account_id" in item && row.sequence_risk_score !== item.risk_score);
+        })) {
+        setExportWarning(true);
         refresh();
         return;
       }
+      setExportWarning(false);
       setChanged(Boolean(data.queue_changed));
       const url = URL.createObjectURL(new Blob([JSON.stringify(data.export_rows, null, 2)],
         { type: "application/json" }));
@@ -116,9 +146,14 @@ export default function IncidentListPage() {
       anchor.href = url;
       anchor.download = `investigations-${page}.json`;
       anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL?.(url), 1000);
     } catch {
-      if (current === generation.current) refresh();
+      if (current === generation.current) {
+        setExportWarning(true);
+        refresh();
+      }
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -170,19 +205,42 @@ export default function IncidentListPage() {
     return () => { controller.abort(); generation.current++; };
   }, [page, attempt, filters, eventId]);
 
+  const loadFileActivity = async () => {
+    setFileActivityLoading(true);
+    setFileActivityFailed(false);
+    try {
+      const { data } = await listFileActivityCases({
+        device: filters.device,
+        since: filters.since,
+        until: filters.until,
+        page: 1,
+        page_size: 20,
+      });
+      setFileActivity(data.items ?? []);
+      setFileActivityTotal(data.total ?? data.items?.length ?? 0);
+    } catch {
+      setFileActivity([]);
+      setFileActivityTotal(0);
+      setFileActivityFailed(true);
+    } finally {
+      setFileActivityLoading(false);
+    }
+  };
+
   type Row = IncidentSummary | CrossDomainCase | AlertTask;
   const queue: Row[] = [...incidents, ...crossDomain, ...alerts];
   const positions = new Map(order.map((id, index) => [id, index]));
   queue.sort((a, b) => (positions.get(a.incident_id) ?? 0) - (positions.get(b.incident_id) ?? 0));
   const columns: ColumnsType<Row> = [
     { title: "优先级", render: (_, row) => {
-      const level = row.work?.risk_level ?? ("risk_level" in row ? row.risk_level : undefined);
-      const score = row.work?.risk_score ?? ("risk_score" in row ? row.risk_score : undefined);
+      const level = row.work?.priority_level ?? row.work?.risk_level;
+      const score = row.work?.priority_score ?? row.work?.risk_score;
       return level ? <Tag color={level === "critical" ? "red" : level === "high" ? "orange" : "blue"}>
-        {riskText[level]} · {score}</Tag> : "待评估";
+        {riskText[level]}{score != null && ` · 优先值 ${score}`}</Tag> : "未分级";
     } },
     { title: "案件与规则", render: (_, row) => "event_id" in row
-      ? <><Tag>单事件</Tag><Typography.Link onClick={() => void openAlert(row)}>{row.title}</Typography.Link></>
+      ? <><Tag>单事件</Tag><Typography.Link onClick={() => void openAlert(row)}>{row.title}</Typography.Link>
+        <div>检测等级 {riskText[row.detection_severity ?? ""] ?? "未知"} · 研判 {row.assessment_score == null ? "未评估" : `${row.assessment_score} 分`}</div></>
       : <>
       <Typography.Link onClick={() => navigate(
         `/${"account_id" in row ? "cross-domain-incidents" : "incidents"}/${encodeURIComponent(row.incident_id)}`
@@ -207,22 +265,48 @@ export default function IncidentListPage() {
     { title: "调查进度", render: (_, row) => <WorkStatus task={row.work} /> },
     { title: "最近证据", dataIndex: "last_seen", render: (value?: string) => value ? new Date(value).toLocaleString() : "—" },
   ];
+  const fileActivityColumns: ColumnsType<FileActivityCase> = [
+    { title: "最近活动", dataIndex: "last_seen", render: value => value ? new Date(value).toLocaleString() : "—" },
+    { title: "设备与启动实例", render: (_, row) => <>
+      <div>{row.device_id}</div><Typography.Text type="secondary">{row.boot_id ?? "启动实例未知"}</Typography.Text>
+    </> },
+    { title: "目录", dataIndex: "directory", render: value => <Typography.Text style={{ wordBreak: "break-all" }}>{value}</Typography.Text> },
+    { title: "对象活动", render: (_, row) => `${row.object_count} 个对象 · ${row.observation_count} 条观察` },
+    { title: "写者归因", render: (_, row) => {
+      const label = row.writer?.strength === "confirmed" ? "已确认" : row.writer?.strength === "conflict" ? "冲突" :
+        row.writer?.strength === "candidate" ? "候选" : row.writer?.strength === "pid_only" ? "仅 PID" : "未知";
+      return <><Tag color={row.writer?.strength === "confirmed" ? "green" : "orange"}>{label}</Tag>
+        {row.writer?.candidate_count ? `${row.writer.candidate_count} 个候选` : ""}</>;
+    } },
+    { title: "勒索研判", render: (_, row) => {
+      const assessment = row.assessment ?? {};
+      const contexts = assessment.false_positive_contexts?.join("、");
+      return <><Tag color={assessment.detected_level === "critical" ? "red" : assessment.detected_level === "high" ? "orange" : "blue"}>
+        {riskText[assessment.detected_level ?? ""] ?? "文件活动"}
+      </Tag><div>{contexts ? `上下文：${contexts}` : `置信度：${assessment.confidence ?? "待核"}`}</div></>;
+    } },
+    { title: "状态", render: (_, row) => row.state === "active" ? "当前" : `已撤回 · ${row.withdrawal_reason ?? "证据更正"}` },
+  ];
   const options = (values: Record<string, string>) => Object.entries(values).map(([value, label]) => ({ value, label }));
   return (
     <Card title="调查工作台">
+      <AuditSourcePanel />
       <Typography.Paragraph type="secondary">
-        共 {total + crossTotal} 案 · 端侧 {total} · 跨域 {crossTotal} · 单事件 {alertTotal}。按升级、超时和风险排序，已办结案件排在最后。
+        共 {total + crossTotal + alertTotal} 项 · 端侧 {total} · 跨域 {crossTotal} · 单事件 {alertTotal}。按升级、超时和优先值排序，已办结案件排在最后。
       </Typography.Paragraph>
       {eventId && <Tag closable onClose={() => { setSearch({}); setPage(1); }}>关联事件 {eventId}</Tag>}
       <Form layout="inline" style={{ gap: 8, marginBottom: 16 }}
+        onValuesChange={() => { generation.current++; setEdited(true); }}
         onFinish={values => {
-          const next = Object.fromEntries(Object.entries(values).filter(([, value]) => Boolean(value))) as QueueFilters;
+          const next = Object.fromEntries(Object.entries(values)
+            .map(([key, value]) => [key, typeof value === "string" ? value.trim() : value])
+            .filter(([, value]) => Boolean(value))) as QueueFilters;
           for (const key of ["since", "until"] as const) {
             if (next[key]) next[key] = new Date(next[key]).toISOString();
           }
-          setFilters({ ...next, priority: true }); setPage(1);
+          setEdited(false); setFilters({ ...next, priority: true }); setPage(1);
         }}
-        onReset={() => { setSearch({}); setFilters({ priority: true }); setPage(1); }}>
+        onReset={() => { setEdited(false); setSearch({}); setFilters({ priority: true }); setPage(1); }}>
         {Object.entries({ device: "设备", account: "业务账号", rule: "规则或关系码",
           asset: "资产分类、别名或路径", investigator: "调查人" }).map(([name, label]) =>
           <Form.Item key={name} name={name}><Input style={{ width: 150 }} allowClear
@@ -234,8 +318,12 @@ export default function IncidentListPage() {
         <Form.Item name="overdue" valuePropName="checked"><Checkbox>只看超时</Checkbox></Form.Item>
         <Space><Button htmlType="submit" type="primary">筛选</Button><Button htmlType="reset">重置</Button>
           <Button onClick={refresh}>刷新</Button>
-          <Button disabled={loading || !queue.length} onClick={() => void exportPage()}>导出本页</Button></Space>
+          <Button loading={exporting} disabled={edited || loading || !queue.length} onClick={() => void exportPage()}>导出本页</Button>
+          {edited && <Typography.Text type="secondary">筛选条件有改动，请先应用筛选。</Typography.Text>}
+        </Space>
       </Form>
+      {exportWarning && <Alert type="warning" showIcon closable onClose={() => setExportWarning(false)}
+        message="导出已取消，列表内容或授权可能已变化。请核对刷新后的结果再导出。" />}
       {failed && <Alert type="error" showIcon message="案件列表加载失败"
         description="队列可能已过期或授权范围已变化，请重新读取首页。"
         action={<Button onClick={refresh}>重新加载</Button>} />}
@@ -251,6 +339,16 @@ export default function IncidentListPage() {
         pagination={{ current: page, pageSize: 20, showSizeChanger: false,
           total: Math.max(total + crossTotal + alertTotal, pendingTotal), onChange: setPage }}
         locale={{ emptyText: "当前没有待调查案件" }} />
+      <Button loading={fileActivityLoading} onClick={() => void loadFileActivity()}>
+        查看文件活动案件
+      </Button>
+      {(fileActivity.length > 0 || fileActivityTotal > 0 || fileActivityFailed) && <Card
+        size="small" title={`文件活动案件 · ${fileActivityTotal}`} style={{ marginTop: 16 }}>
+        {fileActivityFailed && <Alert type="warning" showIcon message="文件活动案件暂时不可用" description="主调查队列不受影响，请稍后重试。" />}
+        {!fileActivityFailed && <Table<FileActivityCase> rowKey="activity_id" columns={fileActivityColumns}
+          dataSource={fileActivity} pagination={{ pageSize: 20, total: fileActivityTotal, showSizeChanger: false }}
+          scroll={{ x: 1200 }} locale={{ emptyText: "当前筛选范围没有文件活动案件" }} />}
+      </Card>}
       {pending.length > 0 && (
         <Alert
           type="warning"
@@ -299,6 +397,8 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
               {item.risk_score != null && <details>
                 <summary>查看原判依据 · {riskText[item.risk_level ?? ""] ?? "未分级"} {item.risk_score} 分</summary>
                 <div>{item.risk_reasons?.map(key => riskReasons[key] ?? key).join("、")}</div>
+                {item.risk_reasons?.includes("privilege_granted") && !item.baseline_state?.privilege_check &&
+                  <div>旧版评分仅记录授予，未核实读取时效力或实际使用。</div>}
                 {item.last_review && <div>末次操作人 {item.last_review.actor} · {item.last_review.reason}</div>}
                 {item.baseline_state?.scored_observation_ids?.length && <div>
                   原评分引用 {item.baseline_state.scored_observation_ids.join(" → ")}
@@ -312,6 +412,8 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
                     {" · "}执行策略 {evidence.execution_policy?.version ?? "未记录"} · {id}
                     <div>有序引用 {evidence.ordered_steps.map(r =>
                       `${r.observation_id}@${r.source_revision ?? "?"}`).join(" → ")}</div>
+                    {evidence.ordered_steps.map(step => step.privilege_check &&
+                      <PrivilegeEvidence key={step.observation_id} check={step.privilege_check} />)}
                     {!!evidence.trigger_refs.length && <div>最早触发 {evidence.trigger_refs.map(r =>
                       `${r.observation_id}@${r.source_revision}`).join(" → ")}</div>}
                   </div>

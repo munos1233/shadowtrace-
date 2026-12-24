@@ -106,6 +106,7 @@ async def send(
     withdrawn=False,
     result="success",
     issuer="main",
+    attest=False,
     **overrides,
 ):
     if key.startswith("r"):
@@ -141,7 +142,7 @@ async def send(
         withdrawn=withdrawn,
         **(fields | overrides),
     )
-    auth = SimpleNamespace(audit_realm=None)
+    auth = SimpleNamespace(audit_realm=None, attest_authorization_use=attest)
     with (
         patch.object(trusted_audit, "authenticate", AsyncMock(return_value=(issuer, auth, record))),
         patch.object(trusted_audit, "_authority", return_value=auth),

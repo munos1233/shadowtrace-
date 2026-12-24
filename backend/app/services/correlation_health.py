@@ -66,6 +66,13 @@ async def snapshot(db, tenant, *, connected=None):
     ).one()
     row = await db.get(m.CorrelationProgress, tenant)
     stats = row.stats if row else {}
+    from app.services.shadow_governance import snapshot as shadow_snapshot
+
+    shadow = await shadow_snapshot(db, tenant, now=now)
+    if queue["ready"] or queue["backoff"]:
+        shadow["coverage_complete"] = False
+        if shadow["status"] == "caught_up":
+            shadow["status"] = "backlog"
     received = await latest(m.SourceObject, m.SourceObject.created_at)
     projected = await latest(m.BehaviorObservation, m.BehaviorObservation.created_at)
     completed = row.completed_at if row else None
@@ -85,13 +92,14 @@ async def snapshot(db, tenant, *, connected=None):
         projection["dead"]
         or retry_count
         or stats.get("shadow_failed")
-        or stats.get("shadow", {}).get("errors")
+        or shadow["status"] == "failed"
     )
     behind = (
         queue["ready"]
         or queue["backoff"]
         or projection["retry"]
         or stats.get("shadow", {}).get("limited_rules")
+        or shadow["status"] == "degraded"
     )
     return {
         "status": "failed"
@@ -109,6 +117,9 @@ async def snapshot(db, tenant, *, connected=None):
         "queue": queue,
         "projection": projection,
         "last_batch": stats,
+        "input_queue_status": "backlog" if queue["ready"] or queue["backoff"] else
+                              "scheduled" if queue["scheduled"] else "caught_up",
         "shadow_retry": retry_count,
         "shadow_oldest_ms": age(first),
+        "shadow_governance": shadow,
     }

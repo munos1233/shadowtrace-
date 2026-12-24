@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from redis.asyncio import Redis
 
 from app.core.auth import ROLE_ADMIN, Principal, require_roles
@@ -183,6 +183,30 @@ async def correlation(
     if probe_access_policy() != scope:
         raise HTTPException(403, "运维授权已变更")
     return result
+
+
+@router.get("/ops/correlation/weak/{note_id}")
+async def weak_references(
+    note_id: str, response: Response, principal: Annotated[Principal, require_roles(ROLE_ADMIN)],
+    after: Annotated[str | None, Query(max_length=256)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict:
+    from app.core.probe_access import probe_access_policy
+    from app.db.session import get_session_factory
+    from app.services.shadow_governance import weak_page
+
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = probe_access_policy()
+    grants = scope.grants_for(principal) if scope else None
+    if not scope or not grants or not grants.ops or grants.read != scope.devices:
+        raise HTTPException(403, "需要全设备运维授权")
+    async with get_session_factory()() as db:
+        page = await weak_page(db, scope.tenant_id, note_id, after, limit)
+    if scope != probe_access_policy():
+        raise HTTPException(403, "运维授权已变更")
+    if page is None:
+        raise HTTPException(404, "窗口或引用已失效")
+    return page
 
 
 @router.get("/ops/health", dependencies=[require_roles(ROLE_ADMIN)])

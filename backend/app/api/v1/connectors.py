@@ -12,7 +12,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Path, Query, Response
 from sqlalchemy import and_, func, or_, select
 
-from app.adapters.ohos_probe.coverage import coverage_view, online_status
+from app.adapters.ohos_probe.coverage import coverage_view, epoch_ms, online_status
 from app.adapters.ohos_probe.gap_accounting import recent_collector_gaps
 from app.adapters.ohos_probe.observations import (
     INVENTORY,
@@ -126,6 +126,7 @@ async def list_connectors(principal: ReadPrincipal) -> s.ConnectorsResponse:
             )
         else:
             health = {"status": "offline", "reasons": ["tcp_disconnected"]}
+        report = _command_report(session)
         items.append(
             s.ConnectorPublic(
                 connector_id=session.device_id,
@@ -135,7 +136,10 @@ async def list_connectors(principal: ReadPrincipal) -> s.ConnectorsResponse:
                 status=health["status"],
                 health=health["status"],
                 health_reasons=health["reasons"],
-                last_command_status=session.command_status,
+                last_command_status=report["reported_status"],
+                last_command_at_ms=report["reported_at_ms"],
+                os_version=session.os_version or None,
+                probe_build_version=session.probe_build_version or None,
                 uptime_sec=session.uptime_sec if session.heartbeat_received_at else None,
                 capabilities={
                     "LOG_INGESTION": "SUPPORTED",
@@ -326,7 +330,7 @@ def _inventory_diagnostics(health: dict, raw: dict) -> None:
             health["status"] = "stale"
     if stage == "publishing" and health["status"] in {"current", "no_baseline"}:
         health["status"] = "assembling"
-    details = {"stage": stage, "scope": "device_aggregate"}
+    details = {"stage": stage, "scope": "unknown"}
     if type(raw.get("ipcEnabled")) is bool:
         details["ipcEnabled"] = raw["ipcEnabled"]
     for key, lower, upper in (
@@ -374,7 +378,38 @@ async def probe_inventory(device_id: str, principal: ReadPrincipal) -> dict[str,
     health["baselineComplete"] = (
         isinstance(snapshot.get("bundles"), dict) and bool(snapshot.get("scanId"))
     )
-    return {"device_id": device_id, "software_inventory": snapshot, "inventory_health": health}
+    from app.services.asset_identity import summarize_inventory_identity
+
+    # 身份摘要在读路径生成，清单查询失败时仍保留上一份快照和明确的身份时效。
+    identity = summarize_inventory_identity(snapshot, device_id, getattr(principal, "tenant_id", ""))
+    if health.get("diagnostics") and health["baselineComplete"]:
+        health["diagnostics"]["scope"] = identity["scope"]
+    identity["observed_at_ms"] = snapshot.get("timestampMs") or snapshot.get("receivedAtMs")
+    identity["stale"] = health.get("status") not in {"current"}
+    return {
+        "device_id": device_id,
+        "software_inventory": snapshot,
+        "inventory_health": health,
+        "asset_identity": identity,
+    }
+
+
+@router.get("/connectors/{device_id}/audit-health")
+async def probe_audit_health(
+    device_id: str, principal: ReadPrincipal, response: Response,
+) -> dict[str, Any]:
+    """按授权范围显示账号、业务和上传审计源的最近成功与缺口。"""
+    policy = probe_access_policy()
+    response.headers["Cache-Control"] = "private, no-store"
+    if policy and not policy.can(principal, "read", device_id):
+        raise HTTPException(404, "Probe device not found")
+    from app.ingestion.trusted_audit import source_health
+
+    async with get_session_factory()() as db:
+        result = await source_health(db, policy, device_id=device_id)
+    if policy != probe_access_policy():
+        raise HTTPException(403, "设备授权已变更")
+    return {"device_id": device_id, **result}
 
 
 @router.get("/connectors/{device_id}/net-snapshot")
@@ -542,7 +577,11 @@ async def _probe_receipt_views(
     fresh = heartbeat is not None and 0 <= now - int(heartbeat.timestamp() * 1000) <= 90_000
     live = manager.writable_connection(device_id) is not None
     ledger = manager.evidence_ledger
-    held = ledger.held_artifacts()
+    # 非取证记录无需获取跨进程目录锁，取证时仍按原授权和保全状态核对。
+    held = ledger.held_artifacts() if any(
+        isinstance(step, dict) and step.get("op") == "COLLECT_EVIDENCE"
+        for item in by_command.values() for step in item.get("results") or []
+    ) else frozenset()
     lifecycle = {}
     if collect_commands and may_download and principal is not None:
         scope = frozenset({device_id})
@@ -607,6 +646,114 @@ async def _probe_receipt_views(
         order = {key: i for i, key in enumerate(page.pop("order"))}
         views.sort(key=lambda view: order[view["command_id"]])
     return views
+
+
+def _reportable_command(command):
+    return (
+        isinstance(command, str)
+        and 0 < len(command) <= 256
+        and command.strip() == command
+        and "\x00" not in command
+    )
+
+
+def _command_report(session):
+    data = session.disposition_json
+    command = data.get("lastCommandId")
+    valid = _reportable_command(command)
+    return {
+        "source": "heartbeat",
+        "reported_status": session.command_status if valid or command == "" else "unknown",
+        "reported_at_ms": epoch_ms(data.get("lastCommandMs")) if valid else None,
+        "archived": None,
+        "execution_result": "unknown",
+        "executed_at_ms": None,
+        "review_status": "unknown",
+        "checked_at_ms": None,
+        "conflict": False,
+    }
+
+
+def _history_result(report, view):
+    # 只投影同一命令的裁决；不能借当前网络状态证明另一条命令或暂存副本的效果。
+    result = view["execution_result"]
+    conflict = view.get("verification_reason") == "conflicting_receipts" or (
+        report["reported_status"] in ("failed", "succeeded")
+        and result in ("failed", "succeeded", "partial")
+        and (report["reported_status"] == "succeeded") != (result == "succeeded")
+    )
+    report.update(
+        execution_result=result,
+        executed_at_ms=epoch_ms(view.get("timestamp_ms")),
+        conflict=conflict,
+    )
+    if conflict or not view["execution_verified"]:
+        return report
+    checks = [row["latest_readback"] for row in view["results"]]
+    states = {item["status"] for item in checks}
+    if states == {"not_applicable"}:
+        report["review_status"] = "not_applicable"
+    elif view["current_effect_verified"]:
+        times = [epoch_ms(item.get("checked_at_ms")) for item in checks]
+        # 多步骤取最早的证明时间，不能以单个新鲜步骤覆盖其他步骤。
+        if times and all(times):
+            report.update(review_status="effective", checked_at_ms=min(times))
+    elif len(states) == 1 and states <= {"stale", "superseded", "unverified"}:
+        report["review_status"] = next(iter(states))
+        if len(checks) == 1:
+            report["checked_at_ms"] = epoch_ms(checks[0].get("checked_at_ms"))
+    return report
+
+
+@router.get("/connectors/{device_id}/last-command", response_model=s.CommandHistory)
+async def last_command_history(
+    device_id: str, principal: ReadPrincipal, response: Response
+) -> dict[str, Any]:
+    from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
+
+    response.headers["Cache-Control"] = "private, no-store"
+    policy = probe_access_policy()
+    manager = get_ohos_probe_session_manager()
+    session = manager.get_session(device_id)
+    if session is None or (policy and not policy.can(principal, "read", device_id)):
+        raise HTTPException(404, "设备不可访问")
+    report = _command_report(session)
+    command = session.disposition_json.get("lastCommandId")
+    if not _reportable_command(command):
+        return report
+    async with get_session_factory()() as db:
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        archived = await db.scalar(
+            select(ProbeUplinkReceipt.delivery_id)
+            .where(
+                ProbeUplinkReceipt.device_id == device_id,
+                ProbeUplinkReceipt.command_id == command,
+            )
+            .limit(1)
+        )
+        views = (
+            await _probe_receipt_views(
+                device_id, command_id=command, principal=principal, session_db=db
+            )
+            if archived is not None
+            else []
+        )
+    if policy != probe_access_policy():
+        raise HTTPException(403, "设备授权已变更")
+    if (
+        session is not manager.get_session(device_id)
+        or command != session.disposition_json.get("lastCommandId")
+        or report != _command_report(session)
+    ):
+        raise HTTPException(409, "设备最近命令已变化")
+    report["archived"] = archived is not None
+    if (
+        len(views) == 1
+        and views[0].get("command_id") == command
+        and views[0].get("device_id") == device_id
+    ):
+        return _history_result(report, views[0])
+    return report
 
 
 @router.get("/connectors/{device_id}/receipts")

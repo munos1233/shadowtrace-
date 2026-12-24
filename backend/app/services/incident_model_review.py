@@ -112,6 +112,8 @@ def admit(subject: ReviewSubject) -> Admission:
 
 
 def admit_incident(incident: orm.ProbeIncident) -> Admission:
+    if getattr(incident, "recheck_pending", False):
+        return Admission(False, "pending_correlation")
     steps = list(incident.timeline or [])
     if any(step.get("subject_code") == "candidate" for step in steps):
         return Admission(False, "pending_correlation")

@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     DateTime,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
@@ -29,6 +31,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
 
 # timezone-aware timestamp used across every table.
 _TS = DateTime(timezone=True)
@@ -127,6 +130,14 @@ class SecurityEvent(Base):
     event_context_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     # optimistic lock; atomically incremented on every controlled mutable update.
     row_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    investigation_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+
+
+# 同时覆盖 ORM、批量更新和其他进程。普通状态、同步水位、同级评分不改变调查依据。
+for statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
+    event.listen(
+        SecurityEvent.__table__, "after_create", DDL(statement).execute_if(dialect="postgresql")
+    )
 
 
 class ProbeEvidenceReview(Base):
@@ -1196,6 +1207,8 @@ class DetectionRuleRuntimeError(Base):
 
     __tablename__ = "detection_rule_runtime_error"
     __table_args__ = (
+        Index("ix_shadow_gap_due", "source_tenant_id", "shadow_cursor_id", "package_id",
+              "retry_at", postgresql_where=text("resolved_at IS NULL")),
         Index(
             "ix_detection_rule_runtime_error_tenant_package",
             "source_tenant_id",
@@ -1203,6 +1216,9 @@ class DetectionRuleRuntimeError(Base):
         ),
     )
 
+    shadow_cursor_id: Mapped[str | None] = mapped_column(String)
+    retry_at: Mapped[datetime | None] = mapped_column(_TS)
+    resolved_at: Mapped[datetime | None] = mapped_column(_TS)
     error_id: Mapped[str] = mapped_column(String, primary_key=True)
     source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
     package_id: Mapped[str] = mapped_column(String, nullable=False)
@@ -1234,11 +1250,26 @@ class SequenceShadowCursor(Base):
     rule_id: Mapped[str] = mapped_column(String, nullable=False)
     rule_version: Mapped[int] = mapped_column(Integer, nullable=False)
     sequence_hash: Mapped[str] = mapped_column(String, nullable=False)
+    weak_windows: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    last_success: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     consumed_ingested_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     consumed_observation_id: Mapped[str | None] = mapped_column(String, nullable=True)
     event_watermark: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     late_watermark: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class SequenceWeakMember(Base):
+    __tablename__ = "sequence_weak_member"
+    __table_args__ = (
+        Index("ix_weak_page", "note_id", "observed_at", "observation_id"),
+        Index("ix_weak_changed", "cursor_id", "observation_id"),
+    )
+    cursor_id: Mapped[str] = mapped_column(String, primary_key=True)
+    note_id: Mapped[str] = mapped_column(String, primary_key=True)
+    observation_id: Mapped[str] = mapped_column(String, primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(_TS)
+    user_key: Mapped[str | None] = mapped_column(String)
 
 
 class SequenceWeakContext(Base):
@@ -1249,6 +1280,9 @@ class SequenceWeakContext(Base):
         UniqueConstraint("idempotency_key", name="uq_sequence_weak_context_key"),
     )
 
+    reference_count: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    first_seen: Mapped[datetime | None] = mapped_column(_TS)
+    last_seen: Mapped[datetime | None] = mapped_column(_TS)
     note_id: Mapped[str] = mapped_column(String, primary_key=True)
     source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
     detection_scope_id: Mapped[str] = mapped_column(String, nullable=False)
@@ -1299,6 +1333,7 @@ class ProbeIncident(Base):
     )
 
     # 仅继承分派和时限，复核结论仍须与判定版本对应。
+    recheck_pending: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     work_owner: Mapped[str | None] = mapped_column(String)
     work_due_at: Mapped[datetime | None] = mapped_column(_TS)
     work_floor: Mapped[int] = mapped_column(Integer, server_default=text("0"))
@@ -1324,6 +1359,43 @@ class ProbeIncident(Base):
     candidate_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
     first_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
     last_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class ProbeFileActivityCase(Base):
+    """文件对象活动案件。写者未知时仍可调查，不能直接获得进程处置资格。"""
+
+    __tablename__ = "probe_file_activity_case"
+    __table_args__ = (
+        Index("ix_probe_file_activity_scope", "source_tenant_id", "device_id", "last_seen"),
+        Index("ix_probe_file_activity_directory", "source_tenant_id", "device_id", "directory"),
+        UniqueConstraint("identity_key", name="uq_probe_file_activity_identity"),
+    )
+
+    activity_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    device_id: Mapped[str] = mapped_column(String, nullable=False)
+    boot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    directory: Mapped[str] = mapped_column(String(512), nullable=False)
+    identity_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    publication_version: Mapped[int] = mapped_column(
+        BigInteger, server_default=text("1"), nullable=False
+    )
+    first_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    last_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    object_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    object_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
+    observation_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
+    source_object_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
+    writer: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
+    assessment: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
+    evidence_truncated: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
+    state: Mapped[str] = mapped_column(String(32), server_default=text("'active'"), nullable=False)
+    withdrawal_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
@@ -1928,13 +2000,41 @@ __all__ = [
 ]
 
 
+class IncidentObligation(Base):
+    """一条冻结命令只履行一次。并案沿用同一条义务，日志保留每次变更依据。"""
+
+    __tablename__ = "incident_obligation"
+    __table_args__ = (
+        Index("ix_obligation_event", "source_tenant_id", "event_id", "pending"),
+        Index("ix_obligation_cases", "incident_ids", postgresql_using="gin"),
+    )
+    source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    command_id: Mapped[str] = mapped_column(String, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String)
+    incident_ids: Mapped[list[str]] = mapped_column(ARRAY(String))
+    binding: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    actor: Mapped[str] = mapped_column(String)
+    pending: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
 class IncidentWorkLog(Base):
     """每个证据版本独立的人工调查记录。旧结论不能关闭新版本。"""
 
     __tablename__ = "incident_work_log"
     __table_args__ = (
-        Index("ix_work_response_command", "source_tenant_id",
-              text("(details #>> '{response,command_id}')"), postgresql_where=text("state='resolved'")),
+        Index(
+            "ix_work_other_responses",
+            "details",
+            postgresql_using="gin",
+            postgresql_ops={"details": "jsonb_path_ops"},
+            postgresql_where=text("state='resolved'"),
+        ),
+        Index(
+            "ix_work_response_command",
+            "source_tenant_id",
+            text("(details #>> '{response,command_id}')"),
+            postgresql_where=text("state='resolved'"),
+        ),
     )
     source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
     incident_id: Mapped[str] = mapped_column(String, primary_key=True)

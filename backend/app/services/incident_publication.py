@@ -101,7 +101,11 @@ def current_evidence(ids):
             [{"relation_code": "execution", "execution_status": "observed"}]
         )
         renamed = timeline.contains([{"relation_code": "object_rename"}])
-        active &= checked & case((renamed, ~_move_conflict(evidence)), else_=True)
+        active &= (
+            ~orm.ProbeIncident.recheck_pending
+            & checked
+            & case((renamed, ~_move_conflict(evidence)), else_=True)
+        )
     return active
 
 
@@ -136,6 +140,21 @@ def _move_conflict(evidence):
         .where(
             a["source_event_name"].astext == "FILE_MOVED_TO",
             b["source_event_name"].astext == "FILE_MOVED_TO",
+            # 失败的改名没有改变路径。新旧投影均只采信布尔否定证据。
+            ~or_(
+                *(
+                    data.contains(pattern)
+                    for data in (b, func.coalesce(b["attributes"], b))
+                    for pattern in (
+                        {"success": False},
+                        {"attemptOnly": True},
+                        {"execAttemptOnly": True},
+                        {"auditExec": {"success": False}},
+                        {"raw_alert_snapshot": {"payload": {"success": False}}},
+                        {"probe_policy_evidence": {"reason": "exec_attempt_only"}},
+                    )
+                )
+            ),
             boot == value(a, "boot_id"),
             link.is_not(None),
             link == value(a, "fileObjectId"),
@@ -185,6 +204,18 @@ def current_candidate():
         )
         return current_evidence(array) & ~missing
 
+    counters = func.jsonb_path_query_array(
+        provenance,
+        literal_column(
+            "'$.sequence_step_matches[*].privilege_check.counter_ref.observation_id'::jsonpath"
+        ),
+    )
+    uploads = func.jsonb_path_query_array(
+        provenance,
+        literal_column(
+            "'$.sequence_step_matches[*].upload_window.refs[*].observation_id'::jsonpath"
+        ),
+    )
     supporting = func.jsonb_path_query_array(
         provenance,
         literal_column("'$.sequence_step_matches[*].read_window.refs[*].observation_id'::jsonpath"),
@@ -193,6 +224,8 @@ def current_candidate():
         check(provenance["observation_ids"])
         & check(provenance["ordered_observation_ids"])
         & check(supporting)
+        & check(uploads)
+        & check(counters)
     )
 
 
@@ -217,7 +250,18 @@ async def archive_cross(db, row, revision, reason):
             if not records or [r.get("observation_id") for r in records] != ordered:
                 continue
             trigger = records[0].get("trigger_refs") or []
-            if not all(r.get("observation_id") in steps for r in [*records, *trigger]):
+            supporting = [
+                ref
+                for record in records
+                for kind in ("read_window", "upload_window")
+                for ref in (record.get(kind) or {}).get("refs", [])
+            ]
+            supporting.extend(
+                counter
+                for record in records
+                if (counter := (record.get("privilege_check") or {}).get("counter_ref"))
+            )
+            if not all(r.get("observation_id") in steps for r in [*records, *trigger, *supporting]):
                 continue
             frozen[item.candidate_detection_id] = {
                 "rule_id": item.rule_id,
@@ -227,7 +271,11 @@ async def archive_cross(db, row, revision, reason):
                 "trigger_refs": trigger,
                 "ordered_steps": [
                     {
-                        **({"read_window": ref["read_window"]} if ref.get("read_window") else {}),
+                        **{
+                            k: ref[k]
+                            for k in ("read_window", "upload_window", "privilege_check")
+                            if ref.get(k)
+                        },
                         "observation_id": ref["observation_id"],
                         "source_revision": ref.get("source_revision"),
                         "action": steps[ref["observation_id"]].get("action"),

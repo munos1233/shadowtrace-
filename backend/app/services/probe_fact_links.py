@@ -14,6 +14,14 @@ from app.adapters.ohos_probe.file_scope import TMP_ROOT
 
 WINDOW = timedelta(seconds=60)
 OBJECT_WINDOW = timedelta(minutes=5)
+METADATA_BUDGET = 32
+
+
+def failed_attempt(item):
+    # 明确失败的文件操作没有完成写入、改名或删除，不能推翻另一条已确认的事实。
+    return item["kind"] in ("write", "rename", "attribute", "remove") and (
+        item.get("denial") == "exec_attempt_only"
+    )
 
 
 def _token(value, pattern):
@@ -107,7 +115,7 @@ def reject_conflicting_moves(peers):
         for i in indices:
             item = peers[i]
             move_id = item.get("move_id")
-            if item["kind"] != "rename" or type(move_id) is not int:
+            if item["kind"] != "rename" or type(move_id) is not int or failed_attempt(item):
                 continue
             ident = item["observer"], move_id
             operation = tuple(
@@ -172,7 +180,7 @@ def interrupted(steps, paths):
     return False
 
 
-def object_chain(execution, peers, paths=None, conflicts=None):
+def object_chain(execution, peers, paths=None, conflicts=None, *, unknown=None, deferred=None):
     # 属性事实只解释特定版本间的 ctime 差异，不改变同一路径的普通比较规则。
     if execution["kind"] != "exec" or not (
         execution["object"]
@@ -184,13 +192,23 @@ def object_chain(execution, peers, paths=None, conflicts=None):
     path = execution["path"]
     transitions = []
     metadata = 0
+
+    def insufficient():
+        if unknown is not None:
+            unknown.add(execution["observation_id"])
+        return None
+
     for item in reversed(peers):
         age = execution["observed_at"] - item["observed_at"]
         if age < timedelta(0):
             continue
         if age > OBJECT_WINDOW:
             break
-        if item["path"] != path or item["kind"] not in ("write", "rename", "attribute"):
+        if (
+            failed_attempt(item)
+            or item["path"] != path
+            or item["kind"] not in ("write", "rename", "attribute")
+        ):
             continue
         if (age > WINDOW or not execution["path"].startswith(TMP_ROOT)) and not execution[
             "observer"
@@ -202,17 +220,23 @@ def object_chain(execution, peers, paths=None, conflicts=None):
             if conflicts is not None:
                 conflicts.add((*path_key(execution)[:2], execution["observation_id"]))
             return None
-        if key(item) != key(execution) or not item["changed"] or not item["stamp"]:
-            return None
+        if (
+            key(item) != key(execution)
+            or not item["changed"]
+            or not item["stamp"]
+            or item.get("attempt")
+        ):
+            return insufficient()
         if not same_file(item, execution, renamed=bool(transitions)):
             if conflicts is not None:
                 conflicts.add((*path_key(execution)[:2], execution["observation_id"]))
             return None
         if item["kind"] == "attribute":
             if not execution["observer"] or not _valid_attribute(item):
-                return None
+                return insufficient()
             metadata += 1
-            if metadata > 32:
+            if deferred is not None and metadata > METADATA_BUDGET:
+                deferred.add(execution["observation_id"])
                 return None
         elif item["kind"] == "rename":
             if (
@@ -220,7 +244,7 @@ def object_chain(execution, peers, paths=None, conflicts=None):
                 or not item["from_path"]
                 or not item["rename_paired"]
             ):
-                return None
+                return insufficient()
             path = item["from_path"]
         elif item["origin"] in ("path_snapshot", "kernel_object") and not item.get("attempt"):
             chain = list(reversed(transitions))
@@ -241,14 +265,14 @@ def object_chain(execution, peers, paths=None, conflicts=None):
                         for x, y in zip(steps, steps[1:], strict=False)
                     )
                 ):
-                    return None
+                    return insufficient()
             if paths and interrupted(steps, paths):
                 if conflicts is not None:
                     conflicts.add((*path_key(execution)[:2], execution["observation_id"]))
                 return None
             return item, chain
         else:
-            return None
+            return insufficient()
         transitions.append(item)
     return None
 

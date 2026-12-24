@@ -1,0 +1,450 @@
+{
+  "before": {
+    "risk_refresh": [
+      {
+        "version": 2,
+        "state": "reopened",
+        "response_required": false,
+        "revision": 0
+      },
+      {
+        "version": 3,
+        "state": "reopened",
+        "response_required": false,
+        "revision": 0
+      }
+    ],
+    "decisions": [
+      {
+        "operation": "claim",
+        "state": "investigating",
+        "revision": 1,
+        "publication_version": 1
+      },
+      {
+        "operation": "review",
+        "state": "reviewed",
+        "revision": 2,
+        "publication_version": 1
+      },
+      {
+        "operation": "resolve",
+        "status": 409,
+        "reason": "需等待对应命令执行成功并取得有效的后续复核"
+      },
+      {
+        "operation": "review",
+        "state": "reviewed",
+        "revision": 1,
+        "publication_version": 2
+      },
+      {
+        "operation": "resolve",
+        "state": "resolved",
+        "revision": 2,
+        "publication_version": 2
+      }
+    ],
+    "background": {
+      "historical": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": false,
+        "read_samples": 1
+      },
+      "normal": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 3,
+        "risk": 74,
+        "facts": 3,
+        "candidates_equal": false,
+        "baseline_equal": false,
+        "read_samples": 0
+      },
+      "noop": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": false,
+        "baseline_equal": false,
+        "read_samples": 0
+      },
+      "micro": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 4,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      },
+      "partial40": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 43,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      },
+      "cumulative": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 4,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      },
+      "late_token": {
+        "v": 1,
+        "state": "resolved",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      }
+    },
+    "host": {
+      "before": {
+        "observations": 39,
+        "stored": [
+          "attr",
+          "attribute2",
+          "delete",
+          "denial",
+          "gap",
+          "missing",
+          "other",
+          "staged",
+          "test",
+          "version",
+          "zero"
+        ],
+        "derived": [
+          "attr",
+          "attribute2",
+          "delete",
+          "denial",
+          "gap",
+          "missing",
+          "other",
+          "staged",
+          "test",
+          "version",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      },
+      "after": {
+        "observations": 48,
+        "stored": [
+          "attr",
+          "attribute2",
+          "denial",
+          "missing",
+          "staged",
+          "test",
+          "zero"
+        ],
+        "derived": [
+          "staged",
+          "zero"
+        ],
+        "extra": [
+          "attr",
+          "attribute2",
+          "denial",
+          "missing",
+          "test"
+        ],
+        "extra_admitted": [
+          "attr",
+          "attribute2",
+          "denial",
+          "missing",
+          "test"
+        ]
+      },
+      "rebuilt": {
+        "observations": 48,
+        "stored": [
+          "attr",
+          "attribute2",
+          "denial",
+          "missing",
+          "staged",
+          "test",
+          "zero"
+        ],
+        "derived": [
+          "staged",
+          "zero"
+        ],
+        "extra": [
+          "attr",
+          "attribute2",
+          "denial",
+          "missing",
+          "test"
+        ],
+        "extra_admitted": [
+          "attr",
+          "attribute2",
+          "denial",
+          "missing",
+          "test"
+        ]
+      },
+      "cold": {
+        "observations": 48,
+        "stored": [
+          "staged",
+          "zero"
+        ],
+        "derived": [
+          "staged",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      },
+      "cold-rebuilt": {
+        "observations": 48,
+        "stored": [
+          "staged",
+          "zero"
+        ],
+        "derived": [
+          "staged",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      }
+    }
+  },
+  "after": {
+    "risk_refresh": [
+      {
+        "version": 1,
+        "state": "reviewed",
+        "response_required": true,
+        "revision": 2
+      },
+      {
+        "version": 1,
+        "state": "reviewed",
+        "response_required": true,
+        "revision": 2
+      }
+    ],
+    "decisions": [
+      {
+        "operation": "claim",
+        "state": "investigating",
+        "revision": 1,
+        "publication_version": 1
+      },
+      {
+        "operation": "review",
+        "state": "reviewed",
+        "revision": 2,
+        "publication_version": 1
+      },
+      {
+        "operation": "resolve",
+        "status": 409,
+        "reason": "需等待对应命令执行成功并取得有效的后续复核"
+      },
+      {
+        "operation": "review",
+        "status": 409,
+        "reason": "已有待核实的处置要求"
+      },
+      {
+        "operation": "resolve",
+        "status": 409,
+        "reason": "需等待对应命令执行成功并取得有效的后续复核"
+      }
+    ],
+    "background": {
+      "historical": {
+        "v": 1,
+        "state": "resolved",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": false,
+        "read_samples": 1
+      },
+      "normal": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 3,
+        "risk": 74,
+        "facts": 3,
+        "candidates_equal": false,
+        "baseline_equal": false,
+        "read_samples": 0
+      },
+      "noop": {
+        "v": 2,
+        "state": "reopened",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": false,
+        "baseline_equal": false,
+        "read_samples": 0
+      },
+      "micro": {
+        "v": 1,
+        "state": "resolved",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      },
+      "partial40": {
+        "v": 1,
+        "state": "resolved",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      },
+      "cumulative": {
+        "v": 1,
+        "state": "resolved",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      },
+      "late_token": {
+        "v": 1,
+        "state": "resolved",
+        "steps": 3,
+        "risk": 90,
+        "facts": 3,
+        "candidates_equal": true,
+        "baseline_equal": true,
+        "read_samples": 0
+      }
+    },
+    "host": {
+      "before": {
+        "observations": 39,
+        "stored": [
+          "attr",
+          "attribute2",
+          "delete",
+          "denial",
+          "gap",
+          "missing",
+          "other",
+          "staged",
+          "test",
+          "version",
+          "zero"
+        ],
+        "derived": [
+          "attr",
+          "attribute2",
+          "delete",
+          "denial",
+          "gap",
+          "missing",
+          "other",
+          "staged",
+          "test",
+          "version",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      },
+      "after": {
+        "observations": 48,
+        "stored": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "derived": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      },
+      "rebuilt": {
+        "observations": 48,
+        "stored": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "derived": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      },
+      "cold": {
+        "observations": 48,
+        "stored": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "derived": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      },
+      "cold-rebuilt": {
+        "observations": 48,
+        "stored": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "derived": [
+          "denial",
+          "staged",
+          "zero"
+        ],
+        "extra": [],
+        "extra_admitted": []
+      }
+    }
+  }
+}

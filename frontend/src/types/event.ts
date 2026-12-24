@@ -623,6 +623,7 @@ export interface EventContextSnapshot {
 /* ------------------------------------------------------------------ */
 
 export interface EventListItem {
+  assessment_score?: number | null;
   event_id: string;
   event_type: EventType;
   title: string;
@@ -746,6 +747,9 @@ export interface EventCloseRequest {
 }
 
 export interface EventDetailResponse extends SideEffectConvergenceProjection {
+  detection_severity?: Severity | null;
+  assessment_score?: number | null;
+  assessment_confidence?: number | null;
   event: SecurityEvent;
   writeback_required: boolean;
   writeback_readiness: WritebackReadiness;

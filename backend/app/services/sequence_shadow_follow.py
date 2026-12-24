@@ -30,17 +30,16 @@ from app.models.detection_rule import (
     CandidateDetectionProvenance,
     DetectionRuleDefinition,
     DetectionRulePackage,
-    DetectionRuleRuntimeError,
     DetectionRuleRuntimeState,
     RuleOperatorKind,
 )
+from app.services import shadow_weak
 from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.cross_context import active as _active_observation
 from app.services.cross_context import sequence_scope
 from app.services.detection_rule_resolver import (
     build_candidate_detection,
-    build_runtime_error_id,
     ensure_utc,
 )
 from app.services.detection_rule_runtime import DetectionRuleRuntimeService
@@ -109,13 +108,14 @@ async def advance_shadow(
                 rule.rule_version,
                 rule.match_criteria["sequence_hash"],
             )
-            if key in advanced:
-                continue
+            replay_only = key in advanced
             advanced.add(key)
             stats = (
                 progress.setdefault(package.source_tenant_id, {}) if progress is not None else None
             )
-            counted = await _catch_rule(session, runtime, package, rule, moment, pending, stats)
+            counted = await _catch_rule(
+                session, runtime, package, rule, moment, pending, stats, replay_only=replay_only
+            )
             if stats is not None:
                 stats["errors"] = stats.get("errors", 0) + counted["errors"]
             candidates += counted["candidates"]
@@ -137,19 +137,110 @@ async def _catch_rule(
     now: datetime,
     pending: tuple[str, ...],
     stats: dict | None = None,
+    *,
+    replay_only=False,
 ) -> dict[str, int]:
     release_hash = str((rule.match_criteria or {}).get("sequence_hash") or "")
     max_gap = int((rule.match_criteria or {}).get("max_step_gap_seconds") or 86_400)
     cursor = await _cursor(session, package, rule, release_hash)
+    error = orm.DetectionRuleRuntimeError
+    # 重试绑定原包、版本、规则和冻结输入。每条规则每轮至多补一个失败窗口。
+    gap = await session.scalar(
+        select(error)
+        .where(
+            error.source_tenant_id == package.source_tenant_id,
+            error.shadow_cursor_id == cursor.cursor_id,
+            error.package_id == package.package_id,
+            error.detail["package_version"].as_integer() == package.package_version,
+            error.detail["package_hash"].astext == package.content_hash,
+            error.resolved_at.is_(None),
+            error.retry_at <= now,
+        )
+        .order_by(error.retry_at, error.error_id)
+        .limit(1)
+        .with_for_update()
+    )
+    counts = {"candidates": 0, "errors": 0, "weak_contexts": 0}
+    if gap is not None:
+        obs = orm.BehaviorObservation
+        ids = gap.detail["inputs"]
+        replay = list(
+            await session.execute(
+                select(
+                    obs.observation_id,
+                    obs.observed_at,
+                    obs.ingested_at,
+                    obs.supersedes_observation_id,
+                ).where(
+                    obs.source_tenant_id == package.source_tenant_id,
+                    obs.observation_id == any_(bindparam("replay", ids, type_=ARRAY(String))),
+                    sequence_scope(obs, rule.detection_scope_id),
+                    _active_observation(obs),
+                )
+            )
+        )
+        if len(replay) != len(ids):
+            gap.retry_at = None
+            gap.detail = {**gap.detail, "reason": "inputs_changed"}
+            counts["errors"] += 1
+        else:
+            counts = await _evaluate(
+                session,
+                runtime,
+                package,
+                rule,
+                now,
+                cursor,
+                replay,
+                [],
+                set(),
+                max_gap,
+                release_hash,
+                gap,
+            )
+            if stats is not None:
+                stats["replayed"] = stats.get("replayed", 0) + len(replay)
+    if replay_only:
+        return counts
     cursor_page, extra = await _new_observations(session, package, rule, cursor, pending, stats)
     new_rows = [*cursor_page, *extra]
-    if not new_rows:
-        return {"candidates": 0, "errors": 0, "weak_contexts": 0}
-    # 接收游标保证幂等。其他主体的较新时间水位不能否决已落库的迟到业务证据。
-    ready = [row for row in new_rows if ensure_utc(row.observed_at) <= ensure_utc(now)]
-    future = [row for row in new_rows if ensure_utc(row.observed_at) > ensure_utc(now)]
+    ready = [row for row in new_rows if ensure_utc(row.observed_at) <= now]
+    future = {row.observation_id for row in new_rows if ensure_utc(row.observed_at) > now}
     if not ready:
-        return {"candidates": 0, "errors": 0, "weak_contexts": 0}
+        return counts
+    if stats is not None:
+        stats["processed"] = stats.get("processed", 0) + len(ready)
+    current = await _evaluate(
+        session,
+        runtime,
+        package,
+        rule,
+        now,
+        cursor,
+        ready,
+        cursor_page,
+        future,
+        max_gap,
+        release_hash,
+        None,
+    )
+    return {key: value + current[key] for key, value in counts.items()}
+
+
+async def _evaluate(
+    session,
+    runtime,
+    package,
+    rule,
+    now,
+    cursor,
+    ready,
+    cursor_page,
+    future,
+    max_gap,
+    release_hash,
+    gap,
+):
     # 更正可能移动事件时间。以失效前的原窗口重找已入库的替代步骤，不能要求
     # 新匹配本身包含更正记录。已引用步骤仍参与重选，成功后再原子替换差集。
     replaced = [r.supersedes_observation_id for r in ready if r.supersedes_observation_id]
@@ -179,39 +270,57 @@ async def _catch_rule(
     lookback = max_gap * max(1, len(rule.match_criteria["sequence_steps"]) - 1)
     context_rows = await _context_observations(session, package, rule, usable, now, max_gap)
     segments, blocked = _split_under_limit(context_rows, rule.max_observation_scan)
-    errors = 0
-    if blocked:
-        await runtime.persist_runtime_error_in_session(
-            session,
-            DetectionRuleRuntimeError(
-                error_id=build_runtime_error_id(
+
+    async def failure(category):
+        inputs = sorted({r.observation_id for r in ready})
+        key = (
+            f"{cursor.cursor_id}|{package.package_id}|{package.package_version}|"
+            f"{package.content_hash}|{inputs}"
+        )
+        error_id = "sgap-" + hashlib.sha256(key.encode()).hexdigest()
+        if gap is not None:
+            gap.retry_at = None
+            gap.detail = {**gap.detail, "reason": category, "attempts": 1}
+        elif not await session.get(orm.DetectionRuleRuntimeError, error_id):
+            session.add(
+                orm.DetectionRuleRuntimeError(
+                    error_id=error_id,
+                    shadow_cursor_id=cursor.cursor_id,
                     source_tenant_id=package.source_tenant_id,
                     package_id=package.package_id,
                     rule_id=rule.rule_id,
-                    error_category="observation_scan_limit",
-                    cutoff_at=now,
-                ),
-                source_tenant_id=package.source_tenant_id,
-                package_id=package.package_id,
-                rule_id=rule.rule_id,
-                error_category="observation_scan_limit",
-                error_message="sequence segment exceeded max_observation_scan",
-                detail={
-                    "max_observation_scan": rule.max_observation_scan,
-                    "blocked": len(blocked),
-                    "reason": "incomplete_window",
-                },
-                created_at=now,
-            ),
-        )
-        errors = 1
-        if not segments:
-            _consume_until_future(cursor, cursor_page, {row.observation_id for row in future})
-            return {"candidates": 0, "errors": errors, "weak_contexts": 0}
+                    error_category=category,
+                    error_message="影子规则未完整处理该窗口",
+                    created_at=now,
+                    retry_at=now + timedelta(seconds=30) if blocked else None,
+                    detail={
+                        "package_version": package.package_version,
+                        "package_hash": package.content_hash,
+                        "rule_version": rule.rule_version,
+                        "scope": rule.detection_scope_id,
+                        "sequence_hash": release_hash,
+                        "inputs": inputs,
+                        "attempts": 0,
+                        "window_start": min(r.observed_at for r in context_rows).isoformat(),
+                        "window_end": max(r.observed_at for r in context_rows).isoformat(),
+                        "watermark": max(r.ingested_at for r in ready).isoformat(),
+                        "max_observation_scan": rule.max_observation_scan,
+                    },
+                )
+            )
+        _consume_until_future(cursor, cursor_page, future)
+        return {"candidates": 0, "errors": 1, "weak_contexts": 0}
 
+    if blocked:
+        if gap is None:
+            return await failure("observation_scan_limit")
+        # 冻结输入后按稳定 ID 分页，单页上限不变。严格事件时间顺序仍由操作符验证。
+        limit = rule.max_observation_scan
+        segments = [blocked[pos : pos + limit] for pos in range(0, len(blocked), limit)]
+    changed = {r.observation_id for r in ready}
+    members = {}
     operator = EventSequenceOperator()
     candidates = 0
-    weak = 0
     old = await _existing(session, package, rule, [*context_rows, *usable])
     retained: set[str] = set()
     for page_number, segment in enumerate(segments):
@@ -243,28 +352,9 @@ async def _catch_rule(
                 ),
                 more_pages=page_number + 1 < len(segments),
             )
-        except ValidationError as exc:
-            await runtime.persist_runtime_error_in_session(
-                session,
-                DetectionRuleRuntimeError(
-                    error_id=build_runtime_error_id(
-                        source_tenant_id=package.source_tenant_id,
-                        package_id=package.package_id,
-                        rule_id=rule.rule_id,
-                        error_category="observation_scan_limit",
-                        cutoff_at=now,
-                    ),
-                    source_tenant_id=package.source_tenant_id,
-                    package_id=package.package_id,
-                    rule_id=rule.rule_id,
-                    error_category="observation_scan_limit",
-                    error_message=str(exc),
-                    detail=getattr(exc, "details", {}) or {},
-                    created_at=now,
-                ),
-            )
-            return {"candidates": 0, "errors": errors + 1, "weak_contexts": weak}
-        weak += await _persist_weak(session, package, rule, release_hash, operator.weak_contexts)
+        except ValidationError:
+            return await failure("sequence_validation")
+        shadow_weak.add_members(members, cursor, operator.weak_members, changed)
         for match in matches:
             provenance = CandidateDetectionProvenance.model_validate(
                 {
@@ -322,7 +412,10 @@ async def _catch_rule(
                 == any_(bindparam("obsolete", list(obsolete), type_=ARRAY(String)))
             )
         )
-    _consume_until_future(cursor, cursor_page, {row.observation_id for row in future})
+    weak = await shadow_weak.persist(
+        session, cursor, members, {r.observation_id for r in usable} - changed
+    )
+    _consume_until_future(cursor, cursor_page, future)
     if segments:
         latest = max(ensure_utc(row.observed_at) for segment in segments for row in segment)
         if cursor.event_watermark is not None:
@@ -330,7 +423,18 @@ async def _catch_rule(
         cursor.event_watermark = latest
         cursor.late_watermark = latest - timedelta(seconds=lookback)
     cursor.updated_at = now
-    return {"candidates": candidates, "errors": errors, "weak_contexts": weak}
+    cursor.last_success = {
+        "at": now.isoformat(),
+        "package_id": package.package_id,
+        "package_version": package.package_version,
+        "window_start": min(r.observed_at for r in context_rows or ready).isoformat(),
+        "window_end": max(r.observed_at for r in context_rows or ready).isoformat(),
+        "watermark": max(r.ingested_at for r in ready).isoformat(),
+    }
+    if gap is not None:
+        gap.resolved_at, gap.retry_at = now, None
+        gap.detail = {**gap.detail, "attempts": 1, "inputs": []}
+    return {"candidates": candidates, "errors": 0, "weak_contexts": weak}
 
 
 async def _cursor(
@@ -384,12 +488,23 @@ def _actions(rule):
         # 旧版上传可能在解释阶段降为待核。
         actions.add("egress")
     row = orm.BehaviorObservation
+    # 已确认的一字节记录只能补足累计窗口，准入仍由同一选证器判断。
+    tail = (
+        (
+            (row.action == "egress_review")
+            & (row.normalized_attributes["upload_bytes"].astext == "1")
+            & (row.normalized_attributes["result"].astext == "success")
+        )
+        if "egress" in actions
+        else False
+    )
     # 旧签发投影把越界例外写成了空动作，重解释时必须一并召回。
     return or_(
         row.action.in_(sorted(a for a in actions if a)),
+        tail,
         (row.source_object_type == "trusted-audit-v1")
         & row.action.is_(None)
-        & row.normalized_attributes["behavior_policy"].astext.is_(None)
+        & row.normalized_attributes["behavior_policy"].astext.is_distinct_from("2")
         & row.normalized_attributes["audit_exception"].astext.is_not(None),
     )
 
@@ -570,51 +685,3 @@ def _advance_consumed(
         return
     cursor.consumed_ingested_at = ensure_utc(latest.ingested_at)
     cursor.consumed_observation_id = latest.observation_id
-
-
-async def _persist_weak(
-    session: AsyncSession,
-    package: DetectionRulePackage,
-    rule: DetectionRuleDefinition,
-    sequence_hash: str,
-    notes: list[dict[str, Any]],
-) -> int:
-    stored = 0
-    for note in notes:
-        ids = sorted(str(item) for item in note.get("observation_ids") or [])
-        key = "|".join(
-            [
-                package.source_tenant_id,
-                rule.detection_scope_id,
-                rule.rule_id,
-                str(rule.rule_version),
-                sequence_hash,
-                str(note.get("reason") or ""),
-                ",".join(ids),
-            ]
-        )
-        existing = await session.scalar(
-            select(orm.SequenceWeakContext.note_id).where(
-                orm.SequenceWeakContext.idempotency_key == key
-            )
-        )
-        if existing is not None:
-            continue
-        session.add(
-            orm.SequenceWeakContext(
-                note_id="sweak-" + hashlib.sha256(key.encode()).hexdigest()[:16],
-                source_tenant_id=package.source_tenant_id,
-                detection_scope_id=rule.detection_scope_id,
-                rule_id=rule.rule_id,
-                rule_version=rule.rule_version,
-                sequence_hash=sequence_hash,
-                reason=str(note.get("reason") or "weak_context"),
-                subject_strength=str(note.get("subject_strength") or "host_only"),
-                observation_ids=ids,
-                idempotency_key=key,
-            )
-        )
-        stored += 1
-    if stored:
-        await session.flush()
-    return stored

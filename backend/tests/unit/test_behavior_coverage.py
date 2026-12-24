@@ -127,8 +127,10 @@ async def test_privilege_and_exceptions(audit_db):
     )
     (case,) = await cases(audit_db)
     assert ANOMALOUS_PRIVILEGE.sequence_id in case.sequence_ids
+    # 只有管理员授予记录，缺少授权与资源映射以及本次读取的决策凭证。
+    assert "admin_granted" not in case.risk_reasons and "privilege_used" not in case.risk_reasons
+    assert case.baseline_state["privilege_check"]["reason"] == "resource_unknown"
     assert {
-        "admin_granted",
         "exception_out_of_scope",
         "new_destination",
         "untrusted_destination",

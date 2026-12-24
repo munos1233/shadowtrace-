@@ -20,6 +20,18 @@ cleanup() {
 }
 trap cleanup EXIT
 "$py" -B scripts/test_release_baseline.py
+joint=()
+frame_args=()
+frame_tests=()
+if [[ -n "${SOC_RELEASE_MANIFEST:-}${SOC_PROBE_BINARY:-}${EDR_RISK_FRAMES:-}" ]]; then
+  joint=("$py" -B scripts/check_release_consistency.py --verify "${SOC_RELEASE_MANIFEST:?缺联合发行清单}"
+    --probe "${SOC_PROBE_BINARY:?缺探针产物}" --frames "${EDR_RISK_FRAMES:?缺风险校准帧}")
+  "${joint[@]}"
+  cp "$EDR_RISK_FRAMES" "$work/risk.ndjson"
+  "${joint[@]}" --frames "$work/risk.ndjson"
+  frame_args=(-e EDR_RISK_FRAMES=/risk.ndjson -v "$work/risk.ndjson:/risk.ndjson:ro")
+  frame_tests=(/qa/tests/unit/test_ohos_probe_risk_calibration.py)
+fi
 baseline=("$py" -B scripts/release_baseline.py)
 if [[ -n ${SOC_PEER:-} ]]; then baseline+=(--peer "$SOC_PEER"); fi
 tag=$("${baseline[@]}" --stage "$work/src")
@@ -140,6 +152,7 @@ SQL
 migrate alembic upgrade 0063_probe_file_path
 check_version 0063_probe_file_path
 migration_sql < "$work/src/backend/tests/release_legacy.sql"
+# 历史检查点用于注入上一个版本已消耗和退避的会话。最终目标始终由镜像读回。
 for revision in 0064_cross_session 0065_probe_chain_verdict 0069_investigation_queue; do
   migrate alembic upgrade "$revision"
   check_version "$revision"
@@ -147,16 +160,18 @@ done
 migration_sql -c "UPDATE correlation_entry SET attempts=3, ready_at=NULL;
 UPDATE sequence_shadow_cursor SET consumed_ingested_at=now(), consumed_observation_id='old-b',
 event_watermark=now(),late_watermark=now() WHERE cursor_id='old'"
-# 只在一次性数据库做结构回退。生产回退必须恢复同一时间点的备份。
-migrate alembic upgrade 0070_ordered_evidence
-check_version 0070_ordered_evidence
-migrate alembic upgrade 0071_case_continuity
-check_version 0071_case_continuity
-migration_sql -c "UPDATE correlation_entry SET attempts=3, ready_at=NULL"
-migrate alembic upgrade 0072_behavior_coverage
-check_version 0072_behavior_coverage
-migrate alembic upgrade 0073_soc_operations
-check_version 0073_soc_operations
+for revision in 0070_ordered_evidence 0075_investigation 0076_transfer_scope; do
+  migrate alembic upgrade "$revision"
+  check_version "$revision"
+done
+# 单独验证本轮迁移能唤醒旧会话，不能借用前次迁移留下的就绪状态。
+migration_sql -c "UPDATE correlation_entry SET attempts=3, ready_at=NULL;
+UPDATE sequence_shadow_cursor SET consumed_ingested_at=now(), consumed_observation_id='old-b',
+event_watermark=now(),late_watermark=now() WHERE cursor_id='old'"
+migrate alembic upgrade 0078_probe_file_activity
+check_version 0078_probe_file_activity
+migration_sql -c "UPDATE sequence_shadow_cursor SET consumed_ingested_at=now(), consumed_observation_id='old-b',
+event_watermark=now(),late_watermark=now() WHERE cursor_id='old'"
 check_upgrade
 check_upgrade
 migrate alembic downgrade 0063_probe_file_path
@@ -167,15 +182,16 @@ migrate app.adapters.ohos_probe.repair_receipts --all
 migrate app.adapters.ohos_probe.repair_receipts --all --apply
 require_equal receipt.repair "0|0|1" "$(migration_sql -c 'SELECT (SELECT count(*) FROM action), (SELECT count(*) FROM disposition_outbox), (SELECT count(*) FROM probe_uplink_receipt)')"
 url=$uri/release_test
-"${run[@]}" -e DATABASE_URL="$url" -e EDR_PROBE_TIMELINE_PG_URL="$url" \
+"${run[@]}" ${frame_args[@]+"${frame_args[@]}"} -e DATABASE_URL="$url" -e EDR_PROBE_TIMELINE_PG_URL="$url" \
   -e EDR_OBSERVATION_PG_URL="$url" -e EDR_PROBE_DISPATCH_PG_URL="$url" \
   -e ALERT_GROUP_TEST_PORT=5432 -e PYTHONPATH=/app:/app/backend:/qa:/qa/tests/unit:/devtools \
   -v "$work/dev:/devtools:ro" -v "$work/src/backend/tests:/qa/tests:ro" \
   "$backend" -B -m pytest --rootdir=/qa -p no:cacheprovider --asyncio-mode=auto -q -rs --tb=short \
-  /qa/tests/unit/test_{cross_session_regression,soc_unified_release,event_alert_groups,probe_chain_verdict}.py \
+  /qa/tests/unit/test_{cross_session_regression,soc_unified_release,event_alert_groups,probe_chain_verdict,p0_2_p0_4_rework}.py \
   /qa/tests/unit/test_ohos_probe_{coverage,dual_calibration,fifth,observations}.py \
-  /qa/tests/unit/test_{receipt_consensus,soc_operations,behavior_coverage,case_continuity,ordered_evidence,release_migration,p1_3_sequence_shadow,p1_4_case_workbench,p1_4_incidents,p2_cross_domain}.py \
-  /qa/tests/unit/test_ohos_file_audit.py \
+  /qa/tests/unit/test_{receipt_consensus,soc_operations,behavior_coverage,transfer_scope,privilege_evidence,business_audit_export,case_continuity,ordered_evidence,release_migration,p1_3_sequence_shadow,p1_4_case_workbench,p1_4_incidents,p2_cross_domain}.py \
+  /qa/tests/unit/test_{asset_identity,shadow_coverage,file_activity_case}.py \
+  ${frame_tests[@]+"${frame_tests[@]}"} /qa/tests/unit/test_ohos_file_audit.py \
   --deselect=tests/unit/test_ohos_probe_observations.py::test_inventory_host_restart_tls_api \
   --deselect=tests/unit/test_ohos_file_audit.py::test_file_audit_replay \
   | tee "$work/results"
@@ -188,4 +204,8 @@ final_backend=$(image_id backend) || exit 1
 final_frontend=$(image_id frontend) || exit 1
 require_equal backend.id "$backend" "$final_backend"
 require_equal frontend.id "$frontend" "$final_frontend"
+if [[ -n "${SOC_RELEASE_MANIFEST:-}" ]]; then
+  "${joint[@]}"
+  echo "SOC_JOINT_PASS $tag"
+fi
 echo "SOC_IMAGE_PASS $tag"

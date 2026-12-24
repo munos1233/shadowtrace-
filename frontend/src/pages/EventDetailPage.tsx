@@ -29,6 +29,7 @@ import type { ReportDisplayContext } from "../utils/reportDisplay";
 import { ApiError } from "../services/apiClient";
 import { generateReport } from "../services/eventApi";
 import ProbeGradePanel from "../components/event/ProbeGradePanel";
+import { assessed } from "../utils/assessment";
 import EventOverviewCard from "../components/event/EventOverviewCard";
 import ProbeExecutionPanel from "../components/event/ProbeExecutionPanel";
 import ProbeReviewPanel from "../components/event/ProbeReviewPanel";
@@ -1133,7 +1134,7 @@ export default function EventDetailPage() {
         <Col xs={24} xl={14}>
           <RiskScorePanel
             assessment={context?.risk_assessment}
-            fallbackScore={event.event.risk_score}
+            fallbackScore={assessed(event.assessment_score, event.event.risk_score)}
             finalVerdict={event.event.final_verdict}
           />
         </Col>

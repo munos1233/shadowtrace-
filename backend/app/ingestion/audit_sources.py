@@ -71,9 +71,21 @@ def _exception_reason(name, action, source):
         return "result_not_success"
     scope = source.get("exception_scope")
     if not scope:
-        # 兼容旧签发源对单条备份、升级操作的批准，不向同会话其他动作传播。
-        if name in ("authorized_backup", "software_upgrade") and not source.get("task_id"):
-            return "signed_record"
+        if (
+            name in ("authorized_backup", "software_upgrade")
+            and not source.get("task_id")
+            and source.get("legacy_exception_until")
+        ):
+            try:
+                end = datetime.fromisoformat(source["legacy_exception_until"])
+                if all(
+                    datetime.fromisoformat(source[key]) < end
+                    for key in ("occurred_at", "exception_received_at")
+                ):
+                    return "signed_record"
+            except (ValueError, TypeError, KeyError):
+                pass
+            return "legacy_expired"
         return "scope_missing"
     if not source.get("task_id") or scope.get("task_id") != source["task_id"]:
         return "task_mismatch"
@@ -129,6 +141,17 @@ def project_audit_source(
             exception = ""
         if scope := normalized.get("exception_scope"):
             projected["approval_alias"] = _alias(normalized, "approval", scope.get("approval_id"))
+            projected["approval_valid_from"] = scope.get("valid_from")
+            projected["approval_valid_until"] = scope.get("valid_until")
+        if normalized.get("legacy_exception_until"):
+            projected["legacy_exception_until"] = normalized["legacy_exception_until"]
+        if (
+            reason == "revocation"
+            and normalized.get("trusted_device")
+            and normalized.get("result") == "success"
+        ):
+            # 合规收权不是提权触发，但仍是此前授权失效的直接反证。
+            exception = ""
     if verified and projected.get("exception_reason") == "device_shared":
         # 共享设备只解释新设备信号。独立的位置异常和数据操作继续关联。
         projected["device_exception"] = "shared_device"
@@ -150,25 +173,46 @@ def project_audit_source(
     device = _text(normalized.get("trusted_device"))
     if verified:
         projected["audit_issuer"] = normalized["audit_issuer"]
-        projected["behavior_policy"] = 1
+        projected["behavior_policy"] = 2
         for name, kind in (
             ("read_object", "resource"),
             ("destination", "destination"),
             ("privilege", "privilege"),
             ("task_id", "task"),
+            ("transfer_ref", "transfer"),
+            ("part_id", "part"),
         ):
             if value := normalized.get(name):
                 projected[kind + "_alias"] = _alias(normalized, kind, value)
         if product == UPLOAD_AUDIT:
+            if normalized.get("volume_kind"):
+                projected["volume_kind"] = normalized["volume_kind"]
             trust = normalized.get("destination_trust")
             projected["destination_confidence"] = (
                 trust if trust in ("trusted", "untrusted") else "unknown"
             )
             if trust == "new" or normalized.get("destination_new") is not None:
                 projected["destination_new"] = trust == "new" or normalized["destination_new"]
+        if product == BUSINESS_AUDIT and (use := normalized.get("authorization_use")):
+            projected["used_grant_alias"] = _alias(normalized, "grant", use["grant_id"])
+            projected["used_privilege_alias"] = _alias(normalized, "privilege", use["privilege"])
+            projected["decision_alias"] = _alias(normalized, "decision", use["decision_id"])
+            projected["use_attested"] = normalized.get("use_attested") is True
         if requested == "privilege_change":
+            if value := normalized.get("grant_id"):
+                projected["grant_alias"] = _alias(normalized, "grant", value)
+            if value := normalized.get("privilege_resource"):
+                projected["privilege_resource_alias"] = _alias(normalized, "resource", value)
+            for field in ("privilege_valid_from", "privilege_valid_until"):
+                if normalized.get(field):
+                    projected[field] = normalized[field]
             projected["privilege_direction"] = normalized.get("privilege_direction", "unknown")
             projected["privilege_level"] = normalized.get("privilege_level", "unknown")
+            if (
+                projected.get("exception_reason") == "revocation"
+                and projected["privilege_direction"] == "unknown"
+            ):
+                projected["privilege_direction"] = "revoke"
         if normalized.get("withdrawn"):
             projected["withdrawn"] = True
             return projected
@@ -241,6 +285,9 @@ def project_audit_source(
                 return projected
             if result != "success":
                 reason = "result_unconfirmed"
+            elif verified and projected.get("volume_kind") == "retry":
+                # 重试保留凭证，既不新增字节，也不把重试时刻当作一次独立成功。
+                reason = "repeated_part"
             elif not quantity:
                 reason = "quantity_unknown"
             elif projected.get("upload_bytes", 0) <= 1 and projected.get("object_count", 0) <= 1:

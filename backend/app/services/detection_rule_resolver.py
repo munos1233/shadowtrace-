@@ -418,8 +418,10 @@ def _sequence_observation_refs(
         return None
     refs: list[dict[str, int | str]] = []
     for record in provenance.sequence_step_matches:
-        if window := record.get("read_window"):
+        if window := record.get("read_window") or record.get("upload_window"):
             refs.extend(window["refs"][:-1])
+        if counter := (record.get("privilege_check") or {}).get("counter_ref"):
+            refs.append(counter)
         obs_id = record.get("observation_id")
         revision = record.get("source_revision")
         if isinstance(obs_id, str) and isinstance(revision, int):

@@ -689,13 +689,16 @@ async def list_events(
         sort_order=sort_order,
         **scoped,
     )
-    from app.services.risk_verdict_projection import risk_observability_from_snapshot
+    from app.services.risk_verdict_projection import (
+        assessment_values,
+        risk_observability_from_snapshot,
+    )
 
     envelopes = await _list_writeback_envelopes(
         result.items,
         session_factory=event_service.session_factory,
     )
-    items: list[s.EventListItem] = []
+    items: list[s.EventListView] = []
     for event in result.items:
         wb_required = _writeback_required(event.disposition_policy)
         envelope = envelopes.get(event.event_id)
@@ -719,13 +722,16 @@ async def list_events(
             snapshot
         )
         items.append(
-            s.EventListItem(
+            s.EventListView(
                 event_id=event.event_id,
                 event_type=event.event_type,
                 title=event.title,
                 status=event.status,
                 severity=event.severity,
                 risk_score=event.risk_score,
+                assessment_score=assessment_values(
+                    (snapshot or {}).get("risk_assessment"), event.risk_score, None
+                )["assessment_score"],
                 final_verdict=event.final_verdict,
                 writeback_required=wb_required,
                 writeback_readiness=wb_readiness,
@@ -964,7 +970,16 @@ async def get_event(
         else:
             probe_execution = await _probe_receipt_views(ref.connector_id, event_id=event_id, principal=principal)
         incidents._check_scope(principal, scope)
+    from app.services.risk_verdict_projection import assessment_values, detection_severity
+
+    snapshot = event.event_context_snapshot
     return s.EventDetailResponse(
+        detection_severity=detection_severity(event.raw_alert_snapshot),
+        **assessment_values(
+            snapshot.get("risk_assessment") if isinstance(snapshot, dict) else None,
+            event.risk_score,
+            event.confidence,
+        ),
         event=event,
         writeback_required=required,
         writeback_readiness=readiness,

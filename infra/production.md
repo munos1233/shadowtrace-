@@ -54,6 +54,18 @@ cd infra
 
 摘要纳入源码、依赖锁、测试、契约、生产与审计配置模板、八份静态资源，覆盖 Git 未跟踪且未忽略的发行文件。现场配置、密钥、运行状态和评测产物另行管理。发布前检查新增文件均已纳入交付。预期的源码变更经审查后，用 `python3 scripts/release_baseline.py --candidate` 得到待审核值，更新 `infra/release-baseline.sha256` 并重新验收。不要用更新摘要处理未查明的差异。摘要表示输入版本，部署时还需核对实测镜像 ID。
 
+### 与探针联合发行
+
+单独发布中控使用上面的 SOC 门禁。联合发行还需在受控构建机上提供本次探针 ELF 产物、同批生成的脱敏风险校准 NDJSON 和独立审批后的清单。设置环境变量 `SOC_PROBE_BINARY`、`EDR_RISK_FRAMES`、`SOC_RELEASE_MANIFEST` 指向各自文件的绝对路径。先生成候选供审核，审批后的清单从受控发布库取回，避免用本次核验结果覆盖审批值。
+
+```bash
+python3 scripts/check_release_consistency.py --probe "$SOC_PROBE_BINARY" --frames "$EDR_RISK_FRAMES" --candidate
+python3 scripts/check_release_consistency.py --probe "$SOC_PROBE_BINARY" --frames "$EDR_RISK_FRAMES" --verify "$SOC_RELEASE_MANIFEST"
+bash scripts/check_release_image.sh --build
+```
+
+候选固定 SOC 输入摘要、迁移头、探针产物 SHA-256、事件帧版本、帧数量和校准文件 SHA-256。要求 1.1 事件帧共 26 条，含四条查询参数样本和两次执行修订。旧版 22 条样本和版本混用会被拒绝。镜像内重放使用冻结的校准文件，只挂载测试数据。联合发行需同时看到 `SOC_JOINT_PASS` 和 `SOC_IMAGE_PASS`。校验值只能证明输入与审批清单一致，产物与源码、校准样本的对应关系仍需由构建流水线记录。
+
 ## 迁移门禁
 
 唯一审核目标保存在 [release-head](../backend/migrations/release-head)。新增迁移时先审查迁移和数据回填范围，再一并更新目标、读回检查及回归夹具，最后冻结摘要。禁止从当前库反写目标、绕过校验直接盖章，或以首个迁移头作为目标。

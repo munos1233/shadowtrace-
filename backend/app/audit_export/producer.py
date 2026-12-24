@@ -21,6 +21,7 @@ from .contract import (
     MAX_BODY,
     SIGNING_DOMAIN,
     Authority,
+    AuthorizationUse,
     Binding,
     Closed,
     Count,
@@ -72,6 +73,10 @@ class PrivilegeChange(Completed):
     privilege: Identifier
     privilege_direction: PrivilegeDirection | None = None
     privilege_level: PrivilegeLevel | None = None
+    grant_id: Identifier | None = None
+    privilege_resource: Identifier | None = None
+    privilege_valid_from: AwareDatetime | None = None
+    privilege_valid_until: AwareDatetime | None = None
     outcome: Outcome
 
 
@@ -80,6 +85,7 @@ class Read(Completed):
     outcome: Outcome
     resource_id: Identifier
     classification: Literal["sensitive", "restricted", "ordinary", "unknown"]
+    authorization_use: AuthorizationUse | None = None
     returned_rows: Count
     bulk: bool = Field(default=False, strict=True)
 
@@ -87,6 +93,8 @@ class Read(Completed):
 class ReceiverReceipt(Closed):
     session: Session
     transfer_id: Identifier
+    volume_kind: Literal["delta", "snapshot", "retry"] | None = None
+    part_id: Identifier | None = None
     destination: Identifier
     committed_bytes: Count
     sha256: Digest
@@ -96,6 +104,8 @@ class ReceiverReceipt(Closed):
 class Upload(Completed):
     kind: Literal["upload"]
     transfer_id: Identifier
+    volume_kind: Literal["delta", "snapshot", "retry"] | None = None
+    part_id: Identifier | None = None
     destination: Identifier
     destination_new: bool | None = Field(default=None, strict=True)
     destination_trust: Literal["new", "trusted", "untrusted", "unknown"]
@@ -155,6 +165,10 @@ def adapt(event: Event) -> Record:
             privilege=event.privilege,
             privilege_direction=event.privilege_direction,
             privilege_level=event.privilege_level,
+            grant_id=event.grant_id,
+            privilege_resource=event.privilege_resource,
+            privilege_valid_from=event.privilege_valid_from,
+            privilege_valid_until=event.privilege_valid_until,
             result=event.outcome,
         )
     elif isinstance(event, Read):
@@ -165,12 +179,15 @@ def adapt(event: Event) -> Record:
             object_class=event.classification,
             read_object=event.resource_id,
             quantity=event.returned_rows,
+            authorization_use=event.authorization_use,
         )
     else:
         receipt = event.receipt
         if receipt and (
             receipt.session != event.session
             or receipt.transfer_id != event.transfer_id
+            or receipt.volume_kind != event.volume_kind
+            or receipt.part_id != event.part_id
             or receipt.destination != event.destination
         ):
             raise ValueError("接收凭据归属冲突")
@@ -193,6 +210,14 @@ def adapt(event: Event) -> Record:
             destination_new=event.destination_new,
             upload_bytes=receipt.committed_bytes if receipt else None,
         )
+        if event.volume_kind or event.part_id:
+            fields.update(
+                volume_kind=event.volume_kind,
+                transfer_ref=object_digest("transfer", event.transfer_id),
+                part_id=object_digest("part", event.transfer_id, event.part_id)
+                if event.part_id
+                else None,
+            )
     return Record.model_validate(fields)
 
 

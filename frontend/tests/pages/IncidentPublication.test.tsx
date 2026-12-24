@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { IncidentTimeline, PendingActivity } from "../../src/pages/IncidentListPage";
 import apiClient from "../../src/services/apiClient";
 
@@ -304,6 +304,50 @@ it("跨域历史保留原评分和有序来源修订，缺失旧依据明确标�
   expect(apiClient.post).not.toHaveBeenCalled();
 });
 
+it("双板筛选沿用规则和完整路径，清晰展示优先值，导出前核对同编号的版本", async () => {
+  const { default: IncidentListPage } = await import("../../src/pages/IncidentListPage");
+  const { MemoryRouter } = await import("react-router-dom");
+  const rule = "ransomware_combined";
+  const asset = "/data/local/tmp/soccheck23_YGmzFajn/sample/part24.bin";
+  const work = { priority_level: "critical", priority_score: 95, revision: 0, state: "open",
+    owner: null, due_at: "2026-12-23T13:00:00Z" };
+  const alerts = ["a", "b"].map(id => ({ incident_id: "alert-" + id, event_id: id,
+    title: rule, device_id: id, publication_version: 1, work,
+    assessment_score: null, detection_severity: "critical" }));
+  const data = { queue_order: alerts.map(a => a.incident_id), alerts, alert_total: 2,
+    incidents: [], pending: [], cross_domain_total: 0 };
+  const rows = alerts.map(a => ({ incident_id: a.incident_id, device_id: a.device_id, event_id: a.event_id, publication_version: 1,
+    assessment_score: null, detection_severity: "critical", ...work }));
+  get.mockReset().mockResolvedValueOnce({ data: { incidents: [], pending: [] } })
+    .mockResolvedValueOnce({ data }).mockResolvedValueOnce({ data: { ...data, export_rows: rows } })
+    .mockResolvedValueOnce({ data: { ...data, export_rows: [rows[0], { ...rows[1], revision: 1 }] } })
+    .mockResolvedValueOnce({ data });
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const create = vi.fn(() => "blob:test");
+  const original = URL.createObjectURL;
+  URL.createObjectURL = create;
+  try {
+    render(<MemoryRouter><IncidentListPage /></MemoryRouter>);
+    fireEvent.change(screen.getByLabelText("规则或关系码"), { target: { value: rule } });
+    fireEvent.change(screen.getByLabelText("资产分类、别名或路径"), { target: { value: asset } });
+    expect(screen.getByText("导出本页").closest("button")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /筛.*选/ }));
+    expect(await screen.findAllByText("紧急 · 优先值 95")).toHaveLength(2);
+    expect(screen.getAllByText("检测等级 紧急 · 研判 未评估")).toHaveLength(2);
+    fireEvent.click(screen.getByText("导出本页"));
+    await waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+    expect(get).toHaveBeenLastCalledWith("/incidents", { params: expect.objectContaining({
+      priority: true, rule, asset, export_page: true,
+    }) });
+    fireEvent.click(screen.getByText("导出本页"));
+    expect(await screen.findByText(/导出已取消/)).toBeVisible();
+    expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    download.mockRestore();
+    URL.createObjectURL = original;
+  }
+});
+
 it("单事件可领取，翻页携带快照，升级提示与撤权失败不保留旧资料", async () => {
   const { default: IncidentListPage } = await import("../../src/pages/IncidentListPage");
   const { MemoryRouter } = await import("react-router-dom");
@@ -379,14 +423,70 @@ it("区分累计读取、签发例外与目的地信任，不从计数推断内�
       { source_id: "r", statement: "读取", action: "bulk_read", evidence: { resource_alias: "resource-abc",
         read_window: { seconds: 1800, read_count: 2, reported_quantity: 1200, distinct_resources: 1 } } },
       { source_id: "u", statement: "上传", action: "egress", evidence: { destination_new: true,
+        upload_window: { seconds: 1800, upload_count: 8, reported_bytes: 1048576, estimated: true, mode: "legacy" },
         destination_trust: "untrusted", exception_declared: "vpn", exception_reason: "action_mismatch" } },
+      { source_id: "delta", statement: "确认分片", action: "egress", evidence: { volume_kind: "delta",
+        upload_window: { seconds: 1800, upload_count: 2, reported_bytes: 1048576, estimated: false, mode: "delta" } } },
+      { source_id: "retry", statement: "重试记录", action: "egress", evidence: { volume_kind: "retry" } },
     ],
   } });
   render(<MemoryRouter initialEntries={["/cross-domain-incidents/cd-2"]}>
     <Routes><Route path="/cross-domain-incidents/:incidentId" element={<CrossDomainDetailPage />} /></Routes>
   </MemoryRouter>);
   expect(await screen.findByText(/resource-abc.*2 次读取.*1200 项.*1 个资源别名，计数可能重复/)).toBeInTheDocument();
+  expect(screen.getByText(/8 条上传记录，估算 1048576 字节，缺少分片标识/)).toBeInTheDocument();
+  expect(screen.getByText(/分片增量.*2 条上传记录，分片去重合计 1048576 字节/)).toBeInTheDocument();
+  expect(screen.getByText(/重试，未增加计量/)).toBeInTheDocument();
   expect(screen.getByText(/非信任目的地.*首次观察.*未应用例外 vpn.*动作不符/)).toBeInTheDocument();
   expect(screen.getByText(/尚未确认上传内容/)).toBeInTheDocument();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
+it("权限时间线区分授予、读取时效力和实际使用，并显示限时兼容依据", async () => {
+  const { CrossDomainDetailPage } = await import("../../src/pages/IncidentDetailPage");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  vi.resetAllMocks();
+  const proof = { granted: true, effective_at_read: false, use_proven: false, reason: "revoked",
+    grant_ref: { observation_id: "g", source_revision: 1 }, read_ref: { observation_id: "r", source_revision: 1 },
+    counter_ref: { observation_id: "stop", source_revision: 2 } };
+  get.mockResolvedValueOnce({ data: {
+    incident_id: "p1", account_id: "alice", title: "签发审计", publication_version: 2, sequence_ids: [],
+    timeline: [
+      { source_id: "g", action: "privilege_change", statement: "权限变更", evidence: { privilege_check: proof } },
+      { source_id: "a", action: "audit_exception", statement: "备份",
+        evidence: { exception_declared: "authorized_backup", audit_exception: "authorized_backup",
+          exception_reason: "signed_record", legacy_exception_until: "2026-12-24T00:00:00Z" } },
+    ],
+  } });
+  render(<MemoryRouter initialEntries={["/cases/p1"]}>
+    <Routes><Route path="/cases/:incidentId" element={<CrossDomainDetailPage />} /></Routes>
+  </MemoryRouter>);
+  expect(await screen.findByText("曾获授权")).toBeInTheDocument();
+  expect(screen.getByText("读取时不适用")).toBeInTheDocument();
+  expect(screen.getByText("使用未证实")).toBeInTheDocument();
+  expect(screen.queryByText("有使用证明")).toBeNull();
+  expect(screen.getByText(/收权或降权记录 stop@2/)).toBeInTheDocument();
+  expect(screen.getByText(/旧签发方限时兼容.*兼容截止/)).toBeInTheDocument();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
+it("历史版本显示当时的使用证明，不用当前状态改写", async () => {
+  const { IncidentHistory } = await import("../../src/pages/IncidentListPage");
+  vi.resetAllMocks();
+  const proof = { granted: true, effective_at_read: true, use_proven: true, reason: "used",
+    grant_ref: { observation_id: "g", source_revision: 1 }, read_ref: { observation_id: "r", source_revision: 2 } };
+  get.mockResolvedValueOnce({ data: { before: null, history: [{
+    revision: 1, current: false, reason: "replaced", retired_at: "2026-12-23T02:00:00Z",
+    observation_ids: ["g", "r"], candidate_ids: ["x"], risk_level: "critical", risk_score: 91,
+    baseline_state: { privilege_check: proof }, risk_reasons: ["privilege_granted", "privilege_used"],
+    candidate_evidence: { x: { rule_id: "identity-exfil-v1", rule_version: 1,
+      ordered_steps: [{ observation_id: "g", source_revision: 1, privilege_check: proof }], trigger_refs: [] } },
+  }] } });
+  render(<IncidentHistory incidentId="prior" />);
+  fireEvent.click(screen.getByText("查看历史版本"));
+  fireEvent.click(await screen.findByText(/查看原判依据 · 紧急 91 分/));
+  expect(screen.getByText("读取时有效")).toBeVisible();
+  expect(screen.getByText("有使用证明")).toBeVisible();
+  expect(screen.getByText(/读取记录 r@2/)).toBeVisible();
   expect(apiClient.post).not.toHaveBeenCalled();
 });

@@ -1,7 +1,7 @@
 """同一签发主体内的传输待核。输入已按观察标识去重、按事件时间排序。"""
 
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import defaultdict
 from datetime import timedelta
 from itertools import accumulate
 from operator import attrgetter
@@ -9,128 +9,148 @@ from operator import attrgetter
 from app.detection.sequences.releases import (
     BULK_MINIMUM,
     CUMULATIVE_TRANSFER,
-    LARGE_UPLOAD,
     ORDINARY_TRANSFER,
     READ_SECONDS,
+    UNKNOWN_TRANSFER,
 )
+from app.detection.sequences.volume import UploadIndex, decorate, evidence_ref, expand, task
 
 _clock = attrgetter("observed_at")
 
 
-def _window(reads):
-    # 每次读取至少一项，最近一千条足以证明过线。截断时仅报告有证据的下界。
-    aliases = {
-        r.normalized_attributes["resource_alias"]
-        for r in reads
-        if r.normalized_attributes.get("resource_alias")
-    }
-    proof = {
+def _window(reads, session_only):
+    aliases = {r.normalized_attributes.get("resource_alias") for r in reads} - {None}
+    quantities = [r.normalized_attributes["quantity"] for r in reads]
+    return {
         "seconds": READ_SECONDS,
-        "reported_quantity": sum(r.normalized_attributes["quantity"] for r in reads),
+        "reported_quantity": max(quantities) if session_only else sum(quantities),
         "read_count": len(reads),
         "distinct_resources": len(aliases),
         "may_repeat": True,
+        "session_only": session_only,
         "first_at": reads[0].observed_at.isoformat(),
         "last_at": reads[-1].observed_at.isoformat(),
-        "refs": [
-            {
-                "observation_id": r.observation_id,
-                "source_revision": r.source_ref.source_revision
-                if hasattr(r, "source_ref")
-                else r.source_revision,
-            }
-            for r in reads
-        ],
+        "refs": [evidence_ref(r) for r in reads],
     }
-    return proof
+
+
+def _eligible(release, strength, kind):
+    trust, new, _, large = kind
+    # 同样的读取总量，无论由一条还是多条记录证明，均用同一目的地门槛。
+    if release in (ORDINARY_TRANSFER, UNKNOWN_TRANSFER):
+        return large
+    return large or trust == "untrusted" or (strength and (new or trust == "new"))
 
 
 def transfers(rows, release, window):
-    logins = [r for r in rows if r.category == "identity"]
-    reads = [r for r in rows if r.category == "data_access"]
-    if not logins or not reads:
-        return
     aggregate = release == CUMULATIVE_TRANSFER
     span = timedelta(seconds=min(window, release.max_window_seconds))
-
-    def quantity(row):
-        return row.normalized_attributes["quantity"]
-
-    prefix = list(accumulate(map(quantity, reads), initial=0))
-
-    # 异常登录、新设备、普通成功登录分别选证。弱登录和较小的晚到读取不能挤掉强前序。
-    def tier(row):
-        return (
-            2
-            if row.action == "anomalous_login"
-            else int(bool(row.normalized_attributes.get("new_device")))
-        )
-
-    for strength in (2, 1, 0):
-        if strength and release == ORDINARY_TRANSFER:
-            continue
-        starts = [r for r in logins if tier(r) == strength]
-        stronger = [r for r in logins if tier(r) > strength]
-        if not starts:
-            continue
-        consumed = {}
-        seen = set()
-        largest = deque()
-        advanced = 0
-        for upload in rows:
-            if upload.action != "egress":
+    logins = defaultdict(lambda: defaultdict(list))
+    groups = defaultdict(list)
+    for row in rows:
+        attrs = row.normalized_attributes
+        if row.category == "identity":
+            tier = 2 if row.action == "anomalous_login" else int(bool(attrs.get("new_device")))
+            for scope in (task(row), "*"):
+                logins[scope][tier].append(row)
+        if row.category == "data_access":
+            resource = attrs.get("resource_alias")
+            if not aggregate or resource:
+                groups[task(row), resource if aggregate else None, False].append(row)
+            # 旧签发源缺少任务时仍可为强登录保留跨资源共现，不能核成一个资源的总量。
+            if aggregate and not task(row):
+                groups[None, None, True].append(row)
+    if not groups or not logins:
+        return
+    uploads = UploadIndex(rows)
+    best = {}
+    for (read_task, _resource, session_only), reads in groups.items():
+        # 不同资源仅可佐证会话内出现了多种读取。这个分支不计算跨资源总量。
+        if session_only:
+            if len({r.normalized_attributes.get("resource_alias") for r in reads}) < 2:
                 continue
-            end = upload.observed_at
-            start = bisect_left(starts, end - span, key=_clock)
-            if start == len(starts):
-                continue
-            lo = bisect_right(reads, starts[start].observed_at, key=_clock)
-            hi = bisect_left(reads, end, key=_clock)
-            attrs = upload.normalized_attributes
-            kind = (
-                attrs.get("destination_trust"),
-                attrs.get("destination_new"),
-                (attrs.get("upload_bytes") or 0) >= LARGE_UPLOAD,
+            prefix = None
+        else:
+            prefix = list(
+                accumulate((r.normalized_attributes["quantity"] for r in reads), initial=0)
             )
-            if aggregate:
-                # 仅展开达到门槛的独立触发。每个信任与量级档位最多引用每条读取一次。
-                lo = max(
-                    lo,
-                    bisect_left(reads, end - timedelta(seconds=READ_SECONDS), key=_clock),
-                    consumed.get(kind, 0),
-                )
-                if hi <= lo or prefix[hi] - prefix[lo] < BULK_MINIMUM:
+        alternate = -1
+        consumed = {}
+        for hi, read in enumerate(reads, 1):
+            if session_only:
+                if hi > 1 and (
+                    reads[hi - 2].normalized_attributes.get("resource_alias")
+                    != read.normalized_attributes.get("resource_alias")
+                ):
+                    alternate = hi - 2
+                if alternate < 0:
                     continue
-                consumed[kind] = hi
-                proof = _window(reads[max(lo, hi - BULK_MINIMUM) : hi])
-                proof["lower_bound"] = hi - lo > BULK_MINIMUM
-                read = reads[hi - 1]
-                attrs = {**read.normalized_attributes, "read_window": proof}
-                read = (
-                    read.model_copy(update={"normalized_attributes": attrs})
-                    if hasattr(read, "model_copy")
-                    else read._replace(normalized_attributes=attrs)
-                )
-            else:
-                # 单调队列保留窗内最大量。读取移出有效窗口后再由次强证据接续。
-                while advanced < hi:
-                    while largest and quantity(reads[largest[-1]]) < quantity(reads[advanced]):
-                        largest.pop()
-                    largest.append(advanced)
-                    advanced += 1
-                while largest and largest[0] < lo:
-                    largest.popleft()
-                if not largest:
-                    continue
-                lo = largest[0]
-                if (lo, kind) in seen:
-                    continue
-                seen.add((lo, kind))
-                read = reads[lo]
-            # 同一读、传已有更强的可达登录时，普通登录只作背景。不得重开已办案。
-            j = bisect_left(stronger, end - span, key=_clock)
-            if j < len(stronger) and stronger[j].observed_at < reads[lo].observed_at:
+            elif prefix[hi] < BULK_MINIMUM:
                 continue
-            login = starts[bisect_left(starts, reads[lo].observed_at, key=_clock) - 1]
-            path = [login, read, upload]
-            yield path, path
+            for kind, upload, run in uploads.after(read, read_task):
+                scope = read_task or task(upload)
+                end = upload.observed_at
+                if end - read.observed_at > span:
+                    continue
+                for strength in (2, 1, 0):
+                    if not _eligible(release, strength, kind):
+                        continue
+                    if session_only and (not strength or scope or not kind[-1]):
+                        continue
+                    key = (kind, strength, task(upload))
+                    lo = hi - 1
+                    if session_only:
+                        lo = latest = alternate
+                        if lo < consumed.get(key, 0) or end - reads[lo].observed_at > timedelta(
+                            seconds=READ_SECONDS
+                        ):
+                            continue
+                    elif aggregate:
+                        lo = max(
+                            bisect_left(reads, end - timedelta(seconds=READ_SECONDS), key=_clock),
+                            consumed.get(key, 0),
+                            hi - BULK_MINIMUM,
+                        )
+                        if prefix[hi] - prefix[lo] < BULK_MINIMUM:
+                            continue
+                        # 最晚可行首读之前的最近登录。更早的读取只在同一登录之后才计入。
+                        latest = bisect_right(prefix, prefix[hi] - BULK_MINIMUM, lo, hi) - 1
+                    else:
+                        latest = lo
+                    login = None
+                    for login_task in (scope, None) if scope else ("*",):
+                        starts = logins.get(login_task, {}).get(strength, ())
+                        i = bisect_left(starts, reads[latest].observed_at, key=_clock)
+                        if i and (not login or starts[i - 1].observed_at > login.observed_at):
+                            login = starts[i - 1]
+                    if not login or end - login.observed_at > span:
+                        continue
+                    if strength and release == ORDINARY_TRANSFER:
+                        break
+                    if aggregate:
+                        lo = max(lo, bisect_right(reads, login.observed_at, key=_clock))
+                        proof = _window(
+                            [reads[lo], read] if session_only else reads[lo:hi], session_only
+                        )
+                        if session_only and proof["distinct_resources"] < 2:
+                            continue
+                        proof["lower_bound"] = (
+                            not session_only and hi - lo == BULK_MINIMUM and lo > 0
+                        )
+                        point = decorate(read, read_window=proof)
+                        consumed[key] = hi
+                    else:
+                        point = read
+                    # 同一上传只选最强前序，避免碎片数与读取数相乘。
+                    target = (upload.observation_id, kind, scope, session_only)
+                    rank = (
+                        strength,
+                        bool(read_task and task(upload)),
+                        0 if session_only else prefix[hi] - prefix[lo],
+                    )
+                    if target not in best or best[target][0] < rank:
+                        best[target] = rank, login, point, upload, run
+                    break
+    for _, login, read, upload, run in best.values():
+        path = [login, read, expand(uploads.point(upload, run))]
+        yield path, path

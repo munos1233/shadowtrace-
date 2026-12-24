@@ -309,6 +309,22 @@ def _reference(row, ref, boot, p):
     return item, (object_id, identity["stamp"])
 
 
+def referenced_path(anchor, row, path: str) -> bool:
+    """限定在当前告警自己的窗口内，缺身份或未配对的旧路径不能作为对象检索依据。"""
+    boot = normalized_boot_id((anchor.normalized or {}).get("boot_id"))
+    ref = {"connector_id": anchor.connector_id}
+    window = _window(anchor, ref, boot) if boot else None
+    if not window or row.source_object_id not in window["representativeIds"]:
+        return False
+    checked = _reference(row, ref, boot, window)
+    if not checked:
+        return False
+    item, _ = checked
+    return bool(
+        item.object_id and (item.file_path == path or item.paired and item.from_path == path)
+    )
+
+
 def _scope(path):
     for prefix in (
         "/data/app/el2/",

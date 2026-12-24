@@ -6,7 +6,7 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Select, literal_column, or_, select
+from sqlalchemy import Select, func, literal_column, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -14,8 +14,8 @@ from sqlalchemy.orm import aliased
 from app.adapters.ohos_probe.file_scope import TMP_ROOT, file_scope
 from app.adapters.ohos_probe.file_writer import CANDIDATES
 from app.db import models as orm
+from app.services import file_activity_case, incident_work, pending_activity
 from app.services import incident_publication as publication
-from app.services import incident_work, pending_activity
 from app.services import probe_fact_links as links
 from app.services.detection_rule_resolver import ensure_utc
 
@@ -72,42 +72,43 @@ async def assemble_probe_incidents(
     for attempt in range(3):
         try:
             async with session_factory() as session, session.begin():
-                # 观察、替代关系和范围版本取自同一条语句，空命中也保留旧范围。
-                obs, clock = orm.BehaviorObservation, orm.IncidentPublication
-                rows = await session.execute(
-                    select(obs, clock.revision, _replaced())
-                    .outerjoin(
-                        clock,
-                        (clock.family == "probe")
-                        & (clock.source_tenant_id == obs.source_tenant_id)
-                        & (clock.scope_key == obs.connector_id),
-                    )
-                    .where(_fact_type())
-                )
-                expected, facts, retired, inputs = {}, [], set(), set()
-                for row, version, replaced in rows:
+                expected = await publication.snapshot(session, "probe")
+                existing = orm.ProbeIncident
+                for tenant, device in await session.execute(
+                    select(existing.source_tenant_id, existing.device_id).distinct()
+                ):
+                    expected.setdefault((tenant, device), 0)
+                obs = orm.BehaviorObservation
+                rows = await session.execute(select(obs, _replaced()).where(_fact_type()))
+                facts, retired, inputs = [], set(), set()
+                for row, replaced in rows:
                     scope = row.source_tenant_id, row.connector_id
-                    expected[scope] = version or 0
+                    expected.setdefault(scope, 0)
                     if replaced:
                         retired.add((*scope, row.observation_id))
                     else:
                         inputs.add(row.observation_id)
                         if (fact := _fact(row)) is not None:
                             facts.append(fact)
+                unknown = set()
                 created, updated = await _apply_cases(
                     session,
-                    _cases(facts, retired=retired, full=True),
+                    _cases(facts, retired=retired, full=True, unknown=unknown),
                     expected=expected,
                     scopes=set(expected),
                     inputs=inputs,
                     retired=retired,
+                    complete_scopes=set(expected),
+                    unknown=unknown,
                 )
-                pending = await _insert_pending(session, _pending(facts))
+                pending = await sync_pending(session, facts, unknown)
+                file_activity = await file_activity_case.rebuild(session)
                 return {
                     "created": created,
                     "updated": updated,
                     "pending": pending,
                     "incidents": created + updated,
+                    "file_activity": file_activity,
                 }
         except publication.StaleSnapshot:
             if attempt == 2:
@@ -243,14 +244,24 @@ def _trusted(fact: dict[str, Any]) -> tuple[str, int, int, int, str] | None:
     return boot, int(pid), int(ticks), int(generation), str(fact.get("observer") or "")
 
 
-def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dict[str, Any]]:
+def _cases(
+    facts: list[dict[str, Any]],
+    *,
+    retired=None,
+    full=False,
+    unknown=None,
+    deferred=None,
+    rebuild=(),
+) -> list[dict[str, Any]]:
+    # 失败的写操作仍留在原始观察中，不参与选写者，也不作为覆盖、改名、删除的证明。
+    facts = [fact for fact in facts if not links.failed_attempt(fact)]
     conflicts = set()
     paths = {}
     for item in facts:
         if item["kind"] in ("write", "rename", "attribute", "remove"):
             paths.setdefault(links.path_key(item), []).append(item)
     for rows in paths.values():
-        rows.sort(key=lambda x: x["observed_at"])
+        rows.sort(key=lambda x: (x["observed_at"], x["observation_id"]))
     grouped: dict[tuple, list[dict[str, Any]]] = {}
     for fact in facts:
         if fact["kind"] != "exec":
@@ -334,8 +345,17 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
         if execution is None:
             for candidate in execs:
                 chain = links.object_chain(
-                    candidate, peers.get(links.key(candidate), []), paths, conflicts
+                    candidate,
+                    peers.get(links.key(candidate), []),
+                    paths,
+                    conflicts,
+                    unknown=unknown,
+                    deferred=None if candidate["observation_id"] in rebuild else deferred,
                 )
+                if deferred is not None and candidate["observation_id"] in deferred:
+                    # 同一稳定键有多个候选，前一个尚未判定时不能发布后一个。
+                    deferred.update(e["observation_id"] for e in execs)
+                    break
                 if chain:
                     write, moves = chain
                     if (
@@ -539,6 +559,9 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
                 "last_seen": max(times),
             }
         )
+    if unknown is not None:
+        unknown.difference_update(oid for case in cases for oid in case["observation_ids"])
+        unknown.difference_update(oid for _, _, oid in conflicts)
     if retired is not None and conflicts:
         # 只撤回被明确替换证据否定且未被其他有效链支撑的执行。
         retained = {
@@ -550,13 +573,40 @@ def _cases(facts: list[dict[str, Any]], *, retired=None, full=False) -> list[dic
     return cases
 
 
-def _pending(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def sync_pending(session, facts, unknown):
+    # 已补齐的对象证明从待核索引移除，不能影响同组其他执行。
+    ids = sorted(
+        f["observation_id"]
+        for f in facts
+        if f["kind"] == "exec" and f["observation_id"] not in unknown
+    )
+    note = orm.ProbePendingCorrelation
+    for start in range(0, len(ids), 512):
+        block = ids[start : start + 512]
+        rows = await session.scalars(
+            select(note)
+            .where(note.reason == "object_unknown", note.observation_ids.op("?|")(array(block)))
+            .with_for_update()
+        )
+        for row in rows:
+            kept = sorted(set(row.observation_ids) - set(block))
+            if kept:
+                row.observation_ids = kept
+            else:
+                await session.delete(row)
+    await session.flush()
+    return await _insert_pending(session, _pending(facts, unknown))
+
+
+def _pending(facts: list[dict[str, Any]], unknown=()) -> list[dict[str, Any]]:
     notes = []
     for fact in facts:
         if fact["kind"] not in {"write", "exec"}:
             continue
         if fact["kind"] == "exec" and fact.get("denial"):
             reason = fact["denial"]
+        elif fact["observation_id"] in unknown:
+            reason = "object_unknown"
         elif fact["subject_observation"] in CANDIDATES:
             reason = fact["subject_observation"]
         elif fact["timing"] == "live_lookup":
@@ -630,6 +680,7 @@ async def _withdraw(
     session: AsyncSession,
     retired: set[tuple[str, str, str]],
     versions: publication.Versions,
+    deferred=(),
 ) -> None:
     # 只撤回有明确替代关系的旧证据，不按本次命中集合的补集清理其他案件。
     if not retired:
@@ -670,7 +721,9 @@ async def _withdraw(
             ):
                 continue
             if table is orm.ProbeIncident:
-                publication.archive(session, row, versions[scope], "withdrawn")
+                if row.recheck_pending and any(oid in deferred for oid in row.observation_ids):
+                    continue
+                publication.archive(session, row, row.publication_version + 1, "withdrawn")
             else:
                 kept = [
                     key
@@ -692,18 +745,26 @@ async def _apply_cases(
     scopes: set[publication.Scope],
     expected: publication.Versions,
     inputs: set[str] | None = None,
+    complete_scopes: set[publication.Scope] | None = None,
+    executions=(),
+    unknown=(),
+    deferred=(),
 ) -> tuple[int, int]:
     """发布前按设备校验版本，离线重建额外复核输入。"""
     versions = await publication.reserve(session, "probe", scopes, expected=expected)
     if inputs is not None:
-        latest = await session.scalars(
-            fact_query().with_only_columns(orm.BehaviorObservation.observation_id)
+        obs = orm.BehaviorObservation
+        latest = await _select_in_chunks(
+            session,
+            lambda chunk: (
+                fact_query()
+                .with_only_columns(obs.observation_id)
+                .where(tuple_(obs.source_tenant_id, obs.connector_id).in_(chunk))
+            ),
+            sorted(scopes),
         )
         if set(latest) != inputs:
             raise publication.StaleSnapshot()
-    if not cases:
-        await _withdraw(session, retired, versions)
-        return 0, 0
     keys = [case["identity_key"] for case in cases]
     keys.extend(_legacy_identity(case) for case in cases if not case.get("observer"))
     existing = {
@@ -725,8 +786,20 @@ async def _apply_cases(
     candidate_ids = await _candidate_index(session, tenants, observation_ids)
     created = 0
     updated = 0
+    # 设备时钟仅做并发仲裁。新案从自身历史继续，其他执行不占用本案版本。
+    record = orm.IncidentRevision
+    previous = {}
+    fresh = sorted({c["incident_id"] for c in cases if c["identity_key"] not in existing})
+    for start in range(0, len(fresh), 1024):
+        for cid, last in await session.execute(
+            select(record.incident_id, func.max(record.retired_by))
+            .where(record.family == "probe", record.incident_id.in_(fresh[start : start + 1024]))
+            .group_by(record.incident_id)
+        ):
+            previous[cid] = last
     for case in cases:
-        revision = versions[case["tenant"], case["device"]]
+        if (case["tenant"], case["device"]) not in versions:
+            raise publication.StaleSnapshot()
         row = existing.get(case["identity_key"])
         if row is None and not case.get("observer"):
             row = existing.pop(_legacy_identity(case), None)
@@ -746,7 +819,7 @@ async def _apply_cases(
         )
         if row is None:
             current = orm.ProbeIncident(
-                publication_version=revision,
+                publication_version=previous.get(case["incident_id"], 0) + 1,
                 incident_id=case["incident_id"],
                 source_tenant_id=case["tenant"],
                 device_id=case["device"],
@@ -771,6 +844,7 @@ async def _apply_cases(
             session.add(current)
             created += 1
             continue
+        row.recheck_pending = False
         unchanged = (
             row.identity_key == case["identity_key"]
             and row.title == case["title"]
@@ -787,6 +861,7 @@ async def _apply_cases(
         if unchanged:
             updated += 1
             continue
+        revision = row.publication_version + 1
         publication.archive(session, row, revision, "replaced")
         await incident_work.handoff(
             session, row, previous=True, observation_ids=case["observation_ids"]
@@ -807,7 +882,47 @@ async def _apply_cases(
         updated += 1
     if created or updated:
         await session.flush()
-    await _withdraw(session, retired, versions)
+    # 局部对账只检查已完整展开的执行引用。旁支及同设备的其他进程没有撤案权限。
+    live = {c["identity_key"] for c in cases}
+    case_table = orm.ProbeIncident
+    if complete_scopes:
+        if inputs is None or complete_scopes != scopes:
+            raise publication.StaleSnapshot()
+        candidates = await _select_in_chunks(
+            session,
+            lambda chunk: (
+                select(case_table)
+                .where(tuple_(case_table.source_tenant_id, case_table.device_id).in_(chunk))
+                .with_for_update()
+            ),
+            sorted(complete_scopes),
+        )
+    else:
+        candidates = await _select_in_chunks(
+            session,
+            lambda chunk: (
+                select(case_table)
+                .where(case_table.observation_ids.op("?|")(array(chunk)))
+                .with_for_update()
+            ),
+            sorted(executions),
+        )
+    for row in set(candidates):
+        scope = row.source_tenant_id, row.device_id
+        if scope not in versions or row.identity_key in live:
+            continue
+        if any(oid in deferred for oid in row.observation_ids):
+            row.recheck_pending = True
+            continue
+        reason = "unsupported"
+        if any((*scope, oid) in retired for oid in row.observation_ids):
+            reason = "withdrawn"
+        elif any(oid in unknown for oid in row.observation_ids):
+            reason = "object_unknown"
+        publication.archive(session, row, row.publication_version + 1, reason)
+        await session.delete(row)
+    await session.flush()
+    await _withdraw(session, retired, versions, deferred)
     return created, updated
 
 

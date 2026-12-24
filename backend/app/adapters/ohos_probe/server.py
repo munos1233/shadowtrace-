@@ -166,6 +166,7 @@ class DeviceSessionRecord:
     connected: bool = False
     last_seen_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     os_version: str = ""
+    probe_build_version: str = ""
     kernel_version: str = ""
     uptime_sec: int = 0
     ioc_version: str = ""
@@ -213,6 +214,7 @@ class DeviceSessionRecord:
             "connected": self.connected,
             "last_seen_at": self.last_seen_at.isoformat(),
             "os_version": self.os_version,
+            "probe_build_version": self.probe_build_version,
             "kernel_version": self.kernel_version,
             "uptime_sec": self.uptime_sec,
             "ioc_version": self.ioc_version,
@@ -898,7 +900,13 @@ class OhosProbeSessionManager:
                     session.retired_instances.append((session.boot_id, retired))
                     del session.retired_instances[:-_RETIRED_INSTANCES]
             session.heartbeat_received_at = now
-            session.os_version = str(msg.get("osVersion") or session.os_version or "")
+            # 心跳为当前启动实例的权威自报，补传的历史事件不能覆盖它。
+            for source, target in (("osVersion", "os_version"), ("probeBuildVersion", "probe_build_version")):
+                value = msg.get(source)
+                if isinstance(value, str) and 0 < len(value.strip()) <= 128 and value.isprintable():
+                    setattr(session, target, value.strip())
+                elif not same_instance:
+                    setattr(session, target, "")
             session.kernel_version = str(msg.get("kernelVersion") or session.kernel_version or "")
             uptime_val = msg.get("uptimeSec")
             if type(uptime_val) is int and 0 <= uptime_val < 2**63:
@@ -1108,10 +1116,12 @@ class OhosProbeSessionManager:
             if session is not None:
                 session.last_seen_at = datetime.now(UTC)
                 os_v = msg.get("osVersion")
-                if isinstance(os_v, str) and os_v:
+                if (not session.os_version and not session.heartbeat_received_at
+                    and isinstance(os_v, str) and 0 < len(os_v) <= 128 and os_v.isprintable()):
                     session.os_version = os_v
                 kv = msg.get("kernelVersion")
-                if isinstance(kv, str) and kv:
+                if (not session.kernel_version and not session.heartbeat_received_at
+                    and isinstance(kv, str) and 0 < len(kv) <= 128 and kv.isprintable()):
                     session.kernel_version = kv
 
             # 先看幂等键，落库成功之后才记住。入库失败可以再收一次。
@@ -1751,6 +1761,7 @@ class OhosProbeSessionManager:
                 connected=False,
                 last_seen_at=last_seen,
                 os_version=str(item.get("os_version") or ""),
+                probe_build_version=str(item.get("probe_build_version") or ""),
                 kernel_version=str(item.get("kernel_version") or ""),
                 uptime_sec=int(item.get("uptime_sec") or 0),
                 ioc_version=str(item.get("ioc_version") or ""),
@@ -2193,7 +2204,11 @@ def runtime_state_path() -> str:
     configured = (os.environ.get("OHOS_PROBE_STATE_PATH") or "").strip()
     if configured:
         return configured
-    return str(Path(__file__).resolve().parents[4] / "data" / "ohos_probe_state.json")
+    # 镜像平铺于 /app/app，源码位于 soc/backend/app。镜像使用 Compose 同一持久化目录。
+    backend = Path(__file__).resolve().parents[3]
+    if backend == Path("/app"):
+        return str(backend / "data" / "probe-state" / "sessions.json")
+    return str(backend.parent / "data" / "ohos_probe_state.json")
 
 
 _DEFAULT_SESSION_MANAGER = OhosProbeSessionManager(state_path=runtime_state_path())

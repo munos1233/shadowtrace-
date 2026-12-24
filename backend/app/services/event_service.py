@@ -1308,18 +1308,35 @@ class EventService:
             raise KeyError(f"security_event not found: {event_id}")
 
         previous_score = int(row.risk_score or 0)
-        row.risk_score = risk_score
-        row.severity = severity.value if isinstance(severity, Severity) else str(severity)
-        row.confidence = confidence
+        next_severity = severity.value if isinstance(severity, Severity) else str(severity)
+        current_snapshot = (
+            dict(row.event_context_snapshot)
+            if isinstance(row.event_context_snapshot, dict)
+            else None
+        )
+        next_snapshot = current_snapshot
         if isinstance(risk_assessment, dict) and risk_assessment:
-            row.event_context_snapshot = merge_risk_assessment_into_snapshot(
-                (
-                    dict(row.event_context_snapshot)
-                    if isinstance(row.event_context_snapshot, dict)
-                    else None
-                ),
-                risk_assessment,
+            next_snapshot = merge_risk_assessment_into_snapshot(
+                current_snapshot, risk_assessment
             )
+        # 同一份风险结论是幂等刷新。它不能推进事件证据版本，否则会把调查状态
+        # 重置为新版本并掩盖未完成的处置义务。
+        unchanged = (
+            row.risk_score == risk_score
+            and str(row.severity or "") == next_severity
+            and row.confidence == confidence
+            and row.event_context_snapshot == next_snapshot
+        )
+        if unchanged:
+            return (
+                previous_score,
+                _security_event_from_row(row),
+                event_summary_from_security_event(row),
+            )
+        row.risk_score = risk_score
+        row.severity = next_severity
+        row.confidence = confidence
+        row.event_context_snapshot = next_snapshot
         row.row_version = int(row.row_version or 1) + 1
         reason_codes = []
         if isinstance(risk_assessment, dict):

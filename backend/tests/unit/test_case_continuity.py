@@ -61,7 +61,12 @@ async def test_legacy_continuity_background_and_correction(audit_db, tmp_path, m
 
     async def work(row, op):
         return await incidents.update_work(
-            cid, incident_work.Decision(**decision(row, op)), principal, audit_db
+            cid,
+            incident_work.Decision(
+                **decision(row, op), outcome="risk_accepted" if op == "review" else None
+            ),
+            principal,
+            audit_db,
         )
 
     for op in ("claim", "review", "resolve"):
@@ -141,6 +146,100 @@ async def test_legacy_continuity_background_and_correction(audit_db, tmp_path, m
     assert not page.export_rows and not page.queue_order and page.cross_domain_total == 0
 
 
+async def test_dual_board_search_assessment_export(timeline_db, harness):
+    send, api, _ = harness
+    path = "/data/local/tmp/soccheck23_YGmzFajn/sample/part24.bin"
+    for device in ("board", "other"):
+        msg = _canary()
+        msg["deviceId"] = device
+        msg["payload"]["filePath"] = path
+        await send(msg)
+    await endpoint._drain(timeline_db)
+    cli, grant = api()
+    async with cli:
+        grant(["board", "other"])
+
+        async def page(expected, **where):
+            res = await cli.get("incidents", params=dict(priority=True, export_page=True, **where))
+            data = res.raise_for_status().json()
+            assert data["alert_total"] == expected
+            assert data["queue_order"] == [i["incident_id"] for i in data["export_rows"]]
+            assert len(data["queue_order"]) == min(expected, where.get("page_size", 50))
+            return data
+
+        rule = "ransomware_canary"
+        default = (await cli.get("incidents", params={"asset": path})).raise_for_status().json()
+        assert default["alert_total"] == 2
+        await page(2, asset=path)
+        await page(2, rule=rule)
+        await page(0, asset=path, rule="wrong")
+        await page(0, asset=path + "%")
+        await page(0, asset=path, account="100")
+        both = dict(asset=path, rule=rule)
+        one = await page(2, **both, page_size=1)
+        two = await page(2, **both, page_size=1, queue_snapshot=one["queue_snapshot"], page=2)
+        assert one["queue_order"] != two["queue_order"]
+        for row in [*one["export_rows"], *two["export_rows"]]:
+            assert row["priority_score"] == 95 and row["priority_level"] == "critical"
+            assert row["detection_severity"] == "critical" and row["assessment_score"] is None
+            assert "risk_score" not in row and path not in json.dumps(row)
+        item = (await page(1, **both, device="board"))["alerts"][0]
+        eid = item["event_id"]
+        detail = (await cli.get("events/" + eid)).raise_for_status().json()
+        assert detail["assessment_score"] is None and detail["assessment_confidence"] is None
+        listing = (await cli.get("events")).raise_for_status().json()["items"]
+        assert next(row for row in listing if row["event_id"] == eid)["assessment_score"] is None
+        grant(["board"])
+        assert (
+            await cli.get(
+                "incidents",
+                params=dict(
+                    priority=True,
+                    export_page=True,
+                    page_size=1,
+                    page=2,
+                    queue_snapshot=one["queue_snapshot"],
+                    **both,
+                ),
+            )
+        ).status_code == 409
+        await page(0, **both, device="other")
+        async with timeline_db() as db, db.begin():
+            event = await db.get(m.SecurityEvent, eid)
+            event.event_context_snapshot = {"risk_assessment": {"risk_score": 0, "confidence": 0.0}}
+        scored = await page(1, **both)
+        assert (
+            scored["alerts"][0]["assessment_score"]
+            == scored["export_rows"][0]["assessment_score"]
+            == 0
+        )
+        detail = (await cli.get("events/" + eid)).raise_for_status().json()
+        assert detail["assessment_score"] == detail["assessment_confidence"] == 0
+        listing = (await cli.get("events")).raise_for_status().json()["items"]
+        assert next(row for row in listing if row["event_id"] == eid)["assessment_score"] == 0
+        async with timeline_db() as db, db.begin():
+            event = await db.get(m.SecurityEvent, eid)
+            event.severity = "high"
+            event.risk_score, event.confidence = 80, 0.75
+            event.event_context_snapshot = {
+                "risk_assessment": {"risk_score": 80, "confidence": 0.75}
+            }
+        assessed = (await page(1, **both))["export_rows"][0]
+        assert assessed["priority_score"] == 75 and assessed["assessment_score"] == 80
+        assert assessed["detection_severity"] == "critical"
+        assert assessed["device_id"] == "board" and assessed["event_id"] == eid
+        detail = (await cli.get("events/" + eid)).raise_for_status().json()
+        assert (
+            detail["detection_severity"] == "critical" and detail["assessment_confidence"] == 0.75
+        )
+        async with timeline_db() as db, db.begin():
+            source = await db.scalar(
+                select(m.SourceObject).where(m.SourceObject.connector_id == "board")
+            )
+            source.normalized = dict(source.normalized, withdrawn=True)
+        await page(0, **both)
+
+
 async def test_urgent_replay_scope_snapshot_and_export(timeline_db, harness):
     send, api, _ = harness
     for msg in (_canary(), _exec("important", severity="CRITICAL")):
@@ -176,7 +275,7 @@ async def test_urgent_replay_scope_snapshot_and_export(timeline_db, harness):
         claim = decision(second["alerts"][0], "claim")
         statuses = await asyncio.gather(*(cli.post(action, json=claim) for _ in range(2)))
         assert sorted(r.status_code for r in statuses) == [200, 409]
-        # 事件自身版本推进不能抹掉负责人或让已打开的页面继续复核。
+        # 普通行更新保留领取状态。实际证据更正才使旧页面失效。
         async with timeline_db() as db, db.begin():
             await db.execute(
                 update(m.SecurityEvent)
@@ -186,8 +285,22 @@ async def test_urgent_replay_scope_snapshot_and_export(timeline_db, harness):
         mine = (await cli.get("incidents?priority=true&investigator=analyst3")).json()
         assert (
             mine["queue_order"] == second["queue_order"]
-            and mine["alerts"][0]["work"]["state"] == "reopened"
+            and mine["alerts"][0]["work"]["state"] == "investigating"
         )
+        active = mine["alerts"][0]
+        assert active["publication_version"] == other["publication_version"]
+        async with timeline_db() as db, db.begin():
+            await db.execute(
+                update(m.SecurityEvent)
+                .where(m.SecurityEvent.event_id == other["event_id"])
+                .values(raw_alert_snapshot={"corrected": True})
+            )
+        changed = (await cli.get("incidents?priority=true&investigator=analyst3")).json()["alerts"][
+            0
+        ]
+        assert changed["work"]["state"] == "reopened"
+        assert changed["publication_version"] > active["publication_version"]
+        assert (await cli.post(action, json=decision(active, "review"))).status_code == 409
         assert (await cli.post(action, json=claim)).status_code == 409
         allow("ohos", "analyst3", ["board", "other"], ["other"])
         assert (await cli.get(next_page)).status_code == 409
@@ -204,7 +317,7 @@ async def test_urgent_replay_scope_snapshot_and_export(timeline_db, harness):
 async def test_single_event_promoted_without_reassignment(timeline_db, harness, monkeypatch):
     send, api, _ = harness
     write, execute, connect = endpoint._messages("promoted", 170)
-    execute["detection"] = {"severity": "CRITICAL"}
+    execute["detection"] = {"severity": "CRITICAL", "ruleId": "promotion_rule"}
     monkeypatch.setenv("OHOS_PROBE_TOKEN", "queue-fixture")
     monkeypatch.setenv("OHOS_PROBE_DEVICES", json.dumps({"board": "board-fixture"}))
 
@@ -217,6 +330,7 @@ async def test_single_event_promoted_without_reassignment(timeline_db, harness, 
     allow("ohos", "analyst3", ["board"], ["board"])
     async with cli:
         path = "incidents?priority=true&export_page=true"
+        path += "&rule=promotion_rule"
         alert = (await cli.get(path)).raise_for_status().json()["alerts"][0]
         action = "incidents/" + alert["incident_id"] + "/work"
         assert (await cli.post(action, json=decision(alert, "claim"))).status_code == 200

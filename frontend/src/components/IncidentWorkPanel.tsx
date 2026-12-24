@@ -4,7 +4,7 @@ import { statusText, updateIncidentWork, workHistory, type WorkEntry, type WorkO
 
 const actionText: Record<Operation, string> = {
   claim: "领取调查", release: "退回队列", review: "记录复核", escalate: "升级调查",
-  resolve: "确认办结", reopen: "重新打开",
+  resolve: "确认办结", reopen: "重新打开", waive: "确认豁免处置要求",
 };
 
 export function EventReferences({ ids }: { ids?: string[] }) {
@@ -58,6 +58,8 @@ export function WorkHistory({ id, version, initial }: { id: string; version: num
         {entry.operation === "escalate" && ` → ${info?.assignee ?? "升级队列"}`}
         {info?.outcome && outcomes[info.outcome] && ` · ${outcomes[info.outcome]}`}
         {info?.reviewer && ` · 原复核人 ${info.reviewer}`} · {entry.reason}
+        {info?.waived && ` · 豁免命令 ${info.waived.command_id} · 依据 ${info.evidence_ref}`}
+        {info?.replaces && ` · 替换原命令 ${info.replaces.command_id}`}
         {proof && <div>
           记录时 · {proof.device_id} · {proof.operations.join(" / ")} · 命令 {proof.command_id}
           {" · "}审批 {proof.approval_id} 第 {proof.approval_cycle} 轮 · 执行 {proof.execution}
@@ -81,11 +83,14 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
   const [assignee, setAssignee] = useState("");
   const [outcome, setOutcome] = useState<WorkOutcome>();
   const [command, setCommand] = useState("");
+  const [waiver, setWaiver] = useState<string>();
+  const [evidence, setEvidence] = useState<string>();
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const { message } = App.useApp();
   if (!task || !version) return null;
   const operations: Operation[] = [];
+  const waivable = task.pending_commands?.filter(c => c.can_waive) ?? [];
   if (task.can_work) {
     if (task.state === "resolved") operations.push("reopen");
     else {
@@ -93,6 +98,7 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
       if (task.state === "reviewed" && (task.independent_review ? !task.mine : task.mine)) operations.push("resolve");
       if (task.mine) operations.push("review", "release");
       if (task.state !== "escalated") operations.push("escalate");
+      if (waivable.length) operations.push("waive");
     }
   }
   const submit = async (operation: Operation) => {
@@ -103,6 +109,7 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
         operation, reason: reason.trim(),
         ...(operation === "escalate" && assignee.trim() ? { assignee: assignee.trim() } : {}),
         ...(operation === "review" ? { outcome, command_id: command.trim() || undefined } : {}),
+        ...(operation === "waive" ? { command_id: waiver, evidence_ref: evidence } : {}),
       });
       message.success("调查记录已更新");
     } catch {
@@ -118,12 +125,21 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
     </Typography.Paragraph>
     {operations.length > 0 && <Space direction="vertical" style={{ width: "100%" }}>
       {task.independent_review && <Typography.Text>此案需由其他获授权的调查人办结</Typography.Text>}
-      {task.history?.[0]?.details?.response_required && <Tag color="orange">要求处置 · 办结时重新校验执行和持续效果</Tag>}
+      {task.response_required && <Tag color="orange">要求处置 · 办结时重新校验执行和持续效果</Tag>}
+      {task.pending_commands?.map(c => <div key={c.command_id}>待核命令 {c.command_id} · {c.operations.join(" / ")}</div>)}
+      {waivable.length > 0 && <Space wrap>
+        <Select style={{ width: 240 }} placeholder="选择要豁免的命令" value={waiver} onChange={setWaiver}
+          options={waivable.map(c => ({ value: c.command_id }))} />
+        <Select style={{ width: 240 }} placeholder="选择本版变更依据" value={evidence} onChange={setEvidence}
+          options={task.evidence_refs?.map(value => ({ value }))} />
+        <Typography.Text>豁免后需重新复核，不会撤销设备动作。</Typography.Text>
+      </Space>}
       {operations.includes("escalate") && <Input placeholder="升级接手人，留空转升级队列" value={assignee}
         maxLength={256} onChange={e => setAssignee(e.target.value)} />}
       {operations.includes("review") && <Space wrap>
         <Select placeholder="选择复核结论" style={{ width: 170 }} value={outcome} onChange={setOutcome}
-          options={Object.entries(outcomes).map(([value, label]) => ({ value, label }))} />
+          options={Object.entries(outcomes).map(([value, label]) => ({ value, label,
+            disabled: task.response_required && value !== "response_required" }))} />
         <Input placeholder={outcome === "response_required" ? "必填 · 对应处置命令 ID" : "关联命令 ID（可选）"}
           value={command} maxLength={256} onChange={e => setCommand(e.target.value)} />
       </Space>}
@@ -132,6 +148,8 @@ export default function IncidentWorkPanel({ id, version, task, reload }: {
       <Space wrap>
         {operations.map((op, i) => <Button key={op} type={i === 0 ? "primary" : "default"}
           disabled={busy || (op !== "claim" && (reason.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 4)
+            || (op === "waive" && (!waivable.some(c => c.command_id === waiver) || !evidence || !task.evidence_refs?.includes(evidence)))
+            || (op === "review" && task.response_required && outcome !== "response_required")
             || (op === "review" && (!outcome || (outcome === "response_required" && !command.trim())))}
           onClick={() => void submit(op)}>{actionText[op]}</Button>)}
       </Space>

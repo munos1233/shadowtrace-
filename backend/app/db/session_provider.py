@@ -137,13 +137,13 @@ def _dispose_provider_sync(provider: SessionProvider) -> None:
         )
 
 
-def get_session_provider(*, pool: PoolPolicy = "pooled") -> SessionProvider:
+def get_session_provider(*, pool: PoolPolicy | None = None) -> SessionProvider:
     """Return the process-local provider, creating a pooled one on first use."""
     global _provider
     if _provider is None:
         settings = get_settings()
-        _provider = SessionProvider(settings.database_url, pool=pool)
-    elif _provider.pool_policy != pool:
+        _provider = SessionProvider(settings.database_url, pool=pool or "pooled")
+    elif pool is not None and _provider.pool_policy != pool:
         logger.warning(
             "get_session_provider(pool=%r) ignored: provider already initialized "
             "with pool=%r; use init_worker_session_provider() for Celery workers",

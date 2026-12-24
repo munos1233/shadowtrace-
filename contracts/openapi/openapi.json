@@ -104,6 +104,79 @@
         }
       }
     },
+    "/api/v1/ops/correlation/weak/{note_id}": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Weak References",
+        "operationId": "weak_references_api_v1_ops_correlation_weak__note_id__get",
+        "parameters": [
+          {
+            "name": "note_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Note Id"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Weak References Api V1 Ops Correlation Weak  Note Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ops/health": {
       "get": {
         "tags": [
@@ -2092,7 +2165,7 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "default": false,
+              "default": true,
               "title": "Priority"
             }
           },
@@ -2151,6 +2224,175 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/IncidentListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/incidents/file-activity": {
+      "get": {
+        "summary": "List File Activity",
+        "description": "按设备、启动实例和目录查看文件活动案件，写者未知仍可见。",
+        "operationId": "list_file_activity_api_v1_incidents_file_activity_get",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Device"
+            }
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Directory"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Until"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 50,
+              "title": "Page Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List File Activity Api V1 Incidents File Activity Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/incidents/file-activity/{activity_id}": {
+      "get": {
+        "summary": "Get File Activity",
+        "operationId": "get_file_activity_api_v1_incidents_file_activity__activity_id__get",
+        "parameters": [
+          {
+            "name": "activity_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Activity Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get File Activity Api V1 Incidents File Activity  Activity Id  Get"
                 }
               }
             }
@@ -4320,6 +4562,51 @@
         }
       }
     },
+    "/api/v1/connectors/{device_id}/audit-health": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Probe Audit Health",
+        "description": "按授权范围显示账号、业务和上传审计源的最近成功与缺口。",
+        "operationId": "probe_audit_health_api_v1_connectors__device_id__audit_health_get",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Device Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Probe Audit Health Api V1 Connectors  Device Id  Audit Health Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/connectors/{device_id}/net-snapshot": {
       "get": {
         "tags": [
@@ -4347,6 +4634,48 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Probe Net Snapshot Api V1 Connectors  Device Id  Net Snapshot Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/connectors/{device_id}/last-command": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Last Command History",
+        "operationId": "last_command_history_api_v1_connectors__device_id__last_command_get",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Device Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandHistory"
                 }
               }
             }
@@ -7312,6 +7641,108 @@
         ],
         "title": "CollectionStatus"
       },
+      "CommandHistory": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "const": "heartbeat",
+            "title": "Source"
+          },
+          "reported_status": {
+            "type": "string",
+            "enum": [
+              "none",
+              "succeeded",
+              "failed",
+              "unknown"
+            ],
+            "title": "Reported Status"
+          },
+          "reported_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reported At Ms"
+          },
+          "archived": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived"
+          },
+          "execution_result": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "succeeded",
+              "failed",
+              "partial"
+            ],
+            "title": "Execution Result"
+          },
+          "executed_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executed At Ms"
+          },
+          "review_status": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "effective",
+              "stale",
+              "unverified",
+              "superseded",
+              "not_applicable"
+            ],
+            "title": "Review Status"
+          },
+          "checked_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At Ms"
+          },
+          "conflict": {
+            "type": "boolean",
+            "title": "Conflict"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "reported_status",
+          "reported_at_ms",
+          "archived",
+          "execution_result",
+          "executed_at_ms",
+          "review_status",
+          "checked_at_ms",
+          "conflict"
+        ],
+        "title": "CommandHistory"
+      },
       "ConfirmModelReview": {
         "properties": {
           "confirm": {
@@ -7435,6 +7866,17 @@
             ],
             "title": "Last Command Status"
           },
+          "last_command_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Command At Ms"
+          },
           "uptime_sec": {
             "anyOf": [
               {
@@ -7445,6 +7887,28 @@
               }
             ],
             "title": "Uptime Sec"
+          },
+          "os_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Os Version"
+          },
+          "probe_build_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probe Build Version"
           },
           "health_reasons": {
             "items": {
@@ -7540,7 +8004,8 @@
               "escalate",
               "review",
               "resolve",
-              "reopen"
+              "reopen",
+              "waive"
             ],
             "title": "Operation"
           },
@@ -7578,6 +8043,19 @@
               }
             ],
             "title": "Outcome"
+          },
+          "evidence_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Ref"
           },
           "command_id": {
             "anyOf": [
@@ -9109,6 +9587,39 @@
       },
       "EventDetailResponse": {
         "properties": {
+          "detection_severity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detection Severity"
+          },
+          "assessment_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assessment Score"
+          },
+          "assessment_confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assessment Confidence"
+          },
           "probe_grade": {
             "anyOf": [
               {
@@ -9426,7 +9937,35 @@
         ],
         "title": "EventFinalVerdictResponse"
       },
-      "EventListItem": {
+      "EventListResponse": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "page": {
+            "type": "integer",
+            "title": "Page",
+            "default": 1
+          },
+          "page_size": {
+            "type": "integer",
+            "title": "Page Size",
+            "default": 20
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EventListView"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "title": "EventListResponse"
+      },
+      "EventListView": {
         "properties": {
           "event_id": {
             "type": "string",
@@ -9535,6 +10074,17 @@
             },
             "type": "array",
             "title": "Verdict Reason Codes"
+          },
+          "assessment_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assessment Score"
           }
         },
         "additionalProperties": false,
@@ -9550,36 +10100,7 @@
           "writeback_required",
           "writeback_readiness"
         ],
-        "title": "EventListItem",
-        "description": "Redacted list-view projection of a :class:`SecurityEvent` (ISSUE-004).\n\nLives alongside ``SecurityEvent`` (not in the API schemas module) so that\n``EventContext.event`` (ISSUE-094 §2) can be typed as ``EventSummary``\nwithout the models layer depending on the API layer."
-      },
-      "EventListResponse": {
-        "properties": {
-          "total": {
-            "type": "integer",
-            "title": "Total",
-            "default": 0
-          },
-          "page": {
-            "type": "integer",
-            "title": "Page",
-            "default": 1
-          },
-          "page_size": {
-            "type": "integer",
-            "title": "Page Size",
-            "default": 20
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/EventListItem"
-            },
-            "type": "array",
-            "title": "Items"
-          }
-        },
-        "type": "object",
-        "title": "EventListResponse"
+        "title": "EventListView"
       },
       "EventStatus": {
         "type": "string",
@@ -11126,6 +11647,19 @@
           "cross_domain_total": {
             "type": "integer",
             "title": "Cross Domain Total",
+            "default": 0
+          },
+          "file_activity": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "File Activity"
+          },
+          "file_activity_total": {
+            "type": "integer",
+            "title": "File Activity Total",
             "default": 0
           },
           "page": {

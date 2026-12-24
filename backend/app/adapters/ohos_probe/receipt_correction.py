@@ -88,12 +88,23 @@ async def recheck_work(db, box, *, conflict: bool, apply: bool) -> int:
     stmt = select(log).where(
         log.source_tenant_id == tenant,
         log.state == "resolved",
-        log.details.op("#>>", return_type=String())(literal_column("'{response,command_id}'"))
-        == box.probe_command_id,
+        (
+            log.details.op("#>>", return_type=String())(literal_column("'{response,command_id}'"))
+            == box.probe_command_id
+        )
+        | log.details.contains({"verified_responses": [{"command_id": box.probe_command_id}]}),
         ~select(newer.revision)
         .where(
             newer.source_tenant_id == log.source_tenant_id,
             newer.incident_id == log.incident_id,
+            # 换人和更新证据不能代替处置。只认后续办结、对本命令的纠正、替换或豁免。
+            (newer.state == "resolved")
+            | (newer.details["waived"]["command_id"].astext == box.probe_command_id)
+            | (newer.details["replaces"]["command_id"].astext == box.probe_command_id)
+            | (
+                (newer.details["command_id"].astext == box.probe_command_id)
+                & newer.details.has_key("correction")
+            ),
             (newer.publication_version > log.publication_version)
             | (
                 (newer.publication_version == log.publication_version)
@@ -104,7 +115,14 @@ async def recheck_work(db, box, *, conflict: bool, apply: bool) -> int:
     )
     count = 0
     for old in await db.scalars(stmt):
-        response = old.details.get("response") or {}
+        response = next(
+            (
+                item
+                for item in old.details.get("verified_responses", [])
+                if item.get("command_id") == box.probe_command_id
+            ),
+            old.details.get("response") or {},
+        )
         if (
             old.details.get("outcome") != "response_required"
             or response.get("device_id") != box.probe_device_id
@@ -128,17 +146,29 @@ async def recheck_work(db, box, *, conflict: bool, apply: bool) -> int:
         if response.get("watch_digest"):
             target.append(response["watch_digest"])
         code = CONFLICT if conflict else "historical_network_review_missing"
+        latest = await db.scalar(
+            select(log)
+            .where(log.source_tenant_id == tenant, log.incident_id == old.incident_id)
+            .order_by(log.publication_version.desc(), log.revision.desc())
+            .limit(1)
+        )
+        if not latest:
+            continue
+        escalated = latest.state == "escalated"
+        assignment = (
+            {k: latest.details.get(k) for k in ("assignee", "from_owner")} if escalated else {}
+        )
         inserted = await db.scalar(
             insert(log)
             .values(
                 source_tenant_id=tenant,
                 incident_id=old.incident_id,
-                publication_version=old.publication_version,
-                revision=old.revision + 1,
+                publication_version=latest.publication_version,
+                revision=latest.revision + 1,
                 actor="soc-receipt-audit",
-                owner=old.owner,
+                owner=latest.owner,
                 operation="reopen",
-                state="reopened",
+                state="escalated" if escalated else "reopened",
                 reason="归档回执矛盾，请重新核实"
                 if conflict
                 else "历史网络复核缺少能力快照，请重新核实",
@@ -146,11 +176,31 @@ async def recheck_work(db, box, *, conflict: bool, apply: bool) -> int:
                     response_required=True,
                     required_target=target,
                     correction=code,
+                    **assignment,
                     command_id=box.probe_command_id,
                 ),
             )
             .on_conflict_do_nothing()
             .returning(log.revision)
         )
-        count += int(inserted is not None)
+        if inserted is None:
+            # 同时提交的人工修订抢占序号，回滚整个事务，交由原投递重试。
+            raise RuntimeError("调查修订同时发生变化，请重试回执归档")
+        from app.services.incident_work import binding
+
+        duty = await db.get(
+            orm.IncidentObligation, (tenant, box.probe_command_id), with_for_update=True
+        )
+        if duty is None:
+            duty = orm.IncidentObligation(
+                source_tenant_id=tenant,
+                event_id=box.event_id,
+                command_id=box.probe_command_id,
+                binding=binding(response),
+                actor=old.actor,
+                incident_ids=sorted({old.incident_id, "alert-" + box.event_id}),
+            )
+            db.add(duty)
+        duty.pending = True
+        count += 1
     return count

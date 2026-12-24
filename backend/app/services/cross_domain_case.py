@@ -21,15 +21,18 @@ from app.detection.operators.event_sequence import (
     trigger_refs,
 )
 from app.detection.sequences.evidence import current_evidence as _current_evidence
+from app.detection.sequences.privileges import FIELDS, proof
 from app.detection.sequences.releases import (
     ALL_SEQUENCES as SEQUENCES,
 )
 from app.detection.sequences.releases import (
+    BULK_MINIMUM,
     TRANSFER_RULES,
     SequenceRelease,
-    eligible_step,
+    eligible_rows,
     execution_policy,
 )
+from app.detection.sequences.volume import windows
 from app.ingestion.audit_sources import AUDIT_PRODUCTS
 from app.models.detection_rule import (
     CandidateDetectionProvenance,
@@ -442,7 +445,7 @@ def _matches(observations: list[Any]) -> list[dict[str, Any]]:
     for (tenant, account, session, partition), rows, episode in _episodes(grouped):
         first_index = len(found)
         for release in _RELEASES:
-            eligible = [item for item in rows if eligible_step(release, item)]
+            eligible = list(eligible_rows(release, rows))
             for matched, trigger in selected_sequences(eligible, release):
                 if any(_subject(item) != (tenant, account, session) for item in matched):
                     continue
@@ -495,9 +498,7 @@ def _episodes(grouped: dict[_CaseKey, list[Any]]) -> Iterator[tuple[_CaseKey, li
         relevant_logins = {
             o.observation_id
             for release in TRANSFER_RULES
-            for chain, _ in selected_sequences(
-                [r for r in rows if eligible_step(release, r)], release
-            )
+            for chain, _ in selected_sequences(list(eligible_rows(release, rows)), release)
             for o in chain[:1]
         }
         privilege_at = None
@@ -549,7 +550,8 @@ async def _counterevidence(db, observations):
         {
             o.observation_id
             for o in observations
-            if o.action == "egress_failed" and o.source_ref.source_revision > 1
+            if o.action in ("egress_failed", "egress_review", "egress")
+            and o.source_ref.source_revision > 1
         }
     )
     if not ids:
@@ -599,11 +601,48 @@ def _exception_subject(item):
     return None
 
 
-def _passive(item):
+def _reading_scope(item):
     attrs = item.normalized_attributes
+    return (
+        item.action,
+        attrs.get("object_class"),
+        attrs.get("resource_alias"),
+        attrs.get("task_alias"),
+        attrs.get("exception_reason"),
+    )
+
+
+def _passive(item, large_reads=()):
+    attrs = item.normalized_attributes
+    size = attrs.get("upload_bytes")
+    count = attrs.get("object_count", 0)
+    tiny = (
+        item.action == "egress"
+        and attrs.get("destination_trust") == "trusted"
+        and not attrs.get("destination_new")
+        and type(size) is int
+        and 0 < size <= 1024
+        and (count is None or type(count) is int and 0 <= count <= 1)
+    )
+    small_read = (
+        item.action in ("sensitive_access", "bulk_read")
+        and type(attrs.get("quantity")) is int
+        and 0 < attrs["quantity"] < BULK_MINIMUM
+        and _reading_scope(item) in large_reads
+    )
     return (
         _exception_subject(item) is not None
         or item.action == "egress_failed"
+        or (
+            item.action == "egress_review"
+            and (
+                attrs.get("review_reason") in ("minimal_volume", "repeated_part")
+                or attrs.get("result") == "partial"
+                and size == 0
+            )
+        )
+        or tiny
+        or small_read
         or (
             item.action == "login"
             and not attrs.get("binding_key")
@@ -834,11 +873,8 @@ async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _
             {
                 "observation_id": item.observation_id,
                 "source_revision": item.source_ref.source_revision,
-                **(
-                    {"read_window": item.normalized_attributes["read_window"]}
-                    if "read_window" in item.normalized_attributes
-                    else {}
-                ),
+                **windows(item),
+                **proof(item),
                 "execution_policy": execution_policy(release),
                 "time_policy": "strict",
                 "max_window_seconds": release.max_window_seconds,
@@ -964,12 +1000,29 @@ async def _cases(
             .with_for_update()
         )
         # 不把旧时间线拼接到新计算上。按已命中的会话索引补齐全部强证据。
-        steps = [_step(item, "同一会话") for item in chosen]
         endpoint = []
         strong = context.context_query(window, strong=True)
         if strong is not None:
             endpoint = [row_to_behavior_observation(row) for row in await session.scalars(strong)]
-            steps.extend(_step(o, "端侧同会话") for o in endpoint)
+        first = min(o.observed_at for match in items for o in match["trigger"])
+        prior = await case_risk.historical_reads(session, items[0], first)
+        risk_score, risk_level, risk_reasons, baseline_state = case_risk.project(
+            items, prior=prior, bound=bool(endpoint)
+        )
+        # 只补回实际计分的组合引用。枚举过的备选路径不能自行改变调查版本。
+        selected = passive.intersection(baseline_state["scored_observation_ids"])
+        if selected:
+            chosen.extend(
+                _current_evidence(o) for o in items[0]["context"] if o.observation_id in selected
+            )
+            passive.difference_update(selected)
+        steps = [_step(item, "同一会话") for item in chosen]
+        if check := baseline_state.get("privilege_check"):
+            # 同一授权可能先后对应多次读取，主时间线解释实际参与评分的那次。
+            for step in steps:
+                if step["source_id"] == check["grant_ref"]["observation_id"]:
+                    step["evidence"]["privilege_check"] = check
+        steps.extend(_step(o, "端侧同会话") for o in endpoint)
         steps.sort(key=_step_order)
         for index, step in enumerate(steps, start=1):
             step["index"] = index
@@ -980,11 +1033,6 @@ async def _cases(
         moments = [datetime.fromisoformat(step["observed_at"]) for step in steps]
         title = "，".join(
             dict.fromkeys(step["statement"] for step in steps if step["relation"] == "同一会话")
-        )
-        first = min(o.observed_at for match in items for o in match["trigger"])
-        prior = await case_risk.historical_reads(session, items[0], first)
-        risk_score, risk_level, risk_reasons, baseline_state = case_risk.project(
-            items, prior=prior, bound=bool(endpoint)
         )
         if not set(baseline_state["scored_observation_ids"]) <= {
             step["source_id"] for step in steps
@@ -1063,6 +1111,9 @@ async def _cases(
                     bool(old - new)
                     and (old - new) <= passive
                     and new <= old
+                    and _same_remaining_steps(existing.timeline, body["timeline"], new)
+                    and _decision_baseline(existing.baseline_state)
+                    == _decision_baseline(body["baseline_state"])
                     and all(
                         getattr(existing, k) == body[k]
                         for k in (
@@ -1071,7 +1122,6 @@ async def _cases(
                             "risk_score",
                             "risk_level",
                             "risk_reasons",
-                            "baseline_state",
                             "sequence_ids",
                             "sequence_hashes",
                         )
@@ -1079,7 +1129,11 @@ async def _cases(
                 )
                 # 仅增加脱敏别名和解释标签时保持原人工结论。旧版证据、分值或候选
                 # 有任何实质变化都必须归档，不能以策略升级掩盖反证。
-                if not cleaned and not _metadata_upgrade(existing, body):
+                if (
+                    not cleaned
+                    and not _metadata_upgrade(existing, body)
+                    and not _background_only_change(existing, body)
+                ):
                     revision = existing.publication_version + 1
                     await publication.archive_cross(session, existing, revision, "replaced")
                     await incident_work.handoff(
@@ -1200,7 +1254,15 @@ def _business_steps(
     chosen: dict[str, Any] = {}
     for match in matches:
         for observation in [*match["observations"], *match["trigger"]]:
-            chosen[observation.observation_id] = observation
+            old = chosen.get(observation.observation_id)
+            if (
+                old is None
+                or windows(observation)
+                and not windows(old)
+                or proof(observation)
+                and not proof(old)
+            ):
+                chosen[observation.observation_id] = observation
     partition = matches[0]["partition"]
     if any(_case_key(item) != _case_key(matches[0]) for item in matches):
         raise ValueError("跨域案件分区不一致")
@@ -1208,6 +1270,27 @@ def _business_steps(
         item.normalized_attributes.get("trusted_device_fingerprint")
         for item in chosen.values()
         if item.action in ("login", "anomalous_login")
+    }
+    supporting = {
+        ref["observation_id"]
+        for match in matches
+        for item in match["observations"]
+        for window in windows(item).values()
+        for ref in window["refs"]
+    }
+    # 小量读取只在同一行为、对象类别、资源和任务已有大额主证据时归入背景。
+    large_reads = {
+        _reading_scope(o)
+        for o in chosen.values()
+        if o.action in ("sensitive_access", "bulk_read")
+        and type(o.normalized_attributes.get("quantity")) is int
+        and o.normalized_attributes["quantity"] >= BULK_MINIMUM
+    }
+    matched_tasks = {
+        alias
+        for item in chosen.values()
+        if item.category in ("data_access", "data_exfiltration")
+        and (alias := item.normalized_attributes.get("task_alias"))
     }
     match_times = [item.observed_at for item in chosen.values()]
     span_start = min(match_times) - timedelta(days=1) if match_times else None
@@ -1217,13 +1300,22 @@ def _business_steps(
         subject = _subject(observation)
         if (
             observation.observation_id not in chosen
+            and observation.observation_id not in supporting
             and (
                 observation.observation_id not in corrections
                 if corrections is not None
                 else observation.action != "egress_failed"
                 or observation.source_ref.source_revision == 1
             )
-            and _passive(observation)
+            and (
+                _passive(observation, large_reads)
+                or (
+                    matched_tasks
+                    and observation.category in ("data_access", "data_exfiltration")
+                    and (alias := observation.normalized_attributes.get("task_alias"))
+                    and alias not in matched_tasks
+                )
+            )
             and (subject or _exception_subject(observation)) == (tenant, account, session)
             and sequence_subject(observation)[2:] == partition
             and span_start <= observation.observed_at <= span_end
@@ -1248,6 +1340,34 @@ def _business_steps(
         ):
             chosen.setdefault(observation.observation_id, observation)
     return list(chosen.values())
+
+
+def _same_remaining_steps(old, new, retained):
+    # 排除背景后重新编号，同毫秒标注需重新计算。禁止顺带吞掉其他步骤的修订。
+    def step(item):
+        evidence = {k: v for k, v in item["evidence"].items() if k != "time_order"}
+        return {**item, "index": 0, "evidence": evidence}
+
+    return [step(x) for x in old if x.get("source_id") in retained] == [step(x) for x in new]
+
+
+def _decision_baseline(baseline):
+    # 只排除解释性统计，计分引用、来源版本、规则和窗口仍参与判定。
+    return {
+        k: v
+        for k, v in (baseline or {}).items()
+        if k not in {"read_samples", "median_read_quantity"}
+    }
+
+
+def _background_only_change(existing, body) -> bool:
+    return _decision_baseline(existing.baseline_state) == _decision_baseline(
+        body["baseline_state"]
+    ) and all(
+        getattr(existing, k) == value
+        for k, value in body.items()
+        if k not in ("incident_id", "baseline_state")
+    )
 
 
 def _metadata_upgrade(existing, body):
@@ -1328,10 +1448,18 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
             "resource_alias",
             "destination_alias",
             "approval_alias",
-            "privilege_alias",
+            *FIELDS,
+            "privilege_check",
+            "approval_valid_from",
+            "approval_valid_until",
+            "legacy_exception_until",
             "task_alias",
             "new_device",
             "read_window",
+            "upload_window",
+            "volume_kind",
+            "transfer_alias",
+            "part_alias",
         ):
             if key in attrs:
                 details[key] = attrs[key]
@@ -1344,6 +1472,7 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
                 "result_unconfirmed": "上传结果未确认，待核",
                 "quantity_unknown": "上传量未知，待核",
                 "minimal_volume": "微量上传，待核",
+                "repeated_part": "上传重试，未计入新增传输量",
             }.get(attrs.get("review_reason"), statement)
     if action == "connect":
         from app.services.probe_incident_assembler import connection_stage
