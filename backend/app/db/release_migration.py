@@ -45,7 +45,14 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     """)
     )
     for columns, table in (
-        ("activity_id, device_id, writer, assessment, state", "probe_file_activity_case"),
+        (
+            "activity_id, device_id, writer, assessment, state, source_object_count",
+            "probe_file_activity_case",
+        ),
+        (
+            "source_tenant_id, device_id, algorithm_version, cursor_observation_id, state",
+            "probe_file_activity_backfill",
+        ),
         ("shadow_cursor_id, retry_at, resolved_at", "detection_rule_runtime_error"),
         ("last_success, weak_windows", "sequence_shadow_cursor"),
         ("reference_count, first_seen, last_seen", "sequence_weak_context"),
@@ -64,6 +71,28 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
             "token, actor, scope, expires_at, ordered_ids, family_counts, signature",
             "queue_snapshot",
         ),
+        (
+            "group_id, primary_event_id, member_event_ids, object_ids, split, version",
+            "probe_investigation_group",
+        ),
+        ("claim_owner, claim_expires_at, attempt_count, status", "probe_readonly_review"),
+        (
+            "board_seen_at, board_last_at, board_bucket, board_clock_segment, board_rule_revision, board_gap_reason",
+            "source_object",
+        ),
+        (
+            "tenant_id, device_id, bucket, group_digest, severity_slice, single_severity, event_count, occurrence_count, clock_segment, rule_revision, gap_reason",
+            "probe_telemetry_bucket",
+        ),
+        (
+            "tenant_id, device_id, bucket, source_product, event_type, severity_slice, severity, single_severity, group_count, min_source_seen, max_source_last",
+            "probe_telemetry_bucket_stat",
+        ),
+        ("tenant_id, device_id, bucket, dirty_seq, dirty_at", "probe_telemetry_dirty"),
+        (
+            "task_key, cursor_created_at, cursor_record_id, processed_count, state",
+            "probe_telemetry_backfill",
+        ),
     ):
         connection.execute(text(f"SELECT {columns} FROM {table} LIMIT 0"))
     for table, name in (
@@ -78,6 +107,23 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("incident_work_log", "ix_work_response_command"),
         ("source_object", "ix_ops_source_object"),
         ("source_object", "ix_ops_probe_history"),
+        ("source_object", "ix_probe_telemetry_board"),
+        ("source_object", "ix_probe_telemetry_board_time"),
+        ("source_object", "ix_source_object_probe_raw_device_order"),
+        ("source_object", "ix_source_object_probe_raw_tenant_order"),
+        ("source_object", "ix_source_object_probe_raw_count"),
+        ("source_object", "ix_source_object_probe_bucket"),
+        ("source_object", "ix_source_object_board_unstamped"),
+        ("probe_telemetry_bucket", "ix_probe_telemetry_bucket_order"),
+        ("probe_telemetry_bucket", "ix_probe_telemetry_bucket_device_order"),
+        ("probe_telemetry_bucket", "ix_probe_telemetry_bucket_scope_bucket"),
+        ("probe_telemetry_bucket", "ix_probe_telemetry_bucket_windowed"),
+        ("probe_telemetry_bucket_stat", "ix_probe_telemetry_bucket_stat_lookup"),
+        ("probe_telemetry_dirty", "ix_probe_telemetry_dirty_at"),
+        ("behavior_observation", "ix_behavior_observation_probe_source"),
+        ("security_event", "ix_security_event_urgent_probe"),
+        ("probe_investigation_group", "ix_probe_investigation_group_members"),
+        ("probe_pending_correlation", "ix_probe_pending_scope_created"),
         ("probe_incident", "ix_ops_probe_incident"),
         ("cross_domain_incident", "ix_ops_cross_domain_incident"),
         ("shadow_retry", "ix_shadow_retry_queue"),
@@ -102,6 +148,17 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     """)
     ):
         raise ValueError("调查证据版本触发器不可用")
+    from app.db.telemetry_schema import TELEMETRY_TRIGGER_NAMES
+
+    for tbl, tgname in TELEMETRY_TRIGGER_NAMES:
+        if not connection.scalar(
+            text("""
+            SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass(:tbl)
+            AND tgname=:tgname AND tgenabled IN ('O','A'))
+        """),
+            {"tbl": tbl, "tgname": tgname},
+        ):
+            raise ValueError(f"遥测增量聚合触发器不可用 {tgname}")
 
 
 def main() -> None:

@@ -7,6 +7,7 @@ x-soc-environment: &soc-environment
   DISPOSITION_ADAPTER_KIND: ohos_probe
   TOOL_MODE: live
   TASK_MODE: celery
+  TELEMETRY_INLINE_MAINTENANCE_ENABLED: "false"
   SIMULATION_ENABLED: "false"
   AUTO_RESPONSE_ENABLED: "false"
   AUTO_INVESTIGATE_ENABLED: "false"
@@ -119,12 +120,22 @@ services:
       backend:
         condition: service_healthy
 
+  ingestion-worker:
+    <<: *soc-service
+    command: ["python", "-m", "celery", "-A", "app.core.celery_app", "worker",
+              "-Q", "ingestion", "-n", "ingestion@%h", "-c", "1", "--prefetch-multiplier=1"]
+    depends_on:
+      backend:
+        condition: service_healthy
+
   beat:
     <<: *soc-service
     command: ["python", "-m", "celery", "-A", "app.core.celery_app", "beat",
               "--schedule", "/tmp/probe-celerybeat-schedule"]
     depends_on:
       worker:
+        condition: service_started
+      ingestion-worker:
         condition: service_started
 
   frontend:

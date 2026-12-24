@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
@@ -639,6 +640,8 @@ class BaseLLMClient(ABC):
         status = "error"
         error: BaseException | None = None
         audit_recorded = False
+        attempt_id = uuid.uuid4().hex
+        usage_charged = False
 
         async def _persist_attempt_audit() -> None:
             nonlocal audit_recorded
@@ -669,6 +672,14 @@ class BaseLLMClient(ABC):
         try:
             try:
                 await self._check_budget(event_id=event_id, agent_name=agent_name)
+                await self._reserve_budget(
+                    event_id=event_id,
+                    agent_name=agent_name,
+                    model_name=model_name,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    attempt_id=attempt_id,
+                )
                 try:
                     effective_timeout = timeout if timeout is not None else self.timeout_seconds
                     timeout_token = _ACTIVE_REQUEST_TIMEOUT.set(effective_timeout)
@@ -703,6 +714,19 @@ class BaseLLMClient(ABC):
                 error.__cause__ = exc
 
             parsed: BaseModel | None = None
+            if raw is not None:
+                try:
+                    await self._charge_budget(
+                        raw, event_id=event_id, agent_name=agent_name, attempt_id=attempt_id
+                    )
+                    usage_charged = True
+                except SoftTimeLimitExceeded:
+                    raise
+                except ShadowTraceError as exc:
+                    status = exc.error_code
+                    error = exc
+            elif error is not None:
+                await self._mark_usage_pending(attempt_id, status)
             if error is None:
                 assert raw is not None
                 try:
@@ -715,7 +739,6 @@ class BaseLLMClient(ABC):
                         canonical = json.dumps(payload, ensure_ascii=False)
                         if canonical != raw.content:
                             raw = replace(raw, content=canonical)
-                    await self._charge_budget(raw, event_id=event_id, agent_name=agent_name)
                     status = "success"
                 except SoftTimeLimitExceeded:
                     raise
@@ -726,6 +749,7 @@ class BaseLLMClient(ABC):
                     status = "llm_provider_error"
                     error = LLMProviderError("LLM post-processing failed")
                     error.__cause__ = exc
+            del usage_charged
             await _persist_attempt_audit()
             if error is not None:
                 raise error
@@ -864,17 +888,66 @@ class BaseLLMClient(ABC):
             return
         await self.budget_service.check(event_id, agent_name)
 
+    async def _reserve_budget(
+        self,
+        *,
+        event_id: str,
+        agent_name: str,
+        model_name: str,
+        messages: list[LLMMessage],
+        max_tokens: int,
+        attempt_id: str,
+    ) -> None:
+        reserve = getattr(self.budget_service, "reserve_llm", None)
+        if reserve is None:
+            return
+        prompt_tokens = sum(max(1, len(item.content) // 2) for item in messages)
+        purpose = "manual" if agent_name in {
+            "probe_evidence_review",
+            "incident_model_review",
+        } else "auto"
+        await reserve(
+            event_id,
+            agent_name,
+            model_name,
+            prompt_tokens,
+            max_tokens,
+            attempt_id,
+            purpose=purpose,
+        )
+
+    async def _mark_usage_pending(self, attempt_id: str, reason: str) -> None:
+        marker = getattr(self.budget_service, "mark_pending_reconcile", None)
+        if marker is not None:
+            await marker(attempt_id, reason)
+
     async def _charge_budget(
-        self, response: LLMResponse | ProviderResponse, *, event_id: str, agent_name: str
+        self,
+        response: LLMResponse | ProviderResponse,
+        *,
+        event_id: str,
+        agent_name: str,
+        attempt_id: str | None = None,
     ) -> None:
         if self.budget_service is not None:
-            await self.budget_service.charge_llm(
-                event_id,
-                agent_name,
-                response.model_name,
-                response.prompt_tokens,
-                response.completion_tokens,
-            )
+            charge = self.budget_service.charge_llm
+            try:
+                await charge(
+                    event_id,
+                    agent_name,
+                    response.model_name,
+                    response.prompt_tokens,
+                    response.completion_tokens,
+                    attempt_id=attempt_id,
+                )
+            except TypeError:
+                await charge(
+                    event_id,
+                    agent_name,
+                    response.model_name,
+                    response.prompt_tokens,
+                    response.completion_tokens,
+                )
             return
         if self.budget_callback is None:
             return

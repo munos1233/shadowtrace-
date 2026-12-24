@@ -579,6 +579,33 @@ export async function getCollectionCoverage(deviceId: string, signal?: AbortSign
   return view && { ...view, alert_ingest: data.alert_ingest, detection_counts: data.detection_counts };
 }
 
+export interface TelemetryStatus {
+  status: string;
+  exact: boolean;
+  sampled_at: string;
+  read_mode: string;
+  bucket_count: number;
+  backfill: {
+    state: string;
+    processed_count: number | null;
+    unstamped_count: number;
+    updated_at?: string | null;
+  };
+  dirty: {
+    bucket_count: number;
+    oldest_at?: string | null;
+    oldest_age_ms?: number | null;
+  };
+}
+
+export async function getTelemetryStatus(signal?: AbortSignal): Promise<TelemetryStatus> {
+  const { data } = await apiClient.get<TelemetryStatus>("/events/telemetry-status", {
+    signal,
+    skipGlobalErrorToast: true,
+  });
+  return data;
+}
+
 export async function getReceipts(deviceId: string, cursor?: string) {
   const { data } = await apiClient.get<{receipts: ReceiptItem[]; total: number; first: string; next: string | null}>(
     `/connectors/${encodeURIComponent(deviceId)}/receipts`, { params: { limit: 20, cursor } });

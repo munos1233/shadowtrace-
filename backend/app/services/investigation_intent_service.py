@@ -526,6 +526,10 @@ class InvestigationIntentService:
         created_or_promoted: bool,
     ) -> str | None:
         """Insert a pending intent in the same transaction as event create/promote."""
+        if is_ohos_probe_event(event, source_product=source_product):
+            from app.services.readonly_review import plan_readonly_review
+
+            await plan_readonly_review(session, event)
         if not created_or_promoted:
             return None
         decision = self._policy.evaluate(

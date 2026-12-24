@@ -192,11 +192,13 @@ describe("DeviceFleetPage", () => {
       expect(screen.getByText(/根目录配额 · ENOSPC/)).toBeVisible();
       expect(screen.getByText(/超出定位上限/)).toBeVisible();
       expect(screen.getByText(/ENOTDIR/)).toBeVisible();
-      fireEvent.click(screen.getByTitle("2"));
+      // 设备列表和缺口表都有页码，只操作缺口表的分页器。
+      const gapPanel = within(screen.getByText("采集缺口明细").closest<HTMLElement>(".ant-card")!);
+      fireEvent.click(gapPanel.getByTitle("2"));
       expect(await screen.findByText("未完成分组 × 2")).toBeVisible();
       expect(screen.getByText("读取达限轮次 × 1")).toBeVisible();
       expect(screen.getByText("溢出通知 × 1")).toBeVisible();
-      fireEvent.click(screen.getByTitle("1"));
+      fireEvent.click(gapPanel.getByTitle("1"));
       expect(await screen.findByText(/监听根 .*denied\/content/)).toBeVisible();
       vi.mocked(fleetApi.getCollectorGaps).mockRejectedValueOnce(
         new ApiError({ error_code: "access_denied", error_message: "设备不可访问" }, 404),

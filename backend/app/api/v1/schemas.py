@@ -94,6 +94,8 @@ class InvestigateRequest(_StrictRequest):
     include_response_execution: bool = False
     # ISSUE-204: API default True for backward compat; product UI/auto paths pass false.
     generate_report: bool = True
+    evidence_version: int | None = Field(default=None, ge=1)
+    policy_version: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ClassificationUpdateRequest(_StrictRequest):
@@ -363,6 +365,7 @@ class EventDetailResponse(BaseModel):
             "degraded (counts == -1)."
         ),
     )
+    investigation_capability: dict[str, Any] | None = None
 
 
 class InvestigateResponse(BaseModel):

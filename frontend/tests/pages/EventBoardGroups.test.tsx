@@ -11,8 +11,13 @@ vi.mock("../../src/services/apiClient", () => {
   const client = { get: vi.fn() };
   return { default: client, apiClient: client };
 });
+beforeEach(() => { sessionStorage.clear(); });
 vi.mock("../../src/services/eventApi", () => ({
-  getHealth: vi.fn(async () => ({ data: {} })),
+  getInvestigationCapability: vi.fn(async () => ({ data: {
+    can_analyze: true, can_propose_response: true, can_review_evidence: true,
+    analysis_mode: "full_loop", model_state: "mock", disabled_reasons: [],
+    evidence_version: 1, policy_version: "test", event_id: "evt-1",
+  } })),
   listEvents: vi.fn(async () => ({ data: { total: 0, items: [] } })),
   triggerInvestigation: vi.fn(async () => ({ data: { status: "triaging" } })),
 }));
@@ -149,9 +154,11 @@ describe("scoped event board", () => {
       severity: "high", page: 1, page_size: 5, start_time: params.start_time,
     });
     await user.click(screen.getByRole("button", { name: "触发研判 evt-1" }));
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
     await waitFor(() => expect(triggerInvestigation).toHaveBeenCalledWith("evt-1", {
       includeResponseExecution: false, generateReport: true,
+      evidenceVersion: 1, policyVersion: "test",
     }));
     expect(triggerInvestigation).toHaveBeenCalledTimes(1);
   });

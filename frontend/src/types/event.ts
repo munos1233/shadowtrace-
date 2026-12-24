@@ -777,6 +777,7 @@ export interface EventDetailResponse extends SideEffectConvergenceProjection {
   next_recommended_action?: NextRecommendedAction;
   full_loop_available?: boolean;
   phase_message?: string | null;
+  investigation_capability?: import("../services/eventApi").InvestigationCapability;
 }
 
 /** POST /events/{event_id}/close — aligned with OpenAPI EventCloseResponse. */

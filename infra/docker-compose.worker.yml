@@ -5,3 +5,4 @@ services:
   backend:
     environment:
       TASK_MODE: celery
+      TELEMETRY_INLINE_MAINTENANCE_ENABLED: "false"

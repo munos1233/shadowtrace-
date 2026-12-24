@@ -1,7 +1,9 @@
 import AuditSourcePanel from "../components/fleet/AuditSourcePanel";
+import { formatWhen } from "../utils/formatWhen";
 import PrivilegeEvidence from "../components/PrivilegeEvidence";
 import IncidentWorkPanel, { EventReferences, WorkStatus, WorkHistory } from "../components/IncidentWorkPanel";
 import MappingContext from "../components/event/MappingContext";
+import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Alert, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
@@ -11,10 +13,12 @@ import {
   getIncident,
   getIncidentModelReview,
   listIncidents,
+  listPendingIncidents,
   getPendingSources,
   type PendingSources,
   type QueueFilters,
   type AlertTask,
+  splitAlertTask,
   listIncidentRevisions,
   type IncidentRevision,
   type CrossDomainCase,
@@ -22,7 +26,10 @@ import {
   type IncidentSummary,
   type PendingCorrelation,
   type FileActivityCase,
+  type FileActivityEvidenceRecord,
   listFileActivityCases,
+  getFileActivityCase,
+  getFileActivityEvidence,
 } from "../services/incidentApi";
 
 const strengthLabel: Record<string, string> = {
@@ -73,6 +80,7 @@ export default function IncidentListPage() {
   const eventId = search.get("event_id") ?? undefined;
   const [filters, setFilters] = useState<QueueFilters>({ priority: true });
   const [page, setPage] = useState(1);
+  const [pendingPage, setPendingPage] = useState(1);
   const [attempt, setAttempt] = useState(0);
   const [total, setTotal] = useState(0);
   const [pendingTotal, setPendingTotal] = useState(0);
@@ -81,8 +89,27 @@ export default function IncidentListPage() {
   const [alertTotal, setAlertTotal] = useState(0);
   const [fileActivity, setFileActivity] = useState<FileActivityCase[]>([]);
   const [fileActivityTotal, setFileActivityTotal] = useState(0);
-  const [fileActivityFailed, setFileActivityFailed] = useState(false);
   const [fileActivityLoading, setFileActivityLoading] = useState(false);
+  const [fileActivityOpen, setFileActivityOpen] = useState(false);
+  const [fileActivityPage, setFileActivityPage] = useState(1);
+  const [fileActivityStatus, setFileActivityStatus] = useState<"idle" | "loading" | "ready" | "empty" | "failed" | "forbidden" | "stale">("idle");
+  const [fileDirectory, setFileDirectory] = useState("");
+  const [fileRisk, setFileRisk] = useState<string>();
+  const [fileWriter, setFileWriter] = useState<string>();
+  const [fileState, setFileState] = useState<string>("active");
+  const [fileSnapshot, setFileSnapshot] = useState<string>();
+  const [fileDirectoryGroups, setFileDirectoryGroups] = useState<NonNullable<Awaited<ReturnType<typeof listFileActivityCases>>["data"]["directory_groups"]>>([]);
+  const [fileDetail, setFileDetail] = useState<FileActivityCase | null>(null);
+  const [fileEvidenceKind, setFileEvidenceKind] = useState<"observations" | "sources" | "objects" | "writers">("sources");
+  const [fileEvidencePage, setFileEvidencePage] = useState(1);
+  const [fileEvidenceTotal, setFileEvidenceTotal] = useState(0);
+  const [fileEvidence, setFileEvidence] = useState<FileActivityEvidenceRecord[]>([]);
+  const [fileEvidenceError, setFileEvidenceError] = useState<string>();
+  const [openSourceId, setOpenSourceId] = useState<string | null>(null);
+  const fileGeneration = useRef(0);
+  const fileAbort = useRef<AbortController | null>(null);
+  const detailGeneration = useRef(0);
+  const detailAbort = useRef<AbortController | null>(null);
   const [active, setActive] = useState<AlertTask>();
   const [edited, setEdited] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -101,7 +128,11 @@ export default function IncidentListPage() {
     const current = ++generation.current;
     try {
       // 展开前重新授权。如果告警已形成案件，回到当前队列，不能沿用旧告警分派。
-      const { data } = await listIncidents(undefined, 1, 20, { priority: true, event_id: event.event_id });
+      const { data } = await listIncidents(undefined, 1, 20, {
+        priority: true,
+        event_id: event.event_id,
+        include_pending: false,
+      });
       if (current !== generation.current) return;
       const latest = data.alerts?.find(row => row.incident_id === event.incident_id);
       if (latest) setActive(latest);
@@ -116,7 +147,11 @@ export default function IncidentListPage() {
     const current = generation.current;
     try {
       const { data } = await listIncidents(undefined, page, 20, {
-        ...filters, event_id: eventId, queue_snapshot: snapshot.current, export_page: true,
+        ...filters,
+        event_id: eventId,
+        queue_snapshot: snapshot.current,
+        export_page: true,
+        include_pending: false,
       });
       if (current !== generation.current) return;
       // 快照只冻结顺序。同编号的内容、办理进度或授权也可能在导出前改变。
@@ -169,13 +204,15 @@ export default function IncidentListPage() {
     setChanged(false);
     if (page === 1) snapshot.current = undefined;
     setIncidents([]);
-    setPending([]);
     setCrossDomain([]);
     setTotal(0);
-    setPendingTotal(0);
     setCrossTotal(0);
-    const params = { ...filters, ...(eventId ? { event_id: eventId } : {}),
-      ...(snapshot.current ? { queue_snapshot: snapshot.current } : {}) };
+    const params = {
+      ...filters,
+      ...(eventId ? { event_id: eventId } : {}),
+      ...(snapshot.current ? { queue_snapshot: snapshot.current } : {}),
+      include_pending: false,
+    };
     listIncidents(undefined, page, 20, params)
       .then((response) => {
         if (!controller.signal.aborted) {
@@ -187,10 +224,8 @@ export default function IncidentListPage() {
           setAlertTotal(response.data.alert_total ?? 0);
           setOrder(response.data.queue_order ?? []);
           setIncidents(response.data.incidents);
-          setPending(response.data.pending);
           setCrossDomain(response.data.cross_domain ?? []);
           setTotal(response.data.incident_total ?? response.data.incidents.length);
-          setPendingTotal(response.data.pending_total ?? response.data.pending.length);
           const crossRows = response.data.cross_domain ?? [];
           const reportedCross = response.data.cross_domain_total;
           setCrossTotal(
@@ -205,27 +240,94 @@ export default function IncidentListPage() {
     return () => { controller.abort(); generation.current++; };
   }, [page, attempt, filters, eventId]);
 
-  const loadFileActivity = async () => {
+  useEffect(() => {
+    const restricted = Boolean(
+      filters.account || filters.rule || filters.asset || filters.investigator
+      || filters.state || filters.risk || filters.overdue || filters.since
+      || filters.until || eventId,
+    );
+    if (restricted) {
+      setPending([]);
+      setPendingTotal(0);
+      return;
+    }
+    const controller = new AbortController();
+    setPending([]);
+    setPendingTotal(0);
+    listPendingIncidents(
+      {
+        ...(filters.device ? { device: filters.device } : {}),
+        page: pendingPage,
+        page_size: 20,
+      },
+      controller.signal,
+    )
+      .then((response) => {
+        if (!controller.signal.aborted && Array.isArray(response.data?.items)) {
+          setPending(response.data.items);
+          setPendingTotal(response.data.total ?? response.data.items.length);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPending([]);
+          setPendingTotal(0);
+        }
+      });
+    return () => { controller.abort(); };
+  }, [pendingPage, attempt, filters.device, filters.account, filters.rule, filters.asset,
+    filters.investigator, filters.state, filters.risk, filters.overdue, filters.since,
+    filters.until, eventId]);
+
+  const loadFileActivity = async (page = fileActivityPage, snapshot = fileSnapshot) => {
+    const current = ++fileGeneration.current;
+    fileAbort.current?.abort();
+    const controller = new AbortController();
+    fileAbort.current = controller;
+    setFileActivityOpen(true);
     setFileActivityLoading(true);
-    setFileActivityFailed(false);
+    setFileActivityStatus("loading");
+    setFileActivity([]);
     try {
       const { data } = await listFileActivityCases({
         device: filters.device,
+        directory: fileDirectory || undefined,
+        risk: fileRisk,
+        writer: fileWriter,
+        state: fileState || undefined,
         since: filters.since,
         until: filters.until,
-        page: 1,
+        snapshot: page > 1 ? snapshot : undefined,
+        page,
         page_size: 20,
       });
-      setFileActivity(data.items ?? []);
-      setFileActivityTotal(data.total ?? data.items?.length ?? 0);
-    } catch {
+      if (current !== fileGeneration.current || controller.signal.aborted) return;
+      const items = data.items ?? [];
+      setFileActivity(items);
+      setFileActivityTotal(data.total ?? items.length);
+      setFileDirectoryGroups(data.directory_groups ?? []);
+      setFileSnapshot(data.snapshot);
+      setFileActivityPage(page);
+      setFileActivityStatus(items.length || (data.total ?? 0) > 0 ? "ready" : "empty");
+    } catch (error) {
+      if (current !== fileGeneration.current || controller.signal.aborted) return;
       setFileActivity([]);
       setFileActivityTotal(0);
-      setFileActivityFailed(true);
+      setFileDirectoryGroups([]);
+      const status = (error as { response?: { status?: number } })?.response?.status;
+      setFileActivityStatus(status === 403 || status === 404 ? "forbidden" : status === 409 ? "stale" : "failed");
     } finally {
-      setFileActivityLoading(false);
+      if (current === fileGeneration.current) setFileActivityLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!fileActivityOpen) return;
+    setFileSnapshot(undefined);
+    void loadFileActivity(1, undefined);
+    // 主筛选或文件筛选变化时，已展开的文件表必须重取，不能残留上一台设备。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filters.device, filters.since, filters.until, fileDirectory, fileRisk, fileWriter, fileState]);
 
   type Row = IncidentSummary | CrossDomainCase | AlertTask;
   const queue: Row[] = [...incidents, ...crossDomain, ...alerts];
@@ -239,8 +341,17 @@ export default function IncidentListPage() {
         {riskText[level]}{score != null && ` · 优先值 ${score}`}</Tag> : "未分级";
     } },
     { title: "案件与规则", render: (_, row) => "event_id" in row
-      ? <><Tag>单事件</Tag><Typography.Link onClick={() => void openAlert(row)}>{row.title}</Typography.Link>
-        <div>检测等级 {riskText[row.detection_severity ?? ""] ?? "未知"} · 研判 {row.assessment_score == null ? "未评估" : `${row.assessment_score} 分`}</div></>
+      ? <><Tag>{(row.stage_count ?? 1) > 1 ? `主任务 · ${row.stage_count} 个阶段` : "单事件"}</Tag>
+        <Typography.Link onClick={() => void openAlert(row)}>{row.title}</Typography.Link>
+        <div>检测等级 {riskText[row.detection_severity ?? ""] ?? "未知"} · 研判 {row.assessment_score == null ? "未评估" : `${row.assessment_score} 分`}</div>
+        {row.readonly_review && <div>{row.readonly_review.status_label ?? row.readonly_review.status}
+          {row.readonly_review.expected != null && ` · 代表来源 ${row.readonly_review.arrived ?? 0}/${row.readonly_review.expected}`}</div>}
+        {(row.stages ?? []).length > 1 && <details>
+          <summary>展开阶段</summary>
+          {row.stages!.map(stage => <div key={stage.event_id}>
+            {stage.severity} · {stage.rule_id || stage.title} · {stage.event_id}
+          </div>)}
+        </details>}</>
       : <>
       <Typography.Link onClick={() => navigate(
         `/${"account_id" in row ? "cross-domain-incidents" : "incidents"}/${encodeURIComponent(row.incident_id)}`
@@ -263,10 +374,10 @@ export default function IncidentListPage() {
       {row.missing_steps.length > 0 && <div>缺少 {row.missing_steps.join("、")}</div>}
     </> },
     { title: "调查进度", render: (_, row) => <WorkStatus task={row.work} /> },
-    { title: "最近证据", dataIndex: "last_seen", render: (value?: string) => value ? new Date(value).toLocaleString() : "—" },
+    { title: "最近证据", dataIndex: "last_seen", render: (value?: string) => formatWhen(value) },
   ];
   const fileActivityColumns: ColumnsType<FileActivityCase> = [
-    { title: "最近活动", dataIndex: "last_seen", render: value => value ? new Date(value).toLocaleString() : "—" },
+    { title: "最近活动", dataIndex: "last_seen", render: value => formatWhen(value) },
     { title: "设备与启动实例", render: (_, row) => <>
       <div>{row.device_id}</div><Typography.Text type="secondary">{row.boot_id ?? "启动实例未知"}</Typography.Text>
     </> },
@@ -286,13 +397,83 @@ export default function IncidentListPage() {
       </Tag><div>{contexts ? `上下文：${contexts}` : `置信度：${assessment.confidence ?? "待核"}`}</div></>;
     } },
     { title: "状态", render: (_, row) => row.state === "active" ? "当前" : `已撤回 · ${row.withdrawal_reason ?? "证据更正"}` },
+    { title: "证据", render: (_, row) => <Space>
+      <Button size="small" onClick={() => openFileDetail(row.activity_id)}>查看证据</Button>
+      {row.security_event_ids?.[0] && <Button size="small" onClick={() => {
+        setSearch({ event_id: row.security_event_ids![0] });
+        setPage(1);
+      }}>查看对应告警</Button>}
+    </Space> },
   ];
+  const closeFileDetail = () => {
+    detailGeneration.current += 1;
+    detailAbort.current?.abort();
+    setFileDetail(null);
+    setFileEvidence([]);
+    setFileEvidenceTotal(0);
+    setFileEvidencePage(1);
+    setFileEvidenceError(undefined);
+    setOpenSourceId(null);
+  };
+  const openFileDetail = (activityId: string) => {
+    const current = ++detailGeneration.current;
+    detailAbort.current?.abort();
+    const controller = new AbortController();
+    detailAbort.current = controller;
+    setFileDetail(null);
+    setFileEvidence([]);
+    setFileEvidenceTotal(0);
+    setFileEvidencePage(1);
+    setFileEvidenceKind("sources");
+    setFileEvidenceError(undefined);
+    setOpenSourceId(null);
+    getFileActivityCase(activityId, controller.signal).then(({ data }) => {
+      if (current !== detailGeneration.current || controller.signal.aborted) return;
+      if (data.activity_id !== activityId) return;
+      setFileDetail(data);
+    }).catch((error: { status?: number; name?: string }) => {
+      if (current !== detailGeneration.current || controller.signal.aborted || error?.name === "CanceledError") return;
+      setFileEvidenceError(error?.status === 403 || error?.status === 404 ? "当前账号无权查看该案件证据" : "文件活动证据暂时不可用");
+    });
+  };
+  const loadFileEvidence = (
+    detail: FileActivityCase,
+    kind: "observations" | "sources" | "objects" | "writers",
+    page: number,
+  ) => {
+    const current = detailGeneration.current;
+    const activityId = detail.activity_id;
+    const version = detail.publication_version;
+    const deviceId = detail.device_id;
+    detailAbort.current?.abort();
+    const controller = new AbortController();
+    detailAbort.current = controller;
+    setFileEvidenceError(undefined);
+    getFileActivityEvidence(activityId, kind, version, page, controller.signal).then(({ data }) => {
+      if (current !== detailGeneration.current || controller.signal.aborted) return;
+      if (data.activity_id !== activityId || data.publication_version !== version) return;
+      if (data.device_id && data.device_id !== deviceId) return;
+      const records = (data.records ?? data.items.map(item => (
+        typeof item === "string" ? { id: item, source_object_id: item, source_record_id: item } : item as FileActivityEvidenceRecord
+      )));
+      setFileEvidenceKind(kind);
+      setFileEvidencePage(data.page ?? page);
+      setFileEvidenceTotal(data.total ?? records.length);
+      setFileEvidence(currentItems => page > 1 ? [...currentItems, ...records] : records);
+    }).catch((error: { status?: number; name?: string }) => {
+      if (current !== detailGeneration.current || controller.signal.aborted || error?.name === "CanceledError") return;
+      setFileEvidenceError(error?.status === 409 ? "文件活动证据版本已变化，请重新读取" : error?.status === 403 || error?.status === 404 ? "当前账号无权查看该案件证据" : "续查来源失败");
+    });
+  };
   const options = (values: Record<string, string>) => Object.entries(values).map(([value, label]) => ({ value, label }));
   return (
     <Card title="调查工作台">
       <AuditSourcePanel />
       <Typography.Paragraph type="secondary">
-        共 {total + crossTotal + alertTotal} 项 · 端侧 {total} · 跨域 {crossTotal} · 单事件 {alertTotal}。按升级、超时和优先值排序，已办结案件排在最后。
+        共 {total + crossTotal + alertTotal} 项 · 端侧 {total} · 跨域 {crossTotal}
+        {crossTotal === 0 ? " · 当前无法判断成功外传" : ""} · 单事件 {alertTotal}
+        {fileActivityOpen ? ` · 文件线索 ${fileActivityTotal}` : ""}
+        {pendingTotal ? ` · 待核关联 ${pendingTotal}` : ""}。按升级、超时和优先值排序，已办结案件排在最后。
       </Typography.Paragraph>
       {eventId && <Tag closable onClose={() => { setSearch({}); setPage(1); }}>关联事件 {eventId}</Tag>}
       <Form layout="inline" style={{ gap: 8, marginBottom: 16 }}
@@ -304,9 +485,9 @@ export default function IncidentListPage() {
           for (const key of ["since", "until"] as const) {
             if (next[key]) next[key] = new Date(next[key]).toISOString();
           }
-          setEdited(false); setFilters({ ...next, priority: true }); setPage(1);
+          setEdited(false); setFilters({ ...next, priority: true }); setPage(1); setPendingPage(1);
         }}
-        onReset={() => { setEdited(false); setSearch({}); setFilters({ priority: true }); setPage(1); }}>
+        onReset={() => { setEdited(false); setSearch({}); setFilters({ priority: true }); setPage(1); setPendingPage(1); }}>
         {Object.entries({ device: "设备", account: "业务账号", rule: "规则或关系码",
           asset: "资产分类、别名或路径", investigator: "调查人" }).map(([name, label]) =>
           <Form.Item key={name} name={name}><Input style={{ width: 150 }} allowClear
@@ -330,25 +511,123 @@ export default function IncidentListPage() {
       {changed && <Alert type="info" showIcon message="有新增、升级或进度变化，当前保留原翻页顺序"
         action={<Button onClick={refresh}>查看最新排序</Button>} />}
       {active && <Modal open title={active.title} footer={null} onCancel={() => setActive(undefined)}>
-          <EventReferences ids={[active.event_id]} />
+          <EventReferences ids={[...new Set([active.event_id, ...(active.stages ?? []).map(stage => stage.event_id)])]} />
+          {active.readonly_review && <Alert type="info" showIcon
+            message={active.readonly_review.status_label ?? active.readonly_review.status}
+            description={`尝试 ${active.readonly_review.attempt_count} 次 · 代表来源 ${active.readonly_review.arrived ?? 0}/${active.readonly_review.expected ?? 0} · 不产生处置`} />}
+          {(active.stages ?? []).length > 1 && <>
+            <Typography.Paragraph>同一办理义务包含 {active.stages!.length} 个阶段，可分别打开原告警。</Typography.Paragraph>
+            {active.stages!.map(stage => <div key={stage.event_id}>
+              <Typography.Link onClick={() => navigate(`/events/${encodeURIComponent(stage.event_id)}`)}>
+                {stage.severity} · {stage.rule_id || stage.title}
+              </Typography.Link>
+            </div>)}
+            <Button onClick={() => {
+              const reason = "阶段证据需要分开办理";
+              void splitAlertTask(active.incident_id, reason).then(() => { setActive(undefined); refresh(); });
+            }}>拆分主任务</Button>
+          </>}
           <IncidentWorkPanel key={active.incident_id} id={active.incident_id}
             version={active.publication_version} task={active.work} reload={refresh} />
       </Modal>}
       <Table<Row> rowKey="incident_id" columns={columns} dataSource={queue}
         scroll={{ x: 1040 }}
         pagination={{ current: page, pageSize: 20, showSizeChanger: false,
-          total: Math.max(total + crossTotal + alertTotal, pendingTotal), onChange: setPage }}
-        locale={{ emptyText: "当前没有待调查案件" }} />
-      <Button loading={fileActivityLoading} onClick={() => void loadFileActivity()}>
+          total: total + crossTotal + alertTotal, onChange: setPage }}
+        locale={{ emptyText: loading ? "正在读取调查队列" : failed ? "案件列表加载失败" : "当前没有待调查案件" }} />
+      <Button loading={fileActivityLoading} onClick={() => { setFileSnapshot(undefined); void loadFileActivity(1, undefined); }}>
         查看文件活动案件
       </Button>
-      {(fileActivity.length > 0 || fileActivityTotal > 0 || fileActivityFailed) && <Card
+      {fileEvidenceError && !fileDetail && <Alert type="warning" showIcon message={fileEvidenceError} />}
+      {fileActivityOpen && <Card
         size="small" title={`文件活动案件 · ${fileActivityTotal}`} style={{ marginTop: 16 }}>
-        {fileActivityFailed && <Alert type="warning" showIcon message="文件活动案件暂时不可用" description="主调查队列不受影响，请稍后重试。" />}
-        {!fileActivityFailed && <Table<FileActivityCase> rowKey="activity_id" columns={fileActivityColumns}
-          dataSource={fileActivity} pagination={{ pageSize: 20, total: fileActivityTotal, showSizeChanger: false }}
-          scroll={{ x: 1200 }} locale={{ emptyText: "当前筛选范围没有文件活动案件" }} />}
+        <Typography.Paragraph type="secondary">
+          文件表只使用设备、时间、目录、风险、写者和撤回状态。规则、账号、调查人不作用于本表。
+          当前范围：{filters.device || "授权内全部设备"} · {fileDirectory || "全部目录"} · {fileRisk || "全部风险"} · {fileWriter || "全部写者"} · {fileState || "全部状态"}
+        </Typography.Paragraph>
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input aria-label="文件目录" placeholder="目录" value={fileDirectory} onChange={event => setFileDirectory(event.target.value)} style={{ width: 220 }} />
+          <Select allowClear aria-label="文件风险" placeholder="风险" style={{ width: 120 }} value={fileRisk} onChange={setFileRisk}
+            options={[{ value: "critical", label: "紧急" }, { value: "high", label: "高" }, { value: "medium", label: "中" }, { value: "low", label: "低" }]} />
+          <Select allowClear aria-label="写者归因" placeholder="写者" style={{ width: 120 }} value={fileWriter} onChange={setFileWriter}
+            options={[{ value: "unknown", label: "未知" }, { value: "pid_only", label: "仅 PID" }, { value: "candidate", label: "候选" }, { value: "confirmed", label: "已确认" }, { value: "conflict", label: "冲突" }]} />
+          <Select aria-label="文件状态" style={{ width: 120 }} value={fileState} onChange={setFileState}
+            options={[{ value: "active", label: "当前" }, { value: "withdrawn", label: "已撤回" }]} />
+        </Space>
+        {fileActivityStatus === "loading" && <Alert type="info" showIcon message="正在读取文件活动案件" />}
+        {fileActivityStatus === "failed" && <Alert type="warning" showIcon message="文件活动案件暂时不可用" description="主调查队列不受影响，请稍后重试。" />}
+        {fileActivityStatus === "forbidden" && <Alert type="warning" showIcon message="当前账号无权查看该范围的文件活动" />}
+        {fileActivityStatus === "stale" && <Alert type="warning" showIcon message="文件活动证据版本已变化，请重新读取" />}
+        {fileActivityStatus === "empty" && <Alert type="info" showIcon message="当前筛选范围没有文件活动案件" />}
+        {fileActivityStatus === "ready" && <>
+          {(fileDirectoryGroups.length ? fileDirectoryGroups.filter(group => group.case_count > 1) : []).map(group => (
+            <Typography.Paragraph key={`${group.device_id}|${group.directory}`} type="secondary">
+              {group.device_id} · {group.directory} · 重复 {group.case_count} 窗 ·
+              首次 {formatWhen(group.first_seen)} · 最近 {formatWhen(group.last_seen)} ·
+              趋势 {group.trend}{group.anomaly ? " · 有异常变化" : ""} ·
+              明细仍可在下表展开，不豁免该目录。
+            </Typography.Paragraph>
+          ))}
+          {!fileDirectoryGroups.length && Object.values(fileActivity.reduce<Record<string, FileActivityCase[]>>((groups, row) => {
+            const key = `${row.device_id}|${row.directory}`;
+            (groups[key] ??= []).push(row);
+            return groups;
+          }, {})).filter(rows => rows.length > 1 && rows.every(row =>
+            (row.assessment?.detected_level ?? "low") === "low")).map(rows => (
+            <Typography.Paragraph key={`${rows[0].device_id}|${rows[0].directory}`} type="secondary">
+              {rows[0].device_id} · {rows[0].directory} · 重复低风险 {rows.length} 窗 ·
+              首次 {formatWhen(rows.map(row => row.first_seen).sort()[0])} ·
+              最近 {formatWhen(rows.map(row => row.last_seen).sort()[rows.length - 1])} ·
+              明细仍可在下表展开，不豁免该目录。
+            </Typography.Paragraph>
+          ))}
+          <Table<FileActivityCase> rowKey="activity_id" columns={fileActivityColumns}
+          dataSource={fileActivity} pagination={{ current: fileActivityPage, pageSize: 20, total: fileActivityTotal, showSizeChanger: false,
+            onChange: page => void loadFileActivity(page, fileSnapshot) }}
+          scroll={{ x: 1200 }} />
+        </>}
       </Card>}
+      {fileDetail && <Modal open title={fileDetail.directory} footer={null} onCancel={closeFileDetail}>
+        <div>设备 {fileDetail.device_id} · 版本 {fileDetail.publication_version}</div>
+        <div>检测等级 {fileDetail.assessment?.detected_level ?? "未分级"} · 写者 {fileDetail.writer?.strength ?? "未知"}</div>
+        <div>
+          观察完整 {fileDetail.observation_count} · 预览 {fileDetail.observation_ids.length}
+          {" · "}对象完整 {fileDetail.object_count} · 预览 {fileDetail.object_ids.length}
+          {" · "}来源完整 {fileDetail.source_object_count ?? fileDetail.truncation?.sources?.total ?? fileDetail.source_object_ids.length}
+          {" · "}预览 {fileDetail.source_object_ids.length}
+          {fileDetail.evidence_truncated ? " · 摘要已截断，完整成员见续查" : ""}
+        </div>
+        {(fileDetail.assessment?.detected_level === "critical" || fileDetail.assessment?.detected_level === "high") &&
+          <Alert type="info" showIcon message="高风险文件窗口请回到主调查队列办理同一告警，不另建一份义务。" />}
+        {(fileDetail.security_event_ids ?? []).map(eventId => (
+          <div key={eventId}>
+            <Button type="link" onClick={() => navigate(`/events/${encodeURIComponent(eventId)}`)}>打开告警 {eventId}</Button>
+            <Button type="link" onClick={() => { setSearch({ event_id: eventId }); setPage(1); closeFileDetail(); }}>在调查队列中定位</Button>
+          </div>
+        ))}
+        <Space wrap>
+          <Button onClick={() => loadFileEvidence(fileDetail, "sources", 1)}>续查来源</Button>
+          <Button onClick={() => loadFileEvidence(fileDetail, "observations", 1)}>续查观察</Button>
+          <Button onClick={() => loadFileEvidence(fileDetail, "objects", 1)}>续查对象</Button>
+        </Space>
+        {fileEvidenceError && <Alert type="warning" showIcon message={fileEvidenceError} />}
+        {fileEvidence.length > 0 && <div>
+          已加载 {fileEvidence.length} / 完整 {fileEvidenceTotal} · 第 {fileEvidencePage} 页
+        </div>}
+        {fileEvidence.map(item => {
+          const key = String(item.id ?? item.source_object_id ?? item.observation_id ?? item.object_id);
+          const sourceId = item.source_record_id ?? item.source_object_id;
+          return <div key={`${fileEvidenceKind}-${key}`}>
+            {key}
+            {sourceId && <Button type="link" size="small" onClick={() => setOpenSourceId(sourceId)}>打开原始详情</Button>}
+          </div>;
+        })}
+        {fileEvidence.length < fileEvidenceTotal &&
+          <Button onClick={() => loadFileEvidence(fileDetail, fileEvidenceKind, fileEvidencePage + 1)}>下一页</Button>}
+        {openSourceId && <Modal open footer={null} width="min(1150px, 95vw)" onCancel={() => setOpenSourceId(null)} title="来源记录">
+          <ProbeTimelinePanel key={openSourceId} sourceRecordId={openSourceId} />
+        </Modal>}
+      </Modal>}
       {pending.length > 0 && (
         <Alert
           type="warning"
@@ -359,6 +638,13 @@ export default function IncidentListPage() {
             <PendingActivity key={note.note_id} note={note} />
           ))}
         />
+      )}
+      {pendingTotal > 0 && (
+        <div style={{ marginTop: 8 }}>
+          <Typography.Text type="secondary">尚未成立案件 · 独立分页</Typography.Text>
+          <Button disabled={pendingPage <= 1} onClick={() => setPendingPage(value => value - 1)}>上一页待核</Button>
+          <Button disabled={pendingPage * 20 >= pendingTotal} onClick={() => setPendingPage(value => value + 1)}>下一页待核</Button>
+        </div>
       )}
     </Card>
   );

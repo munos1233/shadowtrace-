@@ -1,7 +1,7 @@
 /** F2/F3: command outbox / receipt readback view. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Card, Input, Select, Space, Table, Tag, message } from "antd";
+import { Alert, Button, Card, Input, Select, Space, Table, Tag, Typography, message } from "antd";
 import { ReloadOutlined, SearchOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import OperationCatalogPanel from "../components/fleet/OperationCatalogPanel";
@@ -200,6 +200,7 @@ export default function CommandOutboxPage() {
       }
     >
       {error ? <Alert type="error" message={error} style={{ marginBottom: 12 }} /> : null}
+      {deviceId && <Typography.Paragraph type="secondary">当前设备 {deviceId} · 命令和回执保留设备与事件上下文</Typography.Paragraph>}
       {deviceId && !devices.some(d => d.connector_id === deviceId && ["offline", "never_connected"].includes(d.status)) &&
         <OperationCatalogPanel key={deviceId} deviceId={deviceId} revision={catalogRevision} />}
       <Space style={{ marginBottom: 12 }}>
@@ -230,6 +231,7 @@ export default function CommandOutboxPage() {
         columns={columns}
         dataSource={receipts}
         pagination={false}
+        scroll={{ x: 960 }}
       />
       <Space>
         共 {total} 个命令 · 第 {pages.length || 1} 页

@@ -11,7 +11,7 @@ import socket
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Path, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Query, status
 from sqlalchemy import exc as sa_exc
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -95,6 +95,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["events"])
+
+
+@router.get("/events/telemetry-status")
+async def telemetry_status(
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+) -> dict[str, Any]:
+    """报告当前授权范围的遥测聚合进度，不触发读时补算。"""
+    from app.api.v1 import incidents
+    from app.services.telemetry_board import maintenance_status
+
+    scope = incidents._scope(principal)
+    if scope is not None and not scope[1]:
+        raise HTTPException(404, "设备不可访问")
+    async with session_factory() as session:
+        result = await maintenance_status(session, scope)
+    incidents._check_scope(principal, scope)
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -760,12 +778,24 @@ async def list_events(
 @router.get("/events/raw-sources", response_model=board.RawSourcePage)
 async def list_raw_probe_sources(
     principal: ReadPrincipal,
-    filters: Annotated[board.BoardFilters, Query()],
+    filters: Annotated[board.RawSourceFilters, Query()],
     event_service: EventService = Depends(get_event_service),
 ) -> board.RawSourcePage:
     scope = _board_scope(principal)
     async with event_service.session_factory() as db:
         return await board.list_raw_sources(db, scope, filters)
+
+
+@router.get("/events/raw-sources/total", response_model=board.BoardTotalResponse)
+async def count_raw_probe_sources(
+    principal: ReadPrincipal,
+    filters: Annotated[board.RawSourceFilters, Query()],
+    event_service: EventService = Depends(get_event_service),
+) -> board.BoardTotalResponse:
+    scope = _board_scope(principal)
+    async with event_service.session_factory() as db:
+        total, snapshot_at = await board.count_raw_sources(db, scope, filters)
+    return board.BoardTotalResponse(total=total, snapshot_at=snapshot_at)
 
 
 @router.get("/events/alert-groups", response_model=board.AlertGroupPage)
@@ -777,6 +807,18 @@ async def list_alert_groups(
     scope = _board_scope(principal)
     async with event_service.session_factory() as db:
         return await board.list_groups(db, scope, filters)
+
+
+@router.get("/events/alert-groups/total", response_model=board.BoardTotalResponse)
+async def count_alert_groups_endpoint(
+    principal: ReadPrincipal,
+    filters: Annotated[board.GroupFilters, Query()],
+    event_service: EventService = Depends(get_event_service),
+) -> board.BoardTotalResponse:
+    scope = _board_scope(principal)
+    async with event_service.session_factory() as db:
+        total = await board.count_groups(db, scope, filters)
+    return board.BoardTotalResponse(total=total)
 
 
 @router.get("/events/alert-groups/{group_id}/members", response_model=board.GroupMemberPage)
@@ -995,8 +1037,45 @@ async def get_event(
         outstanding_side_effect_count=side_effect_fields["outstanding_side_effect_count"],
         gate_applicable_outstanding_count=side_effect_fields["gate_applicable_outstanding_count"],
         outstanding_side_effects=side_effect_fields["outstanding_side_effects"],
+        investigation_capability=await _event_capability(event, principal),
         **_guidance_fields(event, get_settings()),
     )
+
+
+async def _event_capability(event: Any, principal: Principal) -> dict[str, Any]:
+    from app.core.probe_access import probe_access_policy
+    from app.services.investigation_capability import investigation_capability
+
+    version = getattr(event, "investigation_version", None)
+    factory = _try_get_session_factory()
+    if factory is not None:
+        async with factory() as db:
+            loaded = await db.scalar(
+                select(orm.SecurityEvent.investigation_version).where(
+                    orm.SecurityEvent.event_id == event.event_id
+                )
+            )
+            if loaded is not None:
+                version = loaded
+    return investigation_capability(
+        principal=principal,
+        event=event,
+        settings=get_settings(),
+        policy=probe_access_policy(),
+        evidence_version=version,
+    )
+
+
+@router.get("/events/{event_id}/investigation-capability")
+async def get_investigation_capability(
+    event_id: str,
+    principal: ReadPrincipal,
+    event_service: EventService = Depends(get_event_service),
+) -> dict[str, Any]:
+    event = await event_service.get_event(event_id)
+    if event is None:
+        raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
+    return await _event_capability(event, principal)
 
 
 def _guidance_fields(event: Any, settings: Any) -> dict[str, Any]:
@@ -1396,6 +1475,19 @@ async def investigate_event(
     generate_report = body.generate_report if body is not None else True
     force_replan = bool(body.force_replan) if body else False
     orchestration_mode = (settings.orchestration_mode or "graph").strip().lower()
+    capability = await _event_capability(event, principal)
+    if body is not None and body.evidence_version is not None:
+        if body.evidence_version != capability["evidence_version"]:
+            raise HTTPException(409, "证据版本已变化，请重新确认")
+    if body is not None and body.policy_version:
+        if body.policy_version != capability["policy_version"]:
+            raise HTTPException(409, "调查策略版本已变化，请重新确认")
+    if not capability["can_analyze"]:
+        reasons = capability["disabled_reasons"]
+        reason = reasons[0] if reasons else "当前不能发起调查"
+        raise HTTPException(403, reason)
+    if include_response and not capability["can_propose_response"]:
+        raise HTTPException(403, "当前不能提交处置方案")
     if orchestration_mode == "analysis_only" and include_response:
         raise ValidationError(
             "include_response_execution is unavailable when ORCHESTRATION_MODE=analysis_only",

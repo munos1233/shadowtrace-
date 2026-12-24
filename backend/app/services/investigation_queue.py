@@ -6,8 +6,8 @@ import secrets
 from datetime import timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import String, cast, delete, func, insert, literal, select, text
-from sqlalchemy.dialects.postgresql import ARRAY, array
+from sqlalchemy import String, cast, delete, func, insert, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 
 from app.db.models import QueueSnapshot as Snapshot
 
@@ -98,60 +98,52 @@ async def page_of(db, combined, *, principal, devices, filters, page, size, toke
             raise HTTPException(409, "调查队列已过期或可见范围变化，请刷新首页")
         changed = result.changed
     else:
-        key = secrets.token_urlsafe(24)
-        created = (
-            insert(Snapshot)
-            .from_select(
-                [
-                    "token",
-                    "actor",
-                    "scope",
-                    "expires_at",
-                    "ordered_ids",
-                    "signature",
-                    "family_counts",
-                ],
-                select(
-                    literal(key),
-                    literal(actor),
-                    literal(scope),
-                    func.now() + TTL,
-                    a.ids,
-                    a.signature,
-                    array([a.probe, a.cross, a.alert]),
-                ).where(a.probe + a.cross + a.alert > size),
-            )
-            .returning(Snapshot.token)
-            .cte("new_snapshot")
-        )
-        result = (
+        # 单页命中时保持纯只读事务，不触发任何 queue_snapshot 写锁或清理 DELETE。
+        read = (
             await db.execute(
                 select(
                     a.probe,
                     a.cross,
                     a.alert,
-                    a.ids[start + 1 : start + size].label("ids"),
-                    select(created.c.token).scalar_subquery().label("token"),
+                    a.ids,
+                    a.signature,
                 )
             )
         ).one()
-        token = result.token
-        # 并发清理跳过其他事务持锁的快照。过期令牌即使尚未回收也无法读取。
-        expired = select(Snapshot.token).where(Snapshot.expires_at <= func.now()).limit(64)
-        excess = (
-            select(Snapshot.token)
-            .where(Snapshot.actor == actor)
-            .order_by(Snapshot.expires_at.desc(), Snapshot.token)
-            .offset(MAX_SNAPSHOTS)
-        )
-        stale = (
-            select(Snapshot.token)
-            .where(Snapshot.token.in_(expired.union_all(excess)))
-            .with_for_update(skip_locked=True)
-        )
-        await db.execute(
-            delete(Snapshot)
-            .where(Snapshot.token.in_(stale))
-            .execution_options(synchronize_session=False)
-        )
+        all_ids = list(read.ids or [])
+        total = int(read.probe or 0) + int(read.cross or 0) + int(read.alert or 0)
+        page_ids = all_ids[start : start + size]
+        if total > size:
+            key = secrets.token_urlsafe(24)
+            await db.execute(
+                insert(Snapshot).values(
+                    token=key,
+                    actor=actor,
+                    scope=scope,
+                    expires_at=func.now() + TTL,
+                    ordered_ids=all_ids,
+                    signature=read.signature,
+                    family_counts=[read.probe, read.cross, read.alert],
+                )
+            )
+            token = key
+            # 仅在新建快照时顺带清理过期/超额令牌，避免稳态读请求在 queue_snapshot 上竞争写锁。
+            expired = select(Snapshot.token).where(Snapshot.expires_at <= func.now()).limit(64)
+            excess = (
+                select(Snapshot.token)
+                .where(Snapshot.actor == actor)
+                .order_by(Snapshot.expires_at.desc(), Snapshot.token)
+                .offset(MAX_SNAPSHOTS)
+            )
+            stale = (
+                select(Snapshot.token)
+                .where(Snapshot.token.in_(expired.union_all(excess)))
+                .with_for_update(skip_locked=True)
+            )
+            await db.execute(
+                delete(Snapshot)
+                .where(Snapshot.token.in_(stale))
+                .execution_options(synchronize_session=False)
+            )
+        return page_ids, (read.probe, read.cross, read.alert), token, changed
     return result.ids or [], (result.probe, result.cross, result.alert), token, changed

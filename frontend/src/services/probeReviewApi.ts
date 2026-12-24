@@ -39,6 +39,8 @@ export interface ReviewState {
   can_review: boolean;
   can_request: boolean;
   model: string | null;
+  model_state?: string;
+  price_status?: string;
   attestable: string[];
   current: ReviewSnapshot;
   delta: Delta;

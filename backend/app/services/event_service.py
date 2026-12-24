@@ -649,7 +649,12 @@ class EventService:
                 )
         for merged_event_id in bundle.merged_event_ids:
             await self._store.delete_cached_context(merged_event_id)
-        return _ingest_result_from_bundle(bundle)
+        result = _ingest_result_from_bundle(bundle)
+        if result.accepted and result.source_record_id:
+            from app.services.readonly_review import recheck_source_record
+
+            await recheck_source_record(self._session_factory, result.source_record_id)
+        return result
 
     async def create_event_from_source(
         self, primary_ref: SourceReference, **kwargs: Any
@@ -2895,6 +2900,9 @@ class EventService:
             existing.current_state_version += 1
             if source.normalized:
                 existing.normalized = source.normalized
+            from app.services.telemetry_board import stamp_source_board
+
+            stamp_source_board(existing)
             await session.flush()
             return existing, "update"
 
@@ -2924,6 +2932,9 @@ class EventService:
         )
         session.add(obj)
         await session.flush()
+        from app.services.telemetry_board import stamp_source_board
+
+        stamp_source_board(obj)
         return obj, "insert"
 
     async def _resolve_policy(

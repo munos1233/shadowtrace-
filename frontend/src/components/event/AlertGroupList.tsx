@@ -201,12 +201,14 @@ export default function AlertGroupList({
                 <Col xs={24} lg={10}>
                   <Space wrap size={4}>
                     <SeverityTag severity={group.severity} />
+                    <Typography.Text strong>{group.device_id}</Typography.Text>
                     <Typography.Text strong>{group.event_name}</Typography.Text>
                     {group.rule_id && <Tag color="geekblue" style={{ whiteSpace: "normal" }}>{group.rule_id}</Tag>}
                   </Space>
-                  <div>{group.event_type} · {group.subject || "主体未知"}</div>
+                  <div>{group.event_type} · {group.subject || "主体未知"} · 设备 {group.device_id}</div>
                   <Typography.Text type="secondary">
                     来源：{group.source_product || "未知"} · {group.tenant_id} / {group.device_id}
+                    {group.representative_event_id ? ` · 事件 ${group.representative_event_id}` : ""}
                   </Typography.Text>
                 </Col>
                 <Col xs={24} sm={13} lg={8}>

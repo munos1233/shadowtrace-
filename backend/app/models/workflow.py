@@ -94,9 +94,36 @@ EVENT_TOKEN_BUDGET = 100_000
 EVENT_COST_BUDGET_USD = 5.0
 PER_AGENT_TOKEN_CAP = 20_000
 # Per-model (prompt_per_1k_tokens, completion_per_1k_tokens) USD prices.
-MODEL_PRICE_TABLE: dict[str, tuple[float, float]] = {
-    "mock-model": (0.0, 0.0),
+# Catalog entries also record provider, aliases, version, currency and billing mode.
+MODEL_PRICE_CATALOG: dict[str, dict[str, object]] = {
+    "mock-model": {
+        "provider": "local",
+        "aliases": ("mock", "mock-model"),
+        "price_version": "2026-12-24",
+        "currency": "USD",
+        "prompt_per_1k": 0.0,
+        "completion_per_1k": 0.0,
+        "unit": "1k_tokens",
+        "billing": "zero",
+    },
+    "fixture-model": {
+        "provider": "local-fixture",
+        "aliases": ("fixture-model",),
+        "price_version": "2026-12-24",
+        "currency": "USD",
+        "prompt_per_1k": 0.0,
+        "completion_per_1k": 0.0,
+        "unit": "1k_tokens",
+        "billing": "zero",
+    },
 }
+MODEL_PRICE_TABLE: dict[str, tuple[float, float]] = {
+    name: (float(entry["prompt_per_1k"]), float(entry["completion_per_1k"]))
+    for name, entry in MODEL_PRICE_CATALOG.items()
+}
+for _name, _entry in MODEL_PRICE_CATALOG.items():
+    for _alias in _entry["aliases"]:
+        MODEL_PRICE_TABLE.setdefault(str(_alias), MODEL_PRICE_TABLE[_name])
 
 # Severity multipliers for allocate_event_budget (adaptive investigation).
 EVENT_BUDGET_SEVERITY_MULTIPLIER: dict[str, float] = {

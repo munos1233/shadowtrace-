@@ -484,6 +484,12 @@ class EvidenceProjection:
                     )
                     inserted_ids.append(row.source_record_id)
                 await session.flush()
+                from app.services.telemetry_board import stamp_source_board
+
+                for record_id in inserted_ids:
+                    created = await session.get(orm.SourceObject, record_id)
+                    if created is not None:
+                        stamp_source_board(created)
                 return inserted_ids
 
     async def _source_rows(

@@ -18,6 +18,8 @@ import {
 } from "@ant-design/icons";
 import { useApprovalStore } from "../stores/approvalStore";
 import GlobalSearchBox from "../components/search/GlobalSearchBox";
+import RealtimeStatus from "../components/RealtimeStatus";
+import { getAccess, type AccessSnapshot } from "../services/accessApi";
 
 const { Header, Sider, Content } = Layout;
 
@@ -35,9 +37,21 @@ const menuItems = [
 
 const scopedMenu = import.meta.env.VITE_PROBE_SCOPED === "true";
 const probePages = new Set(["/events", "/incidents", "/approvals", "/fleet", "/commands"]);
+const pageKey: Record<string, keyof AccessSnapshot["pages"]> = {
+  "/events": "events",
+  "/incidents": "incidents",
+  "/approvals": "approvals",
+  "/tools-audit": "tools_audit",
+  "/fleet": "fleet",
+  "/commands": "commands",
+  "/knowledge/reviews": "knowledge",
+  "/detection/governance": "governance",
+  "/dashboard": "dashboard",
+};
 
 export default function MainLayout() {
   const [collapsed, setCollapsed] = useState(false);
+  const [access, setAccess] = useState<AccessSnapshot["pages"]>();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -55,6 +69,18 @@ export default function MainLayout() {
     initGlobalListener();
     return () => stopPolling();
   }, [initGlobalListener, stopPolling]);
+
+  useEffect(() => {
+    getAccess().then(({ data }) => setAccess(data.pages)).catch(() => setAccess(undefined));
+  }, []);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 480px)");
+    const sync = () => setCollapsed(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
 
   const selectedKey = menuItems.find(({ key }) =>
     key === location.pathname || location.pathname.startsWith(`${key}/`),
@@ -83,32 +109,38 @@ export default function MainLayout() {
           theme="dark"
           mode="inline"
           selectedKeys={[selectedKey]}
-          items={scopedMenu ? menuItems.filter(({ key }) => probePages.has(key)) : menuItems}
+          items={menuItems.filter(({ key }) => {
+            if (access) return access[pageKey[key]] !== false;
+            return scopedMenu ? probePages.has(key) : true;
+          })}
           onClick={({ key }) => navigate(key)}
         />
       </Sider>
-      <Layout>
+      <Layout style={{ minWidth: 0 }}>
         <Header className="shadowtrace-header"
           style={{
             background: "#fff",
-            padding: "0 24px",
+            padding: "0 16px",
             borderBottom: "1px solid #f0f0f0",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
             fontSize: 16,
             fontWeight: 500,
           }}
         >
           <span>ShadowTrace — 多 Agent 安全运营系统</span>
           <Space size="middle">
-            {!scopedMenu && <GlobalSearchBox />}
+            <RealtimeStatus />
+            {(!access || access.knowledge) && !scopedMenu && <GlobalSearchBox />}
             <Badge count={unreadCount} overflowCount={99} onClick={handleBellClick}>
               <BellOutlined style={{ fontSize: 18, cursor: "pointer" }} />
             </Badge>
           </Space>
         </Header>
-        <Content style={{ margin: 16 }}>
+        <Content style={{ margin: 16, minWidth: 0, overflowX: "hidden" }}>
           <Outlet />
         </Content>
       </Layout>

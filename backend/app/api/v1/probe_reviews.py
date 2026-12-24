@@ -20,7 +20,7 @@ from app.core.probe_access import PROBE_PRODUCTS, probe_access_policy
 from app.db.models import ProbeEvidenceReview as Review
 from app.db.session import get_session_factory
 from app.orchestration.convergence_guard import ConvergenceGuard
-from app.services.budget_service import BudgetService
+from app.services.budget_service import BudgetService, lookup_model_price
 from app.services.probe_review import GAP_LABELS, assess, compare, digest, snapshot
 
 router = APIRouter()
@@ -79,7 +79,13 @@ async def _current(event_id: str, principal: Principal, previous: dict | None):
             and principal.has_any_role([ROLE_ANALYST, ROLE_APPROVER])
         ),
         "attestable": sorted(attestable),
-        "model": get_settings().llm_primary_model if get_settings().llm_mode != "mock" else None,
+        "model": get_settings().llm_primary_model,
+        "model_state": "mock" if get_settings().llm_mode == "mock" else "configured",
+        "price_status": (
+            "模拟不计费"
+            if get_settings().llm_mode == "mock"
+            else lookup_model_price(get_settings().llm_primary_model)["status"]
+        ),
     }
 
 
@@ -93,6 +99,26 @@ async def _history(event_id: str) -> list[Review]:
                 .limit(6)
             )
         )
+
+
+@router.get("/events/{event_id}/readonly-reviews")
+async def read_readonly_reviews(event_id: str, principal: ReadPrincipal) -> dict:
+    await _current(event_id, principal, None)
+    async with get_session_factory()() as db:
+        from app.db.models import ProbeReadonlyReview
+        from app.services.readonly_review import review_view
+
+        plans = list(
+            await db.scalars(
+                select(ProbeReadonlyReview)
+                .where(ProbeReadonlyReview.event_id == event_id)
+                .order_by(ProbeReadonlyReview.version.desc())
+            )
+        )
+    return {
+        "event_id": event_id,
+        "items": [review_view(row) for row in plans],
+    }
 
 
 @router.get(_PATH)
@@ -122,8 +148,6 @@ async def read_reviews(event_id: str, principal: ReadPrincipal) -> dict:
 
 async def _analyse(event_id: str, current: dict, previous: dict | None):
     settings = get_settings()
-    if settings.llm_mode == "mock":
-        raise HTTPException(503, "未启用真实研判模型，可先保存基线")
     wm = await _get_wm()
     client = get_llm_client(
         settings=settings,
@@ -172,6 +196,9 @@ async def _save(event_id: str, principal: Principal, body: ReviewRequest) -> dic
         return {"revision": revision, "reused": True}
     assessment = None
     if body.mode == "analyse":
+        latest = await _current(event_id, principal, previous)
+        if not latest["can_review"]:
+            raise HTTPException(403, "没有本设备研判权限")
         # Compare against the last distinct version, not an identical saved checkpoint.
         baseline = next((row.snapshot for row in rows if row.fingerprint != fingerprint), None)
         assessment = await _analyse(event_id, current, baseline)

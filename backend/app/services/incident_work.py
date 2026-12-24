@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, literal, select, true
+from sqlalchemy import and_, case, func, literal, select, true, tuple_
 
 from app.core.probe_access import PROBE_PRODUCTS, probe_access_policy
 from app.db import models as orm
@@ -71,16 +71,24 @@ class Urgent(orm.Base):
         )
         .where(
             ref["source_product"].astext.in_(PROBE_PRODUCTS),
-            and_(
-                Event.severity.in_(("critical", "high")),
-                Event.status != "closed",
-                Event.closed_at.is_(None),
-            )
-            | select(1)
+            tuple_(ref["source_tenant_id"].astext, Event.event_id).in_(
+                select(ref["source_tenant_id"].astext, Event.event_id)
+                .where(
+                    ref["source_product"].astext.in_(PROBE_PRODUCTS),
+                    Event.severity.in_(("critical", "high")),
+                    Event.status != "closed",
+                    Event.closed_at.is_(None),
+                )
+                .union(
+                    select(Duty.source_tenant_id, Duty.event_id).where(Duty.pending.is_(True))
+                )
+            ),
+            ~select(1)
             .where(
-                Duty.source_tenant_id == ref["source_tenant_id"].astext,
-                Duty.event_id == Event.event_id,
-                Duty.pending,
+                orm.ProbeInvestigationGroup.source_tenant_id == ref["source_tenant_id"].astext,
+                orm.ProbeInvestigationGroup.split.is_(False),
+                orm.ProbeInvestigationGroup.primary_event_id != Event.event_id,
+                orm.ProbeInvestigationGroup.member_event_ids.op("?")(Event.event_id),
             )
             .correlate(Event)
             .exists(),
@@ -89,7 +97,7 @@ class Urgent(orm.Base):
     )
 
 
-def standalone(tenant, devices):
+def standalone(tenant, devices, *, has_probe: bool = True, has_cross: bool = True):
     # 只折叠到本人可见、仍然有效且强引用同一来源的案件，避免隐藏告警或泄露其他设备。
     def linked(table):
         q = (
@@ -107,7 +115,12 @@ def standalone(tenant, devices):
             q = q.where(readable(table.observation_ids, tenant, devices))
         return q.correlate(Urgent).exists()
 
-    return ~linked(Probe) & ~linked(Cross)
+    clauses = []
+    if has_probe:
+        clauses.append(~linked(Probe))
+    if has_cross:
+        clauses.append(~linked(Cross))
+    return and_(*clauses) if clauses else true()
 
 
 async def _recover_assignment(db, row):
@@ -315,8 +328,9 @@ async def attach_obligations(db, tenant, incident_id, event_ids):
 
 def projection(table, stmt, tenant, investigate):
     last = latest(table)
-    required = (
-        select(1)
+    # 单次 LATERAL 索引探测替代 5 处重复关联子查询，保持相同待核义务语义并大幅缩减规划开销。
+    duty_lat = (
+        select(literal(True).label("pending"))
         .where(
             Duty.source_tenant_id == table.source_tenant_id,
             Duty.incident_ids.contains(
@@ -324,9 +338,11 @@ def projection(table, stmt, tenant, investigate):
             ),
             Duty.pending,
         )
+        .limit(1)
         .correlate(table)
-        .exists()
+        .lateral("duty_pending")
     )
+    required = func.coalesce(duty_lat.c.pending, False)
     state, due, overdue = expressions(table, last.c, required)
     current = last.c.publication_version == table.publication_version
     owner = (
@@ -334,8 +350,9 @@ def projection(table, stmt, tenant, investigate):
     )
     assignee = case((last.c.state == "escalated", last.c.details["assignee"].astext))
     allowed = permission(table, tenant, investigate) if investigate else False
+    joined = table.__table__.outerjoin(last, true()).outerjoin(duty_lat, true())
     return (
-        stmt.outerjoin(last, true()).add_columns(
+        stmt.select_from(joined).add_columns(
             state.label("work_state"),
             due.label("due_at"),
             overdue.label("overdue"),

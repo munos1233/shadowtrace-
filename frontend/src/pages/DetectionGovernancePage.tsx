@@ -488,7 +488,7 @@ export default function DetectionGovernancePage() {
         <Alert
           type="error"
           showIcon
-          message="制品加载失败"
+          message={loadError?.includes("无权") || loadError?.includes("授权") ? "当前账号无权查看影子治理" : "制品加载失败"}
           description={loadError}
           action={
             <Button data-testid="detection-governance-retry" onClick={() => void loadArtifact()}>

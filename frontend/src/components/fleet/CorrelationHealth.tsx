@@ -95,7 +95,7 @@ export default function CorrelationHealth() {
         {" · "}最老补算 {duration(health.shadow_oldest_ms)} · 未读完的规则 {last?.shadow?.limited_rules ?? 0}
         {last?.shadow?.first_unread && ` · 最早未读 ${new Date(last.shadow.first_unread).toLocaleString()}`}</div>
       {health.shadow_governance && <div>
-        影子治理 · {labels[health.shadow_governance.status] ?? health.shadow_governance.status} ·
+        影子治理 · {health.shadow_governance.status === "unconfigured" ? "未运行" : (labels[health.shadow_governance.status] ?? health.shadow_governance.status)} ·
         覆盖 {health.shadow_governance.coverage_complete ? "完整" : "待核"} ·
         未解决错误 {health.shadow_governance.unresolved_error_count} ·
         已恢复 {health.shadow_governance.resolved_error_count} ·

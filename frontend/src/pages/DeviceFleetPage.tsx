@@ -1,4 +1,5 @@
 import AuditSourcePanel from "../components/fleet/AuditSourcePanel";
+import BehaviorCoveragePanel from "../components/fleet/BehaviorCoveragePanel";
 /** F1: live device fleet view — sessions, capabilities, inventory / net / coverage. */
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
@@ -347,6 +348,7 @@ function DeviceDetails({ deviceId, revision, archived, command }: {
         {(net) => <NetworkPanel net={net} />}
       </DevicePanel>
       <AuditSourcePanel deviceId={deviceId} />
+      <BehaviorCoveragePanel key={revision} deviceId={deviceId} />
     </Space>
   );
 }
@@ -478,7 +480,9 @@ export default function DeviceFleetPage() {
       {snapshot && snapshot.data.length > 0 && (
         <>
           <Typography.Paragraph type="secondary">
-            展开探针设备可查看心跳与采集覆盖、软件清单和网络环境。
+            异常设备 {snapshot.data.filter(item => item.health === "degraded" || item.health === "offline" || item.status === "offline").length} 台 ·
+            在线 {snapshot.data.filter(item => (item.health ?? item.status) === "online").length} 台。
+            先看状态与最近通信，再展开采集、资产、覆盖和处置。
           </Typography.Paragraph>
           <Table
             rowKey="connector_id"
@@ -486,6 +490,7 @@ export default function DeviceFleetPage() {
             columns={columns}
             dataSource={snapshot.data}
             pagination={false}
+            scroll={{ x: 960 }}
             expandable={{
               rowExpandable: (record) => record.source_product === "ohos_probe" && record.status !== "never_connected",
               expandedRowRender: (record, _index, _indent, expanded) => (

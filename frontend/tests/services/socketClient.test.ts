@@ -54,6 +54,17 @@ describe("socketClient", () => {
     );
   });
 
+  it("defaults to the current page origin instead of port 8000", async () => {
+    const { io } = await import("socket.io-client");
+    const { socketClient } = await import("../../src/services/socketClient");
+    socketClient.connect();
+    expect(io).toHaveBeenCalledWith(
+      `${window.location.origin}/events`,
+      expect.anything(),
+    );
+    expect(String(vi.mocked(io).mock.calls[0]?.[0])).not.toContain(":8000");
+  });
+
   it("uses the configured dev bearer token for handshake auth", async () => {
     vi.stubEnv("VITE_DEV_AUTH_TOKEN", "socket-test-token");
     const { io } = await import("socket.io-client");

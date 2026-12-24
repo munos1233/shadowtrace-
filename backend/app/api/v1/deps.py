@@ -25,6 +25,26 @@ if TYPE_CHECKING:
     from app.services.execution_job_query_service import ExecutionJobQueryService
 
 logger = logging.getLogger(__name__)
+_PLAYBOOK_NOTICE: dict[str, object] = {"key": None, "count": 0}
+
+
+def note_playbook_resources(resources) -> None:
+    if resources.status == "ready":
+        return
+    notice = (resources.status, tuple(resources.reasons), resources.active_release_id)
+    _PLAYBOOK_NOTICE["count"] = int(_PLAYBOOK_NOTICE["count"] or 0) + 1
+    if _PLAYBOOK_NOTICE["key"] != notice:
+        _PLAYBOOK_NOTICE["key"] = notice
+        logger.warning(
+            "Playbook resources not ready during investigation stack build",
+            extra={
+                "status": resources.status,
+                "reasons": list(resources.reasons),
+                "mode": resources.mode,
+                "active_release_id": resources.active_release_id,
+                "repeat_count": _PLAYBOOK_NOTICE["count"],
+            },
+        )
 
 # --------------------------------------------------------------------------- #
 # Lazy singletons (session factory owned by SessionProvider — ISSUE-118)
@@ -1045,16 +1065,7 @@ async def _build_investigation_agents() -> dict[str, Any]:
         embed_service=embed_service,
     )
     playbook_resources = await probe_playbook_resources(playbook_resources, settings=settings)
-    if playbook_resources.status != "ready":
-        logger.warning(
-            "Playbook resources not ready during investigation stack build",
-            extra={
-                "status": playbook_resources.status,
-                "reasons": list(playbook_resources.reasons),
-                "mode": playbook_resources.mode,
-                "active_release_id": playbook_resources.active_release_id,
-            },
-        )
+    note_playbook_resources(playbook_resources)
     knowledge_release_service = KnowledgeReleaseService(
         session_factory,
         store=knowledge_store,

@@ -806,6 +806,9 @@ class SourceIngester:
                         existing.source_sync_state = "synced"
                         if projected:
                             existing.normalized = projected
+                        from app.services.telemetry_board import stamp_source_board
+
+                        stamp_source_board(existing)
                         await session.flush()
                         idempotent = True
                 else:
@@ -837,6 +840,11 @@ class SourceIngester:
                         )
                     )
                     await session.flush()
+                    from app.services.telemetry_board import stamp_source_board
+
+                    created = await session.get(orm.SourceObject, record_id)
+                    if created is not None:
+                        stamp_source_board(created)
                     idempotent = False
 
         # Supporting object is now committed: re-enrich the parent event's entities

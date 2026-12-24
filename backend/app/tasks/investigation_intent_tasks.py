@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 DISPATCH_INTENTS_TASK = "shadowtrace.dispatch_investigation_intents"
 RECONCILE_INTENTS_TASK = "shadowtrace.reconcile_investigation_intents"
+CONSUME_READONLY_TASK = "shadowtrace.consume_readonly_reviews"
 INTENT_QUEUE = "investigation"
 
 
@@ -80,10 +81,32 @@ def reconcile_investigation_intents() -> dict[str, Any]:
     return asyncio.run(_reconcile_once_async())
 
 
+async def _consume_readonly_async() -> dict[str, Any]:
+    from app.services.readonly_review import consume_readonly_reviews
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            return await consume_readonly_reviews(session)
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name=CONSUME_READONLY_TASK,
+    acks_late=True,
+    soft_time_limit=120,
+    queue=INTENT_QUEUE,
+)
+def consume_readonly_reviews_task() -> dict[str, Any]:
+    """Claim ready readonly reviews and publish results without disposition."""
+    return asyncio.run(_consume_readonly_async())
+
+
 __all__ = [
+    "CONSUME_READONLY_TASK",
     "DISPATCH_INTENTS_TASK",
     "INTENT_QUEUE",
     "RECONCILE_INTENTS_TASK",
+    "consume_readonly_reviews_task",
     "dispatch_pending_investigation_intents",
     "reconcile_investigation_intents",
 ]

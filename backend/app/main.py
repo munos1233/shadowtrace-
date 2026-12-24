@@ -119,6 +119,47 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     scan_task = asyncio.create_task(_approval_timeout_scan_loop())
 
+    async def _readonly_review_loop() -> None:
+        from app.db.session import get_session_factory
+        from app.services.readonly_review import consume_readonly_reviews
+
+        while True:
+            await asyncio.sleep(15)
+            try:
+                factory = get_session_factory()
+                async with factory() as session:
+                    async with session.begin():
+                        await consume_readonly_reviews(session)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("readonly review consume failed")
+
+    readonly_task = asyncio.create_task(_readonly_review_loop())
+
+    async def _telemetry_board_loop() -> None:
+        from app.db.session import get_session_factory
+        from app.services.telemetry_board import run_telemetry_maintenance_once
+
+        while True:
+            await asyncio.sleep(2)
+            try:
+                factory = get_session_factory()
+                async with factory() as session, session.begin():
+                    await run_telemetry_maintenance_once(
+                        session, backfill_limit=1000, dirty_limit=32
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("telemetry board maintenance failed")
+
+    telemetry_task = (
+        asyncio.create_task(_telemetry_board_loop())
+        if settings.telemetry_inline_maintenance_enabled
+        else None
+    )
+
     if settings.opensearch_enabled:
         try:
             from app.api.v1.deps import _get_opensearch_client
@@ -146,8 +187,16 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         if probe_server is not None:
             await probe_server.stop()
         scan_task.cancel()
+        readonly_task.cancel()
+        if telemetry_task is not None:
+            telemetry_task.cancel()
         with suppress(asyncio.CancelledError):
             await scan_task
+        with suppress(asyncio.CancelledError):
+            await readonly_task
+        if telemetry_task is not None:
+            with suppress(asyncio.CancelledError):
+                await telemetry_task
         await _socketio_manager.stop()
         await shutdown_health_clients()
         await dispose_session_provider()

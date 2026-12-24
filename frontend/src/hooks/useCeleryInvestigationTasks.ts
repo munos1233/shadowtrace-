@@ -9,6 +9,26 @@ import {
 
 const POLL_INTERVAL_MS = 3_000;
 const MAX_POLL_FAILURES = 5;
+const TRACK_STORE = "soc.investigation.tracks";
+
+function readStoredTracks(): Map<string, CeleryInvestigationTrack> {
+  try {
+    const raw = sessionStorage.getItem(TRACK_STORE);
+    if (!raw) return new Map();
+    const rows = JSON.parse(raw) as CeleryInvestigationTrack[];
+    return new Map(rows.filter(row => row?.event_id && row?.task_id).map(row => [row.event_id, row]));
+  } catch {
+    return new Map();
+  }
+}
+
+function writeStoredTracks(tracks: Map<string, CeleryInvestigationTrack>) {
+  try {
+    sessionStorage.setItem(TRACK_STORE, JSON.stringify([...tracks.values()]));
+  } catch {
+    // 会话存储不可用时仍保留当前页跟踪。
+  }
+}
 
 export interface RegisterCeleryTrackInput {
   event_id: string;
@@ -32,9 +52,13 @@ export function useCeleryInvestigationTasks(
 ): UseCeleryInvestigationTasksResult {
   const [tracksByEventId, setTracksByEventId] = useState<
     Map<string, CeleryInvestigationTrack>
-  >(() => new Map());
+  >(() => readStoredTracks());
   const tracksRef = useRef(tracksByEventId);
   tracksRef.current = tracksByEventId;
+
+  useEffect(() => {
+    writeStoredTracks(tracksByEventId);
+  }, [tracksByEventId]);
 
   const pollInFlightRef = useRef(false);
   const pollFailuresRef = useRef<Map<string, number>>(new Map());

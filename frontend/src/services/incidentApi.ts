@@ -69,6 +69,30 @@ export type QueueFilters = Partial<Record<
   "queue_snapshot" | "event_id" | "device" | "asset" | "account" | "rule" | "risk" | "state" | "investigator" | "since" | "until", string
 >> & { overdue?: boolean; priority?: boolean; export_page?: boolean };
 
+export interface AlertStage {
+  event_id: string;
+  incident_id: string;
+  title: string;
+  severity: string;
+  rule_id: string;
+  publication_version: number;
+  occurred_at?: string | null;
+}
+
+export interface ReadonlyReview {
+  review_id: string;
+  version: number;
+  status: string;
+  status_label?: string;
+  reason: string;
+  attempt_count: number;
+  assessment?: { conclusion?: string; valid?: boolean } | null;
+  automatic_action_allowed: boolean;
+  expected?: number | null;
+  arrived?: number | null;
+  conflict?: number | null;
+}
+
 export interface AlertTask {
   detection_severity?: string;
   assessment_score?: number | null;
@@ -80,6 +104,13 @@ export interface AlertTask {
   first_seen: string;
   last_seen: string;
   work: CaseWork;
+  stages?: AlertStage[];
+  stage_count?: number;
+  readonly_review?: ReadonlyReview | null;
+}
+
+export function splitAlertTask(incidentId: string, reason: string) {
+  return apiClient.post(`/incidents/${encodeURIComponent(incidentId)}/split`, { reason });
 }
 
 export interface IncidentSummary {
@@ -304,7 +335,14 @@ export interface FileActivityCase {
   last_seen: string;
   observation_count: number;
   object_count: number;
+  source_object_count?: number;
   object_ids: string[];
+  truncation?: {
+    observations?: { total: number; returned: number; truncated: boolean };
+    objects?: { total: number; returned: number; truncated: boolean };
+    sources?: { total: number; returned: number; truncated: boolean };
+    writers?: { total: number; returned: number; truncated: boolean };
+  };
   writer: {
     strength?: string;
     candidate_count?: number;
@@ -326,10 +364,16 @@ export interface FileActivityCase {
   withdrawal_reason: string | null;
   observation_ids: string[];
   source_object_ids: string[];
+  security_event_ids?: string[];
 }
 
 export function listFileActivityCases(filters: {
   device?: string;
+  directory?: string;
+  risk?: string;
+  writer?: string;
+  state?: string;
+  snapshot?: string;
   since?: string;
   until?: string;
   page?: number;
@@ -340,11 +384,69 @@ export function listFileActivityCases(filters: {
     total: number;
     page: number;
     page_size: number;
+    snapshot?: string;
     scope: string;
+    directory_groups?: {
+      device_id: string;
+      directory: string;
+      case_count: number;
+      object_count: number;
+      first_seen: string | null;
+      last_seen: string | null;
+      trend: string;
+      anomaly: boolean;
+      expand: boolean;
+    }[];
+    filters?: Record<string, string | null>;
   }>("/incidents/file-activity", { params: filters });
 }
 
-export function listIncidents(tenantId?: string, page = 1, pageSize = 20, filters: QueueFilters = {}) {
+export function getFileActivityCase(activityId: string, signal?: AbortSignal) {
+  return apiClient.get<FileActivityCase>(`/incidents/file-activity/${encodeURIComponent(activityId)}`, { signal });
+}
+
+export interface FileActivityEvidenceRecord {
+  id?: string;
+  observation_id?: string;
+  source_object_id?: string;
+  source_record_id?: string;
+  object_id?: string;
+  observed_at?: string;
+  kind?: string;
+}
+
+export function getFileActivityEvidence(
+  activityId: string,
+  kind: "observations" | "sources" | "objects" | "writers",
+  publicationVersion?: number,
+  page = 1,
+  signal?: AbortSignal,
+) {
+  return apiClient.get<{
+    activity_id: string;
+    publication_version: number;
+    device_id?: string;
+    kind: string;
+    total: number;
+    page: number;
+    page_size?: number;
+    items: unknown[];
+    records?: FileActivityEvidenceRecord[];
+    truncated: boolean;
+    has_more?: boolean;
+  }>(`/incidents/file-activity/${encodeURIComponent(activityId)}/evidence`, {
+    params: { kind, publication_version: publicationVersion, page, page_size: 50 },
+    signal,
+  });
+}
+
+export function listIncidents(
+  tenantId?: string,
+  page = 1,
+  pageSize = 20,
+  filters: QueueFilters & { include_pending?: boolean } = {},
+  pendingPage?: number,
+) {
   return apiClient.get<{
     incidents: IncidentSummary[];
     queue_order?: string[];
@@ -359,8 +461,39 @@ export function listIncidents(tenantId?: string, page = 1, pageSize = 20, filter
     cross_domain_total?: number;
     cross_domain?: CrossDomainCase[];
   }>("/incidents", {
-    params: { ...filters, page, page_size: pageSize, ...(tenantId ? { tenant_id: tenantId } : {}) },
+    params: {
+      ...filters,
+      page,
+      ...(pendingPage != null ? { pending_page: pendingPage } : {}),
+      page_size: pageSize,
+      ...(tenantId ? { tenant_id: tenantId } : {}),
+    },
   });
+}
+
+export function listPendingIncidents(
+  params: { tenant_id?: string; device?: string; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+) {
+  return apiClient.get<{
+    items: PendingCorrelation[];
+    total: number;
+    page: number;
+    page_size: number;
+  }>("/incidents/pending", { params, signal });
+}
+
+export function getIncidentCounts(
+  params: QueueFilters & { tenant_id?: string } = {},
+  signal?: AbortSignal,
+) {
+  return apiClient.get<{
+    incident_total: number;
+    cross_domain_total: number;
+    alert_total: number;
+    pending_total: number;
+    total: number;
+  }>("/incidents/counts", { params, signal });
 }
 
 export function getCrossDomainIncident(incidentId: string, after?: string, background?: {page: number; version: number}) {

@@ -46,16 +46,23 @@ async def enforce_probe_scope(request: Request) -> None:
             origin or request.headers.get("cookie")
         ) and origin not in get_settings().configured_socketio_cors_origins():
             raise HTTPException(403, "请求来源未授权")
-    if method == "GET" and path in ("/events", "/connectors", "/approvals/pending"):
+    if method == "GET" and path in ("/events", "/connectors", "/approvals/pending", "/access"):
         return
     if method == "GET" and path in (
         "/events/alert-groups",
+        "/events/alert-groups/total",
         "/events/alert-groups/{group_id}/members",
         "/events/raw-sources",
+        "/events/raw-sources/total",
         "/incidents",
+        "/incidents/counts",
+        "/incidents/pending",
         "/incidents/pending/{batch_id}",
+        "/incidents/behavior-coverage",
+        "/events/telemetry-status",
         "/incidents/file-activity",
         "/incidents/file-activity/{activity_id}",
+        "/incidents/file-activity/{activity_id}/evidence",
         "/incidents/{incident_id}",
         "/incidents/{incident_id}/revisions",
         "/incidents/{incident_id}/work-history",
@@ -65,7 +72,10 @@ async def enforce_probe_scope(request: Request) -> None:
     ):
         # 列表、明细和案件研判预览均在查询内按 tenant + grants.read 限定范围。
         return
-    if method == "POST" and path == "/incidents/{incident_id}/work":
+    if method == "POST" and path in (
+        "/incidents/{incident_id}/work",
+        "/incidents/{incident_id}/split",
+    ):
         # 案件工作日志在行锁内逐条校验主证据的调查权限。此路由不授予任何下发能力。
         if not grants.investigate:
             raise HTTPException(403, "缺少调查授权")

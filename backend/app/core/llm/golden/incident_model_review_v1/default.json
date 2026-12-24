@@ -1,0 +1,13 @@
+{
+  "content": {
+    "conclusion": "insufficient",
+    "explanation": "模拟复核只引用已给步骤，不把候选写成确证。",
+    "alternative": "共享上下文或事后查询也可能解释当前步骤。",
+    "next_check": "补齐对象版本和进程代次后再判断。",
+    "references": [1]
+  },
+  "model_name": "mock-model",
+  "prompt_tokens": 140,
+  "completion_tokens": 70,
+  "total_tokens": 210
+}

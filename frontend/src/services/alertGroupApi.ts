@@ -5,12 +5,32 @@ export type GroupCategory = "alerts" | "telemetry";
 export type BoardParams = Pick<
   EventListParams, "page" | "page_size" | "status" | "severity" | "event_type" | "start_time"
 >;
+export type RawSourceParams = BoardParams & {
+  cursor?: string;
+  snapshot_at?: string;
+  include_total?: boolean;
+};
 
 interface Page<T> {
   total: number;
   page: number;
   page_size: number;
   items: T[];
+}
+
+export interface RawSourcePage {
+  total: number | null;
+  page: number;
+  page_size: number;
+  has_more?: boolean;
+  next_cursor?: string | null;
+  snapshot_at?: string | null;
+  items: RawSourceRecord[];
+}
+
+export interface BoardTotalResponse {
+  total: number;
+  snapshot_at?: string | null;
 }
 
 export interface AlertGroup {
@@ -74,8 +94,15 @@ export function listAlertGroups(category: GroupCategory, params: BoardParams, si
   });
 }
 
-export function listRawSources(params: BoardParams, signal?: AbortSignal) {
-  return apiClient.get<Page<RawSourceRecord>>("/events/raw-sources", { params, signal });
+export function listRawSources(params: RawSourceParams, signal?: AbortSignal) {
+  return apiClient.get<RawSourcePage>("/events/raw-sources", { params, signal });
+}
+
+export function getRawSourcesTotal(
+  params: Omit<RawSourceParams, "page" | "page_size" | "cursor" | "include_total">,
+  signal?: AbortSignal,
+) {
+  return apiClient.get<BoardTotalResponse>("/events/raw-sources/total", { params, signal });
 }
 
 export function listGroupMembers(groupId: string, params: BoardParams, signal: AbortSignal) {

@@ -88,7 +88,7 @@ def test_confirmed_writer_can_enable_only_verified_combination():
         writer=writer,
     )
     assert strong["detected_level"] == "critical"
-    assert strong["automatic_action_allowed"] is True
+    assert strong["automatic_action_allowed"] is False
     unknown = ransomware_assessment(
         {"reason": "combined", "supportedObjects": 3, "overlapObjects": 3},
         writer={"strength": "unknown"},

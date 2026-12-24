@@ -208,6 +208,9 @@ async def test_ops_and_device_read_are_separate(shadow_db, monkeypatch, tmp_path
     ) as client:
         assert (await client.get("connectors/board/audit-health")).status_code == 200
         assert (await client.get("connectors/hidden/audit-health")).status_code == 404
+        coverage = await client.get("incidents/behavior-coverage")
+        assert coverage.status_code == 200
+        assert coverage.json()["transfer_judgment"] == "当前无法判断成功外传"
         assert (await client.get("incidents/file-activity")).status_code == 200
         assert (await client.get("incidents/file-activity?device=hidden")).status_code == 404
         assert (await client.get("ops/correlation/weak/sample")).status_code == 403

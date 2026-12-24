@@ -181,7 +181,9 @@ export default function ProbeReviewPanel({ eventId, deviceId, onNavigate, onCrea
     <Modal title="确认调用模型复核" open={confirm} onCancel={() => setConfirm(false)}
       onOk={() => void save("analyse")} okText="确认复核" cancelText="取消">
       将向 {state.model} 发送结构化的事件类型、相对时间、关联维度、观测与签名状态、证据缺口与人工判断统计。
-      不包含原始日志、设备标识、路径或文件内容。此操作会使用模型额度。
+      不包含原始日志、设备标识、路径或文件内容。
+      {state.model_state === "mock" ? "当前为模拟模型，不产生供应商账单。" : `价格状态：${state.price_status ?? "待核"}。`}
+      此操作只生成复核意见，不会改变案件结论或执行处置。
     </Modal>
   </Space>;
 }

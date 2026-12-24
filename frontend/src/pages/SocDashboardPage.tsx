@@ -24,6 +24,8 @@ import HighRiskTicker, {
   type TickerItem,
 } from "../components/dashboard/HighRiskTicker";
 import AgentActivityStrip from "../components/dashboard/AgentActivityStrip";
+import AuditSourcePanel from "../components/fleet/AuditSourcePanel";
+import BehaviorCoveragePanel from "../components/fleet/BehaviorCoveragePanel";
 import "./SocDashboardPage.css";
 
 const REFRESH_MS = 30_000;
@@ -204,6 +206,14 @@ export default function SocDashboardPage() {
       ) : null}
 
       <StatCardGrid stats={stats} />
+      <div style={{ marginTop: 16 }}>
+        <Typography.Paragraph style={{ color: "#8c9bb3" }}>
+          今日可见范围：账号、业务操作、上传、端侧对象链、模型和影子规则分别判断。
+          没有签发源时不能把跨域 0 案写成零风险。
+        </Typography.Paragraph>
+        <BehaviorCoveragePanel />
+        <AuditSourcePanel />
+      </div>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} lg={10}>

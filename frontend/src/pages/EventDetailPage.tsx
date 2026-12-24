@@ -23,6 +23,7 @@ import { useLocation, useNavigate, useParams } from "react-router-dom";
 import type { ColumnsType } from "antd/es/table";
 import { resolveWritebackReceiptDisplay } from "../utils/actionWritebackDisplay";
 import { triageContextFromSnapshot } from "../utils/evidenceContext";
+import { formatWhen } from "../utils/formatWhen";
 import ReportViewer from "../components/report/ReportViewer";
 import { coerceInvestigationReport } from "../types/report";
 import type { ReportDisplayContext } from "../utils/reportDisplay";
@@ -782,6 +783,7 @@ export default function EventDetailPage() {
   // CLOSED consolidation is fire-and-forget, so poll briefly until candidates appear.
   useEffect(() => {
     if (!eventId || import.meta.env.VITE_PROBE_SCOPED === "true") return;
+    // 设备范围部署不请求全局知识审核，避免把 403 显示成暂无记录。
     let cancelled = false;
     const timers: number[] = [];
     const delaysMs =
@@ -1144,6 +1146,13 @@ export default function EventDetailPage() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Typography.Paragraph type="secondary">
+        调查进度 {event.event.status} · 动作 {actions.length} ·
+        回执 {event.writeback_overall_status ?? "未形成"} ·
+        证据 {evidenceDetail ? "可读取" : "待核"} ·
+        更新 {formatWhen(event.event.updated_at)} ·
+        当前效果与执行成功分开判断。
+      </Typography.Paragraph>
       <Space className="shadowtrace-event-toolbar">
         <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/events")}>
           返回事件列表

@@ -11,15 +11,27 @@ import type { EventListItem, EventListResponse } from "../../src/types/event";
 
 const mockListEvents = vi.fn();
 const mockTriggerInvestigation = vi.fn();
-const mockGetHealth = vi.fn();
+const mockGetInvestigationCapability = vi.fn();
 const mockGetTask = vi.fn();
 
 vi.mock("../../src/services/eventApi", () => ({
   listEvents: (...args: unknown[]) => mockListEvents(...args),
   triggerInvestigation: (...args: unknown[]) => mockTriggerInvestigation(...args),
-  getHealth: (...args: unknown[]) => mockGetHealth(...args),
+  getInvestigationCapability: (...args: unknown[]) => mockGetInvestigationCapability(...args),
   getTask: (...args: unknown[]) => mockGetTask(...args),
 }));
+
+const capable = {
+  event_id: "evt-1",
+  can_analyze: true,
+  can_review_evidence: true,
+  can_propose_response: true,
+  analysis_mode: "full_loop",
+  model_state: "mock",
+  disabled_reasons: [] as string[],
+  evidence_version: 1,
+  policy_version: "issue109_v1",
+};
 
 // Capture socket handler so tests can emit synthetic events.
 let socketHandler: ((evt: unknown) => void) | undefined;
@@ -89,7 +101,7 @@ function listResponse(items: EventListItem[], total?: number): EventListResponse
   };
 }
 
-function renderPage(initialPath = "/events") {
+function renderPage(initialPath = "/events?view=events") {
   return render(
     <AntApp>
       <MemoryRouter initialEntries={[initialPath]}>
@@ -111,11 +123,10 @@ beforeEach(async () => {
 describe("EventListPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockListEvents.mockResolvedValue({ data: listResponse([makeItem()]) });
-    mockGetHealth.mockResolvedValue({
-      data: { investigation: { orchestration_mode: "graph", full_loop_available: true } },
-    });
+    mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
         event_id: "evt-1",
@@ -144,7 +155,7 @@ describe("EventListPage", () => {
 
   it("passes filter params to listEvents", async () => {
     renderPage(
-      "/events?status=closed&severity=critical&event_type=A9_SYS_LOG&page=2&page_size=10",
+      "/events?view=events&status=closed&severity=critical&event_type=A9_SYS_LOG&page=2&page_size=10",
     );
     await waitFor(() => {
       expect(mockListEvents).toHaveBeenCalledWith(
@@ -322,12 +333,15 @@ describe("EventListPage", () => {
     // ISSUE-204: report-generation toggle defaults ON so investigate can CLOSED.
     const toggle = screen.getByTestId("investigate-generate-report");
     expect(toggle).toBeChecked();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() =>
       expect(mockTriggerInvestigation).toHaveBeenCalledWith("evt-1", {
         includeResponseExecution: false,
         generateReport: true,
+        evidenceVersion: 1,
+        policyVersion: "issue109_v1",
       }),
     );
     await waitFor(() => {
@@ -349,12 +363,15 @@ describe("EventListPage", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-modal")).toBeInTheDocument();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() =>
       expect(mockTriggerInvestigation).toHaveBeenCalledWith("evt-1", {
         includeResponseExecution: false,
         generateReport: true,
+        evidenceVersion: 1,
+        policyVersion: "issue109_v1",
       }),
     );
     // Warning hint should appear
@@ -376,6 +393,7 @@ describe("EventListPage", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-modal")).toBeInTheDocument();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() => {
@@ -399,6 +417,7 @@ describe("EventListPage", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-modal")).toBeInTheDocument();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() => {
@@ -421,6 +440,7 @@ describe("EventListPage", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-modal")).toBeInTheDocument();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() => {
@@ -442,6 +462,7 @@ describe("EventListPage", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-modal")).toBeInTheDocument();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     // Empty backend message -> falls back to error_code.
@@ -458,6 +479,7 @@ describe("EventListPage", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-modal")).toBeInTheDocument();
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() => {
@@ -475,23 +497,26 @@ describe("EventListPage", () => {
     const fullLoop = screen.getByTestId("investigate-mode-full-loop");
     await waitFor(() => expect(fullLoop).not.toBeDisabled());
     await user.click(fullLoop);
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() =>
       expect(mockTriggerInvestigation).toHaveBeenCalledWith("evt-1", {
         includeResponseExecution: true,
         generateReport: true,
+        evidenceVersion: 1,
+        policyVersion: "issue109_v1",
       }),
     );
   });
 
   it("disables full-loop option when deployment is analysis_only", async () => {
-    mockGetHealth.mockResolvedValue({
+    mockGetInvestigationCapability.mockResolvedValue({
       data: {
-        investigation: {
-          orchestration_mode: "analysis_only",
-          full_loop_available: false,
-        },
+        ...capable,
+        can_propose_response: false,
+        analysis_mode: "analysis_only",
+        disabled_reasons: ["当前部署为仅分析模式，不能生成处置方案"],
       },
     });
     renderPage();
@@ -508,7 +533,7 @@ describe("EventListPage", () => {
   });
 
   it("disables full-loop with health-check copy when health fails", async () => {
-    mockGetHealth.mockRejectedValue(new Error("health down"));
+    mockGetInvestigationCapability.mockRejectedValue(new Error("health down"));
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
@@ -518,21 +543,12 @@ describe("EventListPage", () => {
     const fullLoop = screen.getByTestId("investigate-mode-full-loop");
     expect(fullLoop).toBeDisabled();
     await waitFor(() => {
-      expect(screen.getByText(/调查健康检查失败/)).toBeInTheDocument();
+      expect(screen.getByText(/当前事件调查能力读取失败/)).toBeInTheDocument();
     });
   });
 
   it("shows approval policy version in investigate modal", async () => {
-    mockGetHealth.mockResolvedValue({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          approval_policy_version: "issue109_v1",
-          auto_response_enabled: true,
-        },
-      },
-    });
+    mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
@@ -543,7 +559,7 @@ describe("EventListPage", () => {
       "issue109_v1",
     );
     expect(screen.getByTestId("investigation-policy-version")).toHaveTextContent(
-      "自动响应已启用",
+      "仅分析，不提交审批",
     );
   });
 
@@ -577,15 +593,7 @@ describe("EventListPage", () => {
   });
 
   it("tracks celery task_id/intent_id and polls GET /tasks in celery mode", async () => {
-    mockGetHealth.mockResolvedValue({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          task_mode: "celery",
-        },
-      },
-    });
+    mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
         event_id: "evt-1",
@@ -613,12 +621,15 @@ describe("EventListPage", () => {
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() =>
       expect(mockTriggerInvestigation).toHaveBeenCalledWith("evt-1", {
         includeResponseExecution: false,
         generateReport: true,
+        evidenceVersion: 1,
+        policyVersion: "issue109_v1",
       }),
     );
     expect(await screen.findByTestId("celery-task-evt-1")).toHaveTextContent(
@@ -640,16 +651,8 @@ describe("EventListPage", () => {
   });
 
   it("registers celery track after delayed health load", async () => {
-    let resolveHealth: (value: {
-      data: {
-        investigation: {
-          orchestration_mode: string;
-          full_loop_available: boolean;
-          task_mode: string;
-        };
-      };
-    }) => void;
-    mockGetHealth.mockReturnValue(
+    let resolveHealth: (value: { data: typeof capable }) => void;
+    mockGetInvestigationCapability.mockReturnValue(
       new Promise((resolve) => {
         resolveHealth = resolve;
       }),
@@ -671,23 +674,16 @@ describe("EventListPage", () => {
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    expect(screen.getByText("开始调查").closest("button")).toBeDisabled();
+
+    resolveHealth!({ data: capable });
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() => expect(mockTriggerInvestigation).toHaveBeenCalled());
-    expect(screen.queryByTestId("celery-task-evt-1")).not.toBeInTheDocument();
-
-    resolveHealth!({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          task_mode: "celery",
-        },
-      },
-    });
 
     await waitFor(() =>
-      expect(screen.getByTestId("celery-task-evt-1")).toHaveTextContent("Celery 排队中"),
+      expect(screen.getByTestId("celery-task-evt-1")).toHaveTextContent(/Celery/),
     );
 
     await vi.advanceTimersByTimeAsync(3_000);
@@ -695,15 +691,7 @@ describe("EventListPage", () => {
   });
 
   it("does not promote event row status when celery task reaches SUCCESS", async () => {
-    mockGetHealth.mockResolvedValue({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          task_mode: "celery",
-        },
-      },
-    });
+    mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
         event_id: "evt-1",
@@ -725,6 +713,7 @@ describe("EventListPage", () => {
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await vi.advanceTimersByTimeAsync(3_000);
@@ -736,15 +725,7 @@ describe("EventListPage", () => {
   });
 
   it("shows FAILURE celery badge when task fails", async () => {
-    mockGetHealth.mockResolvedValue({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          task_mode: "celery",
-        },
-      },
-    });
+    mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
         event_id: "evt-1",
@@ -762,6 +743,7 @@ describe("EventListPage", () => {
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await vi.advanceTimersByTimeAsync(3_000);
@@ -771,15 +753,7 @@ describe("EventListPage", () => {
   });
 
   it("surfaces intent_id in celery task tooltip when present", async () => {
-    mockGetHealth.mockResolvedValue({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          task_mode: "celery",
-        },
-      },
-    });
+    mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
         event_id: "evt-1",
@@ -794,6 +768,7 @@ describe("EventListPage", () => {
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     const tag = await screen.findByTestId("celery-task-evt-1");
@@ -803,16 +778,8 @@ describe("EventListPage", () => {
     ).toBeInTheDocument();
   });
 
-  it("does not poll celery tasks in background task_mode", async () => {
-    mockGetHealth.mockResolvedValue({
-      data: {
-        investigation: {
-          orchestration_mode: "graph",
-          full_loop_available: true,
-          task_mode: "background",
-        },
-      },
-    });
+  it("tracks accepted task_id even when capability reports background mode", async () => {
+    mockGetInvestigationCapability.mockResolvedValue({ data: { ...capable, task_mode: "background" } });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
         event_id: "evt-1",
@@ -821,50 +788,65 @@ describe("EventListPage", () => {
         intent_id: "iin-evt-1",
       },
     });
+    mockGetTask.mockResolvedValue({
+      data: { task_id: "task-bg-1", state: "STARTED", event_id: "evt-1" },
+    });
 
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    await screen.findByTestId("investigation-policy-version");
     await user.click(screen.getByText("开始调查"));
 
     await waitFor(() => expect(mockTriggerInvestigation).toHaveBeenCalled());
-    expect(screen.queryByTestId("celery-task-evt-1")).not.toBeInTheDocument();
-
-    await vi.advanceTimersByTimeAsync(6_000);
-    expect(mockGetTask).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("celery-task-evt-1")).toBeInTheDocument();
+    await waitFor(() => expect(mockGetTask).toHaveBeenCalledWith("task-bg-1"));
   });
 
-  it("tracks celery task when health fetch fails but investigate returns task_id", async () => {
-    mockGetHealth.mockRejectedValue(new Error("health unavailable"));
-    mockTriggerInvestigation.mockResolvedValue({
+  it("readonly capability cannot submit investigation", async () => {
+    mockGetInvestigationCapability.mockResolvedValue({
       data: {
-        event_id: "evt-1",
-        status: "new",
-        task_id: "task-health-fail",
-        intent_id: "iin-health-fail",
+        ...capable,
+        can_analyze: false,
+        can_propose_response: false,
+        disabled_reasons: ["当前账号没有调查角色"],
       },
     });
-    mockGetTask.mockResolvedValue({
-      data: { task_id: "task-health-fail", state: "STARTED", event_id: "evt-1" },
-    });
+    renderPage();
+    expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await user.click(screen.getByTestId("trigger-investigation-evt-1"));
+    expect(await screen.findByText("当前账号没有调查角色")).toBeInTheDocument();
+    expect(screen.getByText("开始调查").closest("button")).toBeDisabled();
+    expect(mockTriggerInvestigation).not.toHaveBeenCalled();
+  });
 
+  it("restores accepted task tracking after refresh", async () => {
+    sessionStorage.setItem("soc.investigation.tracks", JSON.stringify([{
+      event_id: "evt-1", task_id: "task-restored", intent_id: "iin-restored",
+      state: "STARTED", poll_interrupted: false,
+    }]));
+    mockGetTask.mockResolvedValue({
+      data: { task_id: "task-restored", state: "SUCCESS", event_id: "evt-1" },
+    });
+    renderPage();
+    expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
+    expect(await screen.findByTestId("celery-task-evt-1")).toBeInTheDocument();
+    await waitFor(() => expect(mockGetTask).toHaveBeenCalledWith("task-restored"));
+  });
+
+  it("does not submit investigation when capability cannot be read", async () => {
+    mockGetInvestigationCapability.mockRejectedValue(new Error("health unavailable"));
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     await user.click(screen.getByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByTestId("investigate-mode-full-loop")).toBeDisabled();
-    await user.click(screen.getByText("开始调查"));
-
-    await waitFor(() => expect(mockTriggerInvestigation).toHaveBeenCalled());
-    expect(await screen.findByTestId("celery-task-evt-1")).toBeInTheDocument();
-
-    await vi.advanceTimersByTimeAsync(3_000);
-    await waitFor(() => expect(mockGetTask).toHaveBeenCalledWith("task-health-fail"));
-    await waitFor(() =>
-      expect(screen.getByTestId("celery-task-evt-1")).toHaveTextContent("Celery 执行中"),
-    );
+    expect(await screen.findByText(/无法读取该事件的调查能力/)).toBeInTheDocument();
+    expect(screen.getByText("开始调查").closest("button")).toBeDisabled();
+    expect(mockTriggerInvestigation).not.toHaveBeenCalled();
   });
 });

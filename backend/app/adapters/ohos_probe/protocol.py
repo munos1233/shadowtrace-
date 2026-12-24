@@ -17,7 +17,9 @@ MAX_SPOOLED_FRAME_BYTES = MAX_FRAME_BYTES + 512
 # 仅由 TLS 监听端发给探针，作为进入业务 NDJSON 协议的确认。
 TLS_READY_FRAME = b'{"msgType":"TLS_READY","mutual":0}\n'
 MTLS_READY_FRAME = b'{"msgType":"TLS_READY","mutual":1}\n'
-KNOWN_MSG_TYPES = frozenset({"HEARTBEAT", "SECURITY_EVENT", "COMMAND", "COMMAND_RECEIPT", "EVIDENCE_CHUNK"})
+KNOWN_MSG_TYPES = frozenset({
+    "HEARTBEAT", "SECURITY_EVENT", "COMMAND", "COMMAND_RECEIPT", "EVIDENCE_CHUNK", "AGENT_REVIEW",
+})
 
 # A5: wire-format lockstep. Frames may carry an explicit ``wireVersion``; absent
 # means the legacy v1 envelope. An unknown major version is rejected fail-closed

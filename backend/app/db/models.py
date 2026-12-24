@@ -32,6 +32,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
+from app.db.telemetry_schema import TELEMETRY_TRIGGER_FUNCTIONS, TELEMETRY_TRIGGERS
 
 # timezone-aware timestamp used across every table.
 _TS = DateTime(timezone=True)
@@ -91,6 +92,16 @@ class SecurityEvent(Base):
               )),
         Index("ix_event_correlation", text("(creation_source_ref->>'source_tenant_id')"),
               text("(creation_source_ref->>'source_object_id')")),
+        Index(
+            "ix_security_event_urgent_probe",
+            text("(creation_source_ref->>'source_tenant_id')"),
+            text("(creation_source_ref->>'connector_id')"),
+            "event_id",
+            postgresql_where=text(
+                "creation_source_ref->>'source_product' IN ('ohos_edr_probe', 'ohos_probe') "
+                "AND severity IN ('critical', 'high') AND status <> 'closed' AND closed_at IS NULL"
+            ),
+        ),
     )
 
     event_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -140,6 +151,75 @@ for statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
     )
 
 
+class ProbeReadonlyReview(Base):
+    """高风险弱归因事件的只读复核计划。不创建处置，不覆盖人工结论。"""
+
+    __tablename__ = "probe_readonly_review"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_tenant_id",
+            "device_id",
+            "object_key",
+            "purpose",
+            "evidence_fingerprint",
+            name="uq_probe_readonly_review_work",
+        ),
+        Index("ix_probe_readonly_review_event", "event_id", "version"),
+    )
+
+    review_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    device_id: Mapped[str] = mapped_column(String, nullable=False)
+    event_id: Mapped[str] = mapped_column(
+        String, ForeignKey("security_event.event_id"), nullable=False
+    )
+    object_key: Mapped[str] = mapped_column(String, nullable=False)
+    purpose: Mapped[str] = mapped_column(String, nullable=False, default="readonly_review")
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(String, nullable=False)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    assessment: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    claim_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        _TS, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ProbeInvestigationGroup(Base):
+    """同一规则演进且对象相交的高危告警共享一项办理义务。阶段事件仍可单独展开。"""
+
+    __tablename__ = "probe_investigation_group"
+    __table_args__ = (
+        Index("ix_probe_investigation_group_scope", "source_tenant_id", "device_id", "boot_id"),
+        Index("ix_probe_investigation_group_primary", "primary_event_id"),
+        Index(
+            "ix_probe_investigation_group_members",
+            "member_event_ids",
+            postgresql_using="gin",
+            postgresql_where=text("split IS FALSE"),
+        ),
+    )
+
+    group_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    device_id: Mapped[str] = mapped_column(String, nullable=False)
+    boot_id: Mapped[str] = mapped_column(String, nullable=False)
+    batch_key: Mapped[str] = mapped_column(String, nullable=False)
+    primary_event_id: Mapped[str] = mapped_column(String, nullable=False)
+    member_event_ids: Mapped[list[Any]] = mapped_column(JSONB, nullable=False)
+    object_ids: Mapped[list[Any]] = mapped_column(JSONB, nullable=False)
+    split: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        _TS, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class ProbeEvidenceReview(Base):
     """冻结一次人工发起的证据复核。旧结论保留，不覆盖案件状态或原始告警。"""
 
@@ -172,6 +252,85 @@ class SourceObject(Base):
             "created_at",
         ),
         Index("ix_ops_source_object", "source_tenant_id", "created_at"),
+        Index(
+            "ix_probe_telemetry_board",
+            "source_tenant_id",
+            "connector_id",
+            "source_product",
+            text("(COALESCE(source_updated_at, ingested_at, created_at))"),
+            postgresql_where=text(
+                "source_product IN ('ohos_edr_probe', 'ohos_probe')"
+            ),
+        ),
+        Index(
+            "ix_probe_telemetry_board_time",
+            "source_tenant_id",
+            "connector_id",
+            "board_last_at",
+            "board_seen_at",
+        ),
+        Index(
+            "ix_source_object_probe_raw_device_order",
+            "source_tenant_id",
+            "connector_id",
+            text("board_last_at DESC"),
+            "source_object_id",
+            "source_record_id",
+            postgresql_include=[
+                "source_product",
+                "board_seen_at",
+                "board_severity",
+                "board_event_type",
+                "board_window_valid",
+                "created_at",
+            ],
+            postgresql_where=text(
+                "source_product IN ('ohos_edr_probe', 'ohos_probe') AND board_seen_at IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_source_object_probe_raw_tenant_order",
+            "source_tenant_id",
+            text("board_last_at DESC"),
+            "source_object_id",
+            "source_record_id",
+            postgresql_include=[
+                "connector_id",
+                "source_product",
+                "board_seen_at",
+                "board_severity",
+                "board_event_type",
+                "board_window_valid",
+                "created_at",
+            ],
+            postgresql_where=text(
+                "source_product IN ('ohos_edr_probe', 'ohos_probe') AND board_seen_at IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_source_object_probe_raw_count",
+            "source_tenant_id",
+            "connector_id",
+            "created_at",
+            postgresql_where=text(
+                "source_product IN ('ohos_edr_probe', 'ohos_probe') AND board_seen_at IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_source_object_probe_bucket",
+            "source_tenant_id",
+            "connector_id",
+            "board_bucket",
+            text("board_last_at DESC"),
+            "source_object_id",
+            postgresql_where=text("board_seen_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_source_object_board_unstamped",
+            "created_at",
+            "source_record_id",
+            postgresql_where=text("board_seen_at IS NULL OR board_clock_segment IS NULL"),
+        ),
         Index("ix_trusted_audit_health", "source_tenant_id", "source_product", "ingested_at",
               postgresql_where=text("source_object_type='trusted-audit-v1' AND source_kind='log'")),
         Index("ix_probe_collector_gaps", "source_tenant_id", "connector_id",
@@ -221,6 +380,26 @@ class SourceObject(Base):
 
     normalized: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
     raw_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
+    board_seen_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    board_last_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    board_weight: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    board_bucket: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    board_event_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_event_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_severity: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_bundle: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_process: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_pid: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_uid: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_probe_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_chain_rule: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_ioc_rule: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_title: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_parameter_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_window_valid: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    board_clock_segment: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_rule_revision: Mapped[str | None] = mapped_column(String, nullable=True)
+    board_gap_reason: Mapped[str | None] = mapped_column(String, nullable=True)
 
     # mutable current state (never overwrites the snapshot)
     current_source_status_raw: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -913,6 +1092,15 @@ class BehaviorObservation(Base):
             "source_object_id",
             "source_revision",
         ),
+        Index(
+            "ix_behavior_observation_probe_source",
+            "source_tenant_id",
+            "connector_id",
+            "source_product",
+            "source_kind",
+            "source_object_id",
+            "observation_id",
+        ),
     )
 
     observation_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -1396,7 +1584,25 @@ class ProbeFileActivityCase(Base):
     )
     state: Mapped[str] = mapped_column(String(32), server_default=text("'active'"), nullable=False)
     withdrawal_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_object_count: Mapped[int] = mapped_column(
+        Integer, server_default=text("0"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class ProbeFileActivityBackfill(Base):
+    """文件活动历史补算进度。按租户、设备和算法版本续跑。"""
+
+    __tablename__ = "probe_file_activity_backfill"
+
+    source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String, primary_key=True)
+    algorithm_version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cursor_observed_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    cursor_observation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    processed_count: Mapped[int] = mapped_column(Integer, server_default=text("0"), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), server_default=text("'running'"), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
@@ -1409,6 +1615,13 @@ class ProbePendingCorrelation(Base):
         Index("ix_probe_pending_tail", "batch_id",
               postgresql_where=text("jsonb_array_length(observation_ids) < 64")),
         Index("ix_probe_pending_facts", "observation_ids", postgresql_using="gin"),
+        Index(
+            "ix_probe_pending_scope_created",
+            "source_tenant_id",
+            "device_id",
+            text("created_at DESC"),
+            "batch_id",
+        ),
         UniqueConstraint("idempotency_key", name="uq_probe_pending_correlation_key"),
     )
 
@@ -2072,3 +2285,216 @@ class QueueSnapshot(Base):
     ordered_ids: Mapped[list[str]] = mapped_column(ARRAY(String))
     family_counts: Mapped[list[int]] = mapped_column(ARRAY(Integer))
     signature: Mapped[str] = mapped_column(String)
+
+
+class ProbeTelemetryBucket(Base):
+    """普通遥测按 10 分钟分桶增量预聚合，保留设备、时钟段、规则修订和缺口原因维度。"""
+
+    __tablename__ = "probe_telemetry_bucket"
+    __table_args__ = (
+        Index(
+            "ix_probe_telemetry_bucket_order",
+            "tenant_id",
+            "severity_slice",
+            text("last_seen DESC"),
+            "group_digest",
+            postgresql_include=[
+                "device_id",
+                "severity",
+                "single_severity",
+                "event_type",
+                "bucket",
+                "min_source_seen",
+                "max_source_last",
+                "has_window_rows",
+            ],
+        ),
+        Index(
+            "ix_probe_telemetry_bucket_device_order",
+            "tenant_id",
+            "device_id",
+            "severity_slice",
+            text("last_seen DESC"),
+            "group_digest",
+            postgresql_include=[
+                "severity",
+                "single_severity",
+                "event_type",
+                "bucket",
+                "min_source_seen",
+                "max_source_last",
+                "has_window_rows",
+            ],
+        ),
+        Index(
+            "ix_probe_telemetry_bucket_scope_bucket",
+            "tenant_id",
+            "device_id",
+            "bucket",
+        ),
+        Index(
+            "ix_probe_telemetry_bucket_windowed",
+            "tenant_id",
+            "device_id",
+            "max_source_last",
+            "min_source_seen",
+            postgresql_where=text("has_window_rows IS TRUE"),
+        ),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_product: Mapped[str] = mapped_column(String, primary_key=True)
+    bucket: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    group_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    severity_slice: Mapped[str] = mapped_column(String(16), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    event_name: Mapped[str] = mapped_column(String, nullable=False)
+    chain_rule: Mapped[str | None] = mapped_column(String, nullable=True)
+    ioc_rule: Mapped[str | None] = mapped_column(String, nullable=True)
+    bundle: Mapped[str | None] = mapped_column(String, nullable=True)
+    process: Mapped[str | None] = mapped_column(String, nullable=True)
+    pid: Mapped[str | None] = mapped_column(String, nullable=True)
+    uid: Mapped[str | None] = mapped_column(String, nullable=True)
+    probe_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    clock_segment: Mapped[str] = mapped_column(
+        String, nullable=False, default="", server_default=text("''")
+    )
+    rule_revision: Mapped[str] = mapped_column(
+        String, nullable=False, default="", server_default=text("''")
+    )
+    gap_reason: Mapped[str] = mapped_column(
+        String, nullable=False, default="", server_default=text("''")
+    )
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    single_severity: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    event_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    occurrence_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    first_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    last_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    min_source_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    max_source_last: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    has_window_rows: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        _TS, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ProbeTelemetryBucketStat(Base):
+    """按 10 分钟桶与筛选维度的精确分组计数摘要，与 probe_telemetry_bucket 同事务原子更新。"""
+
+    __tablename__ = "probe_telemetry_bucket_stat"
+    __table_args__ = (
+        Index(
+            "ix_probe_telemetry_bucket_stat_lookup",
+            "tenant_id",
+            "device_id",
+            "severity_slice",
+            "bucket",
+        ),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String, primary_key=True)
+    bucket: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source_product: Mapped[str] = mapped_column(String, primary_key=True)
+    event_type: Mapped[str] = mapped_column(String, primary_key=True)
+    severity_slice: Mapped[str] = mapped_column(String(16), primary_key=True)
+    severity: Mapped[str] = mapped_column(String(16), primary_key=True)
+    single_severity: Mapped[bool] = mapped_column(Boolean, primary_key=True)
+    group_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    min_source_seen: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    max_source_last: Mapped[datetime] = mapped_column(_TS, nullable=False)
+
+
+class ProbeTelemetryDirty(Base):
+    """MVCC 安全的遥测脏桶记录，由数据库语句级触发器写入、后台任务原子认领。"""
+
+    __tablename__ = "probe_telemetry_dirty"
+    __table_args__ = (
+        Index("ix_probe_telemetry_dirty_at", "dirty_at", "tenant_id", "device_id", "bucket"),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String, primary_key=True)
+    bucket: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    dirty_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default=text("1")
+    )
+    dirty_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class ProbeTelemetryBackfill(Base):
+    """历史来源看板列补齐的可恢复后台游标。"""
+
+    __tablename__ = "probe_telemetry_backfill"
+
+    task_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cursor_created_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    cursor_record_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    processed_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    state: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        _TS, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+def _install_telemetry_triggers(_target: Any, connection: Any, **kw: Any) -> None:
+    """仅当相关表均被创建时挂载脏桶触发器，兼容按表子集建表的隔离单测。"""
+    if connection.dialect.name != "postgresql":
+        return
+    tables = kw.get("tables")
+    required = {
+        SourceObject.__table__,
+        SourceEventLink.__table__,
+        ProbeTelemetryDirty.__table__,
+    }
+    if tables is not None and not required.issubset(set(tables)):
+        return
+    for stmt in (*TELEMETRY_TRIGGER_FUNCTIONS, *TELEMETRY_TRIGGERS):
+        connection.execute(text(stmt))
+
+
+event.listen(Base.metadata, "after_create", _install_telemetry_triggers)
+
+
+def _auto_stamp_source_board_insert(_mapper: Any, _connection: Any, target: SourceObject) -> None:
+    """所有 ORM 新建写入自动补齐 board_* 索引列，读请求绝不写库。"""
+    from app.services.telemetry_board import stamp_source_board
+
+    stamp_source_board(target)
+
+
+def _auto_stamp_source_board_update(_mapper: Any, _connection: Any, target: SourceObject) -> None:
+    """仅当来源语义列变化或缺失 board_* 列时重算，避免无关写回字段触发脏桶。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    from app.services.telemetry_board import stamp_source_board
+
+    if target.board_seen_at is None or target.board_clock_segment is None:
+        stamp_source_board(target)
+        return
+    state = sa_inspect(target)
+    watched = (
+        "normalized",
+        "raw_payload",
+        "source_updated_at",
+        "ingested_at",
+        "current_state_version",
+        "source_product",
+        "source_object_id",
+    )
+    if any(state.attrs[name].history.has_changes() for name in watched):
+        stamp_source_board(target)
+
+
+event.listen(SourceObject, "before_insert", _auto_stamp_source_board_insert)
+event.listen(SourceObject, "before_update", _auto_stamp_source_board_update)

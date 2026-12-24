@@ -32,6 +32,20 @@ from app.services.behavior_observation_service import BehaviorObservationService
 from app.services.correlation_worker import wake_worker
 
 
+def _coverage_status(states: list[str]) -> str:
+    """把签发源明细合成为不掩盖部分缺失的状态。"""
+    values = set(states)
+    if not values or values == {"missing"}:
+        return "not_observed"
+    if values == {"observed"}:
+        return "observed"
+    if "stale" in values:
+        return "stale"
+    if "delayed" in values:
+        return "delayed"
+    return "incomplete"
+
+
 def _registry() -> dict:
     path = os.environ.get("SOC_TRUSTED_AUDIT_FILE", "")
     if not path:
@@ -59,7 +73,9 @@ def _authority(issuer: str) -> Authority:
         raise HTTPException(503, "受信审计配置不可用") from exc
 
 
-async def source_health(db, policy, *, device_id: str | None = None):
+async def source_health(
+    db, policy, *, device_id: str | None = None, devices: frozenset[str] | None = None
+):
     """单设备按授权签发者取最近有效事实。运维汇总不返回设备明细。"""
     from sqlalchemy import column, func, literal, select, true
     from sqlalchemy.dialects.postgresql import JSONB
@@ -86,7 +102,9 @@ async def source_health(db, policy, *, device_id: str | None = None):
             return unavailable("invalid_registry")
     except (HTTPException, ValueError, RecursionError):
         return unavailable("invalid_registry")
-    visible = policy.devices if device_id is None else policy.devices & {device_id}
+    visible = policy.devices if devices is None else policy.devices & devices
+    if device_id is not None:
+        visible = visible & {device_id}
     now = datetime.now(UTC)
     table = orm.BehaviorObservation
     attrs = table.normalized_attributes
@@ -192,11 +210,7 @@ async def source_health(db, policy, *, device_id: str | None = None):
                         "gap_since": due.isoformat() if stale else None,
                     }
                 )
-        status = (
-            "not_observed"
-            if set(states) == {"missing"}
-            else next(s for s in ("missing", "stale", "delayed", "observed") if s in states)
-        )
+        status = _coverage_status(states)
         result[product] = {
             "status": status,
             "last_ingested_at": latest_receipt.isoformat() if latest_receipt else None,

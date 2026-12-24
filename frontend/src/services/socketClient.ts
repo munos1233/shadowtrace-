@@ -3,7 +3,12 @@
 import { io, Socket } from "socket.io-client";
 import type { SocketEvent, SocketEventEnvelope } from "../types/socket";
 
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL ?? "http://localhost:8000";
+const configuredSocket = import.meta.env.VITE_SOCKET_URL?.trim();
+const SOCKET_URL = configuredSocket
+  ? configuredSocket
+  : typeof window !== "undefined"
+    ? window.location.origin
+    : "";
 const EVENTS_NAMESPACE = "/events";
 const DEV_AUTH_TOKEN = import.meta.env.VITE_DEV_AUTH_TOKEN?.trim() ?? "";
 
@@ -12,6 +17,7 @@ type EventHandler = (event: SocketEvent) => void;
 class SocketClient {
   private socket: Socket | null = null;
   private handlers: Set<EventHandler> = new Set();
+  private statusHandlers: Set<(connected: boolean) => void> = new Set();
   private connected = false;
   private envelopeListenerAttached = false;
   /** Event rooms to (re)join once the transport is up. */
@@ -38,10 +44,12 @@ class SocketClient {
         });
         this.socket.on("connect", () => {
           this.connected = true;
+          this.statusHandlers.forEach((handler) => handler(true));
           this.flushSubscriptions();
         });
         this.socket.on("disconnect", () => {
           this.connected = false;
+          this.statusHandlers.forEach((handler) => handler(false));
         });
       } else {
         this.socket.connect();
@@ -72,6 +80,18 @@ class SocketClient {
 
   get isConnected(): boolean {
     return this.connected;
+  }
+
+  onStatus(handler: (connected: boolean) => void): () => void {
+    this.statusHandlers.add(handler);
+    handler(this.connected);
+    return () => {
+      this.statusHandlers.delete(handler);
+    };
+  }
+
+  get endpoint(): string {
+    return SOCKET_URL || (typeof window !== "undefined" ? window.location.origin : "");
   }
 
   /**

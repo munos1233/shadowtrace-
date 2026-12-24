@@ -105,6 +105,11 @@ class Settings(BaseSettings):
     ohos_probe_bind_host: str = Field(default="127.0.0.1", alias="OHOS_PROBE_BIND_HOST")
     ohos_probe_bind_port: int = Field(default=9527, alias="OHOS_PROBE_BIND_PORT")
     ohos_probe_enabled: bool = Field(default=True, alias="OHOS_PROBE_ENABLED")
+    ohos_probe_agent_review_enabled: bool = Field(
+        default=False, alias="OHOS_PROBE_AGENT_REVIEW_ENABLED"
+    )
+    # Parse only when the optional review path is used. A bad quote cannot stop ingestion.
+    ohos_probe_agent_review_price: str = Field(default="", alias="OHOS_PROBE_AGENT_REVIEW_PRICE")
     ohos_probe_tls_mode: str = Field(default="tls", alias="OHOS_PROBE_TLS_MODE")
     ohos_probe_tls_cert: str = Field(default="", alias="OHOS_PROBE_TLS_CERT")
     ohos_probe_tls_key: str = Field(default="", alias="OHOS_PROBE_TLS_KEY")
@@ -374,6 +379,9 @@ class Settings(BaseSettings):
     event_token_budget: int = Field(default=100_000, alias="EVENT_TOKEN_BUDGET")
     event_cost_budget_usd: float = Field(default=5.0, alias="EVENT_COST_BUDGET_USD")
     per_agent_token_cap: int = Field(default=20_000, alias="PER_AGENT_TOKEN_CAP")
+    tenant_daily_token_budget: int = Field(default=5_000_000, alias="TENANT_DAILY_TOKEN_BUDGET")
+    device_burst_token_budget: int = Field(default=200_000, alias="DEVICE_BURST_TOKEN_BUDGET")
+    manual_review_reserve_tokens: int = Field(default=20_000, alias="MANUAL_REVIEW_RESERVE_TOKENS")
     quality_judge_enabled: bool = Field(
         default=False,
         alias="QUALITY_JUDGE_ENABLED",
@@ -524,6 +532,13 @@ class Settings(BaseSettings):
     ingestion_scheduler_enabled: bool = Field(default=False, alias="INGESTION_SCHEDULER_ENABLED")
     ingestion_poll_interval_s: int = Field(default=60, alias="INGESTION_POLL_INTERVAL_S", ge=1)
 
+    # 生产由 Celery ingestion worker 执行分桶维护。开发环境保留进程内兜底，
+    # 避免没有 worker 时新来源永远停留在未聚合状态。
+    telemetry_inline_maintenance_enabled: bool = Field(
+        default=True,
+        alias="TELEMETRY_INLINE_MAINTENANCE_ENABLED",
+    )
+
     behavior_observation_retry_enabled: bool = Field(
         default=False,
         alias="BEHAVIOR_OBSERVATION_RETRY_ENABLED",
@@ -553,6 +568,7 @@ class Settings(BaseSettings):
     )
 
     auto_investigate_enabled: bool = Field(default=True, alias="AUTO_INVESTIGATE_ENABLED")
+    readonly_review_enabled: bool = Field(default=True, alias="READONLY_REVIEW_ENABLED")
     auto_investigate_min_severity: str = Field(
         default="medium",
         alias="AUTO_INVESTIGATE_MIN_SEVERITY",

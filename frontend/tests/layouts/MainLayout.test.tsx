@@ -4,6 +4,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import MainLayout from "../../src/layouts/MainLayout";
 
 vi.mock("../../src/components/search/GlobalSearchBox", () => ({ default: () => null }));
+vi.mock("../../src/components/RealtimeStatus", () => ({ default: () => null }));
+vi.mock("../../src/services/accessApi", () => ({
+  getAccess: async () => ({
+    data: {
+      pages: {
+        events: true, incidents: true, approvals: true, fleet: true, commands: true,
+        tools_audit: true, knowledge: true, governance: true, dashboard: true, ops: false,
+      },
+    },
+  }),
+}));
 vi.mock("../../src/stores/approvalStore", () => {
   const state = { unreadCount: 0, clearUnread: vi.fn(), initGlobalListener: vi.fn(), stopPolling: vi.fn() };
   return { useApprovalStore: (selector: (s: typeof state) => unknown) => selector(state) };

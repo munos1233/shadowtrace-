@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import defaultdict
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import array
 
 from app.db.models import ProbePendingCorrelation as Note
@@ -106,25 +106,19 @@ def visible(tenant, devices, batches=None):
 
     ids = func.jsonb_array_elements_text(Note.observation_ids).table_valued("value").lateral()
     newer = aliased(Obs)
-    stmt = (
+    # 在单行主键 LATERAL 内完成修订与覆盖核验，避免数组估算 100 行导致外层对 source_object 退化为全表 Hash Anti Join。
+    obs = (
         select(
-            Note.batch_id,
-            Note.device_id,
-            Note.reason,
-            Note.file_path,
             Obs.observation_id,
             Obs.source_object_id,
             Obs.observed_at,
             Obs.normalized_attributes,
             Obs.action,
         )
-        .select_from(Note)
-        .join(ids, true())
-        .join(Obs, Obs.observation_id == ids.c.value)
         .where(
-            Note.source_tenant_id == tenant,
+            Obs.observation_id == ids.c.value,
             Obs.source_tenant_id == tenant,
-            Note.device_id == Obs.connector_id,
+            Obs.connector_id == Note.device_id,
             ~select(1).where(newer.supersedes_observation_id == Obs.observation_id).exists(),
             ~select(1)
             .where(
@@ -135,6 +129,26 @@ def visible(tenant, devices, batches=None):
             )
             .exists(),
         )
+        .limit(1)
+        .correlate(Note, ids)
+        .lateral("obs_pk")
+    )
+    stmt = (
+        select(
+            Note.batch_id,
+            Note.device_id,
+            Note.reason,
+            Note.file_path,
+            obs.c.observation_id,
+            obs.c.source_object_id,
+            obs.c.observed_at,
+            obs.c.normalized_attributes,
+            obs.c.action,
+        )
+        .select_from(Note)
+        .join(ids, true())
+        .join(obs, true())
+        .where(Note.source_tenant_id == tenant)
     )
     if devices is not None:
         stmt = stmt.where(Note.device_id.in_(devices))
@@ -147,19 +161,34 @@ def _field(attrs, key):
     return func.coalesce(func.nullif(attrs[key].astext, ""), attrs["attributes"][key].astext)
 
 
+async def count_batches(db, tenant, devices) -> int:
+    if devices is not None and not devices:
+        return 0
+    # 避免 PG 因 jsonb_array_elements_text 默认估算 100 行触发高延迟 LLVM JIT。
+    await db.execute(text("SET LOCAL jit=off"))
+    rows = visible(tenant, devices).c
+    return int(
+        await db.scalar(select(func.count(func.distinct(rows.batch_id)))) or 0
+    )
+
+
 async def page(db, tenant, devices, start, size):
     from sqlalchemy import case
 
+    if devices is not None and not devices:
+        return 0, []
+    # 避免 PG 因 jsonb_array_elements_text 默认估算 100 行触发高延迟 LLVM JIT。
+    await db.execute(text("SET LOCAL jit=off"))
     rows = visible(tenant, devices).c
     groups = (
         select(rows.batch_id, func.max(rows.observed_at).label("last"))
         .group_by(rows.batch_id)
         .subquery()
     )
-    # 一次快照只对当前页统计对象和缺口，不把明细载入进程。
+    # 一次快照先对已聚合批次分页并顺带读出总数，避免重复扫描待核明细。
     batches = (
         await db.execute(
-            select(groups.c.batch_id, func.count().over())
+            select(groups.c.batch_id, func.count().over().label("total_groups"))
             .order_by(groups.c.last.desc(), groups.c.batch_id)
             .offset(start)
             .limit(size)
@@ -167,9 +196,9 @@ async def page(db, tenant, devices, start, size):
     ).all()
     if not batches:
         total = await db.scalar(select(func.count()).select_from(groups)) if start else 0
-        return total, []
+        return int(total or 0), []
+    total = int(batches[0][1])
     keys = [row[0] for row in batches]
-    total = batches[0][1]
     c = visible(tenant, devices, keys).c
     attrs = c.normalized_attributes
     obj = _field(attrs, "fileObjectId")
@@ -222,6 +251,7 @@ async def page(db, tenant, devices, start, size):
 async def members(db, tenant, devices, key, start, size):
     from app.services.probe_incident_assembler import _evidence_path
 
+    await db.execute(text("SET LOCAL jit=off"))
     batch = visible(tenant, devices, [key])
     c = batch.c
     total = await db.scalar(select(func.count()).select_from(batch))

@@ -20,6 +20,7 @@ from time import monotonic_ns, time_ns
 from typing import Any
 
 from app.adapters.ohos_probe import event_clock
+from app.adapters.ohos_probe.agent_review import AgentReviews
 from app.adapters.ohos_probe.command import (
     IOC_UPDATE_ALLOWED_KEYS,
     ProbeCommandValidationError,
@@ -402,6 +403,7 @@ class OhosProbeSessionManager:
         self._writers: dict[str, asyncio.StreamWriter] = {}
         self._conn_tokens: dict[str, str] = {}
         self._token_device: dict[str, str] = {}
+        self._agent_reviews = AgentReviews()
         self._seen_keys: OrderedDict[str, None] = OrderedDict()
         self._seen_events: dict[str, TranslatedProbeEvent] = {}
         self._device_timelines: dict[str, list[DeviceTimelineEntry]] = {}
@@ -553,6 +555,7 @@ class OhosProbeSessionManager:
 
     def reset(self) -> None:
         """Reset all in-memory state (useful for deterministic unit tests)."""
+        self._agent_reviews.reset()
         self._sessions.clear()
         self._writers.clear()
         self._conn_tokens.clear()
@@ -724,10 +727,14 @@ class OhosProbeSessionManager:
     async def release_connection(self, conn_token: str) -> None:
         """Drop every device still bound to this connection."""
         self._evidence_transfers.disconnect(conn_token)
-        async with self._lock:
-            device_id = self._token_device.get(conn_token)
-        if device_id:
-            await self.mark_disconnected(device_id, conn_token=conn_token)
+        try:
+            async with self._lock:
+                device_id = self._token_device.get(conn_token)
+            if device_id:
+                await self.mark_disconnected(device_id, conn_token=conn_token)
+        finally:
+            # A reconnect can retire the token before this socket's cleanup starts.
+            await self._agent_reviews.disconnect(conn_token)
 
     async def handle_message(
         self,
@@ -738,7 +745,7 @@ class OhosProbeSessionManager:
         replay_envelope: bool = False,
         peer_address: str | None = None,
     ) -> dict[str, Any]:
-        """Process one parsed NDJSON message dict (HEARTBEAT, SECURITY_EVENT, COMMAND_RECEIPT)."""
+        """Authenticate and route one parsed NDJSON message."""
         token = os.environ.get("OHOS_PROBE_TOKEN") or ""
         scope = probe_access_policy()
         scoped_device = str(msg.get("deviceId") or "").strip()
@@ -761,6 +768,24 @@ class OhosProbeSessionManager:
             return {"status": "rejected", "reason": "invalid_delivery"}
         if not wire_version_ok(msg):
             return {"status": "rejected", "reason": "unsupported_wire_version"}
+        if msg_type == "AGENT_REVIEW":
+            if not token or writer is None or replay_envelope:
+                return {"status": "rejected", "reason": "auth_required"}
+
+            def current() -> bool:
+                session = self._sessions.get(scoped_device)
+                if not session or not session.connected or session.heartbeat_received_at is None:
+                    return False
+                age = datetime.now(UTC) - session.heartbeat_received_at
+                return (
+                    self._conn_tokens.get(scoped_device) == conn_token
+                    and self.writable_connection(scoped_device) is writer
+                    and 0 <= age.total_seconds() <= 90
+                )
+
+            if msg.get("deviceId") != scoped_device or not current():
+                return {"status": "rejected", "reason": "review_session_required"}
+            return self._agent_reviews.submit(msg, conn_token, writer, current)
         if msg_type == "EVIDENCE_CHUNK":
             if not token or writer is None or writer.get_extra_info("ssl_object") is None:
                 return {"status": "rejected", "reason": "auth_required"}

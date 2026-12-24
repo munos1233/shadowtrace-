@@ -17,6 +17,7 @@ from app.services.state_machine_service import StateMachineService
 logger = logging.getLogger(__name__)
 
 REPAIR_STATE_TRANSITION_PROJECTIONS_TASK = "shadowtrace.repair_state_transition_projections"
+REFRESH_TELEMETRY_BOARD_TASK = "shadowtrace.refresh_telemetry_board"
 EXECUTION_QUEUE = "investigation"
 
 
@@ -61,8 +62,39 @@ def repair_state_transition_projections(limit: int = 20) -> dict[str, Any]:
     return asyncio.run(_repair_once_async(limit=limit))
 
 
+async def _refresh_telemetry_board_async(
+    *, backfill_limit: int = 2000, dirty_limit: int = 64
+) -> dict[str, Any]:
+    from app.services.telemetry_board import run_telemetry_maintenance_once
+
+    factory = get_session_factory()
+    async with factory() as session, session.begin():
+        return await run_telemetry_maintenance_once(
+            session, backfill_limit=backfill_limit, dirty_limit=dirty_limit
+        )
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name=REFRESH_TELEMETRY_BOARD_TASK,
+    acks_late=True,
+    soft_time_limit=120,
+    queue="ingestion",
+)
+def refresh_telemetry_board(
+    backfill_limit: int = 2000, dirty_limit: int = 64
+) -> dict[str, Any]:
+    """Resumable background backfill of source board columns and dirty telemetry buckets."""
+    return asyncio.run(
+        _refresh_telemetry_board_async(
+            backfill_limit=backfill_limit, dirty_limit=dirty_limit
+        )
+    )
+
+
 __all__ = [
     "EXECUTION_QUEUE",
+    "REFRESH_TELEMETRY_BOARD_TASK",
     "REPAIR_STATE_TRANSITION_PROJECTIONS_TASK",
+    "refresh_telemetry_board",
     "repair_state_transition_projections",
 ]

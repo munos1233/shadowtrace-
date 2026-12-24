@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,7 @@ class MockLLMClient(BaseLLMClient):
         response_model: type[BaseModel] | None = None,
         timeout: float | None = None,
     ) -> LLMResponse:
-        del temperature, max_tokens, timeout
+        del temperature, timeout
         self._validate_context(event_id, agent_name, prompt_key, messages)
         await self._check_convergence(event_id, agent_name, prompt_key, self.primary_model)
         started = time.perf_counter()
@@ -53,6 +54,15 @@ class MockLLMClient(BaseLLMClient):
         error: BaseException | None = None
         try:
             await self._check_budget(event_id=event_id, agent_name=agent_name)
+            attempt_id = uuid.uuid4().hex
+            await self._reserve_budget(
+                event_id=event_id,
+                agent_name=agent_name,
+                model_name=self.primary_model,
+                messages=messages,
+                max_tokens=max_tokens or 0,
+                attempt_id=attempt_id,
+            )
             payload = self._load_golden(prompt_key, scenario_id)
             content_value = payload.get("content", payload)
             content = (
@@ -60,13 +70,9 @@ class MockLLMClient(BaseLLMClient):
                 if isinstance(content_value, str)
                 else json.dumps(content_value, ensure_ascii=False, sort_keys=True)
             )
-            parsed = None
-            if json_mode or response_model is not None:
-                parsed, payload_obj = self._parse(content, response_model)
-                content = json.dumps(payload_obj, ensure_ascii=False)
             response = LLMResponse(
                 content=content,
-                parsed=parsed,
+                parsed=None,
                 model_name=str(payload.get("model_name") or self.primary_model),
                 prompt_tokens=int(payload.get("prompt_tokens") or 0),
                 completion_tokens=int(payload.get("completion_tokens") or 0),
@@ -77,7 +83,15 @@ class MockLLMClient(BaseLLMClient):
             )
             if response.total_tokens == 0:
                 response.total_tokens = response.prompt_tokens + response.completion_tokens
-            await self._charge_budget(response, event_id=event_id, agent_name=agent_name)
+            await self._charge_budget(
+                response, event_id=event_id, agent_name=agent_name, attempt_id=attempt_id
+            )
+            parsed = None
+            if json_mode or response_model is not None:
+                parsed, payload_obj = self._parse(content, response_model)
+                content = json.dumps(payload_obj, ensure_ascii=False)
+            response.parsed = parsed
+            response.content = content
         except SoftTimeLimitExceeded:
             # ISSUE-314: preserve Celery soft-limit type for task-layer ownership.
             raise

@@ -212,13 +212,19 @@ it("统一队列按后台授权排序，筛选清空失效资料，设备和会�
   const { default: IncidentListPage } = await import("../../src/pages/IncidentListPage");
   const { MemoryRouter } = await import("react-router-dom");
   vi.resetAllMocks();
-  get.mockResolvedValueOnce({ data: {
-    queue_order: ["cdinc-2", "case-1"], incidents: [detail], pending: [],
-    cross_domain: [{ incident_id: "cdinc-2", title: "新设备人工核实", account_id: "member",
-      identity_scope: { session_instance: "signed-instance", device_ids: ["devA"] },
-      sequence_ids: ["new-device-restricted-upload-review-v1"],
-      work: { state: "investigating", owner: "operatorA", risk_level: "high", risk_score: 80, overdue: true } }],
-  } }).mockRejectedValueOnce(new Error("revoked"));
+  get.mockImplementation(async (url: string) => {
+    if (url === "/incidents/pending") return { data: { items: [], total: 0, page: 1, page_size: 20 } };
+    if (get.mock.calls.filter(([u]) => u === "/incidents").length === 1) {
+      return { data: {
+        queue_order: ["cdinc-2", "case-1"], incidents: [detail], pending: [],
+        cross_domain: [{ incident_id: "cdinc-2", title: "新设备人工核实", account_id: "member",
+          identity_scope: { session_instance: "signed-instance", device_ids: ["devA"] },
+          sequence_ids: ["new-device-restricted-upload-review-v1"],
+          work: { state: "investigating", owner: "operatorA", risk_level: "high", risk_score: 80, overdue: true } }],
+      } };
+    }
+    throw new Error("revoked");
+  });
   render(<MemoryRouter><IncidentListPage /></MemoryRouter>);
   const title = await screen.findByText("新设备人工核实");
   expect(title.compareDocumentPosition(screen.getByText("临时执行")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -228,9 +234,10 @@ it("统一队列按后台授权排序，筛选清空失效资料，设备和会�
   fireEvent.change(screen.getByLabelText("设备"), { target: { value: "devA" } });
   fireEvent.click(screen.getByRole("button", { name: /筛.*选/ }));
   await screen.findByText("案件列表加载失败");
-  expect(get).toHaveBeenLastCalledWith("/incidents", { params: {
-    priority: true, device: "devA", page: 1, page_size: 20,
-  } });
+  const incidentCalls = get.mock.calls.filter(([u]) => u === "/incidents");
+  expect(incidentCalls[incidentCalls.length - 1]).toEqual(["/incidents", { params: {
+    priority: true, device: "devA", page: 1, page_size: 20, include_pending: false,
+  } }]);
   expect(screen.queryByText(/新设备人工核实|operatorA|signed-instance/)).toBeNull();
 });
 
@@ -318,10 +325,18 @@ it("双板筛选沿用规则和完整路径，清晰展示优先值，导出前�
     incidents: [], pending: [], cross_domain_total: 0 };
   const rows = alerts.map(a => ({ incident_id: a.incident_id, device_id: a.device_id, event_id: a.event_id, publication_version: 1,
     assessment_score: null, detection_severity: "critical", ...work }));
-  get.mockReset().mockResolvedValueOnce({ data: { incidents: [], pending: [] } })
-    .mockResolvedValueOnce({ data }).mockResolvedValueOnce({ data: { ...data, export_rows: rows } })
-    .mockResolvedValueOnce({ data: { ...data, export_rows: [rows[0], { ...rows[1], revision: 1 }] } })
-    .mockResolvedValueOnce({ data });
+  const responses = [
+    { data: { incidents: [], pending: [] } },
+    { data },
+    { data: { ...data, export_rows: rows } },
+    { data: { ...data, export_rows: [rows[0], { ...rows[1], revision: 1 }] } },
+    { data },
+  ];
+  let incidentCallIdx = 0;
+  get.mockReset().mockImplementation(async (url: string) => {
+    if (url === "/incidents/pending") return { data: { items: [], total: 0, page: 1, page_size: 20 } };
+    return responses[incidentCallIdx++] ?? { data };
+  });
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   const create = vi.fn(() => "blob:test");
   const original = URL.createObjectURL;
@@ -361,25 +376,36 @@ it("单事件可领取，翻页携带快照，升级提示与撤权失败不保�
         state: "open", can_work: true, due_at: "2026-12-22T13:00:00Z" },
     }],
   };
-  get.mockResolvedValueOnce({ data: first }).mockResolvedValueOnce({ data: {
-    ...first, queue_changed: true, queue_order: ["alert-e2"], alerts: [
-      { ...first.alerts[0], incident_id: "alert-e2", event_id: "e2", title: "升级的执行告警" }],
-  } }).mockResolvedValueOnce({ data: {
-    alerts: [{ ...first.alerts[0], incident_id: "alert-e2", event_id: "e2", title: "升级的执行告警" }],
-  } }).mockRejectedValueOnce(new Error("revoked"));
+  const incidentResponses: Array<() => Promise<{ data: unknown }>> = [
+    async () => ({ data: first }),
+    async () => ({ data: {
+      ...first, queue_changed: true, queue_order: ["alert-e2"], alerts: [
+        { ...first.alerts[0], incident_id: "alert-e2", event_id: "e2", title: "升级的执行告警" }],
+    } }),
+    async () => ({ data: {
+      alerts: [{ ...first.alerts[0], incident_id: "alert-e2", event_id: "e2", title: "升级的执行告警" }],
+    } }),
+    async () => { throw new Error("revoked"); },
+  ];
+  let idx = 0;
+  get.mockImplementation(async (url: string) => {
+    if (url === "/incidents/pending") return { data: { items: [], total: 0, page: 1, page_size: 20 } };
+    const fn = incidentResponses[idx++];
+    return fn ? fn() : { data: { incidents: [], pending: [] } };
+  });
   vi.mocked(apiClient.post).mockResolvedValueOnce({ data: {} });
   render(<App><MemoryRouter><IncidentListPage /></MemoryRouter></App>);
   expect(await screen.findByText("金丝雀变动")).toBeInTheDocument();
   fireEvent.click(screen.getByTitle("2"));
   const urgent = await screen.findByText("升级的执行告警");
   expect(get).toHaveBeenLastCalledWith("/incidents", { params: {
-    priority: true, page: 2, page_size: 20, queue_snapshot: first.queue_snapshot,
+    priority: true, page: 2, page_size: 20, queue_snapshot: first.queue_snapshot, include_pending: false,
   } });
   expect(screen.getByText("查看最新排序")).toBeInTheDocument();
   fireEvent.click(urgent);
   expect((await screen.findByText("e2")).getAttribute("href")).toBe("/events/e2");
   expect(get).toHaveBeenLastCalledWith("/incidents", { params: {
-    page: 1, page_size: 20, priority: true, event_id: "e2",
+    page: 1, page_size: 20, priority: true, event_id: "e2", include_pending: false,
   } });
   fireEvent.click(await screen.findByText("领取调查"));
   expect(apiClient.post).toHaveBeenCalledWith("/incidents/alert-e2/work",

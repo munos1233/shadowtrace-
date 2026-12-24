@@ -1,0 +1,13 @@
+{
+  "content": {
+    "conclusion": "insufficient",
+    "explanation": "模拟复核只根据结构化观测给出保守意见，不能补出写者或确认加密。",
+    "alternative": "也可能是备份、升级或正常整理。",
+    "next_check": "核对对象版本、写者代次和独立反证。",
+    "references": [1]
+  },
+  "model_name": "mock-model",
+  "prompt_tokens": 160,
+  "completion_tokens": 80,
+  "total_tokens": 240
+}

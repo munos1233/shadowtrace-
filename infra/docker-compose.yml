@@ -144,8 +144,18 @@ services:
       backend:
         condition: service_healthy
 
+  ingestion-worker:
+    <<: *local-worker
+    command: ["python", "-m", "celery", "-A", "app.core.celery_app", "worker",
+              "-Q", "ingestion", "-n", "ingestion@%h", "-c", "1", "--prefetch-multiplier=1"]
+
   beat:
     <<: *local-worker
+    depends_on:
+      backend:
+        condition: service_healthy
+      ingestion-worker:
+        condition: service_started
     command: ["python", "-m", "celery", "-A", "app.core.celery_app", "beat",
               "--schedule", "/tmp/shadowtrace-beat"]
 

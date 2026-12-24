@@ -17,6 +17,7 @@ import ToolCallTable from "../components/audit/ToolCallTable";
 import { TOOL_STATUS_OPTIONS } from "../components/audit/constants";
 import { listToolCalls } from "../services/auditApi";
 import type { ToolCallItem } from "../types/trace";
+import { ApiError } from "../services/apiClient";
 
 const DEFAULT_PAGE_SIZE = 20;
 
@@ -29,7 +30,7 @@ export default function ToolAuditPage() {
   const [toolName, setToolName] = useState("");
   const [status, setStatus] = useState<string>();
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<"forbidden" | "failed" | null>(null);
   const [selectedCall, setSelectedCall] = useState<ToolCallItem | null>(null);
 
   const load = useCallback(async () => {
@@ -43,9 +44,11 @@ export default function ToolAuditPage() {
       });
       setItems(response.data.items);
       setTotal(response.data.total);
-      setError(false);
-    } catch {
-      setError(true);
+      setError(null);
+    } catch (err) {
+      setItems([]);
+      setTotal(0);
+      setError(err instanceof ApiError && err.status === 403 ? "forbidden" : "failed");
     } finally {
       setLoading(false);
     }
@@ -152,7 +155,10 @@ export default function ToolAuditPage() {
         </Space>
       </Card>
 
-      {error && (
+      {error === "forbidden" && (
+        <Alert type="warning" showIcon message="当前账号无权查看工具审计" description="这不是空列表，也不是连接失败。" />
+      )}
+      {error === "failed" && (
         <Alert
           type="error"
           showIcon
@@ -161,8 +167,11 @@ export default function ToolAuditPage() {
           action={<Button onClick={() => void load()}>重试</Button>}
         />
       )}
+      {!error && !loading && items.length === 0 && (
+        <Alert type="info" showIcon message="当前筛选范围没有工具调用记录" />
+      )}
 
-      <Card>
+      {!error && <Card>
         <ToolCallTable
           items={items}
           loading={loading}
@@ -175,7 +184,7 @@ export default function ToolAuditPage() {
           }}
           onSelect={setSelectedCall}
         />
-      </Card>
+      </Card>}
       <ToolCallDetailDrawer
         toolCall={selectedCall}
         open={selectedCall !== null}

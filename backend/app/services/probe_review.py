@@ -297,10 +297,22 @@ def model_facts(current: dict) -> dict:
     }
 
 
+def assert_minimized_outbound(payload: dict) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False)
+    forbidden = (
+        "cmdline", "username", "token", "password", "/data/", "/never/",
+        "device_id", "connector_id",
+    )
+    lowered = encoded.lower()
+    if any(item in lowered for item in forbidden):
+        raise ValueError("outbound projection contains forbidden fields")
+
+
 async def assess(event_id: str, current: dict, previous: dict | None, client) -> dict:
     projection = {"current": model_facts(current)}
     if previous:
         projection["previous"] = model_facts(previous)
+    assert_minimized_outbound(projection)
     response = await client.chat(
         [
             LLMMessage(

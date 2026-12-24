@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends
 
 from app.api.v1 import (
+    access,
     actions,
     behavior_observations,
     chat,
@@ -35,6 +36,7 @@ def create_api_router(*, include_chat: bool = True) -> APIRouter:
 
     router = APIRouter(dependencies=[Depends(enforce_probe_scope)])
     router.include_router(health.router)
+    router.include_router(access.router)
     router.include_router(events.router)
     router.include_router(incidents.router)
     router.include_router(incident_reviews.router)

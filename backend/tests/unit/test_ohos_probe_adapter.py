@@ -1017,6 +1017,7 @@ def test_high_event_requires_evidence_to_pass_auto_investigate_policy() -> None:
         auto_investigate_min_severity = "high"
         auto_investigate_event_types = ""
         source_mode = "ohos_probe"
+        llm_mode = "mock"
 
     event = SimpleNamespace(
         status="new",
@@ -1639,6 +1640,7 @@ def test_audit_only_command_does_not_auto_investigate() -> None:
         auto_investigate_min_severity = "high"
         auto_investigate_event_types = ""
         source_mode = "ohos_probe"
+        llm_mode = "mock"
 
     event = SimpleNamespace(
         status="new",

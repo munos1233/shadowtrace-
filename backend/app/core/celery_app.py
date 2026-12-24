@@ -91,6 +91,11 @@ def _build_beat_schedule(*, task_mode: TaskMode | None = None) -> dict[str, dict
             "schedule": float(settings.auto_investigate_reconcile_interval_s),
             "options": {"queue": "investigation"},
         }
+        schedule["shadowtrace-consume-readonly-reviews"] = {
+            "task": "shadowtrace.consume_readonly_reviews",
+            "schedule": float(settings.auto_investigate_dispatch_interval_s),
+            "options": {"queue": "investigation"},
+        }
         schedule["shadowtrace-dispatch-graph-resume-intents"] = {
             "task": "shadowtrace.dispatch_graph_resume_intents",
             "schedule": float(settings.graph_resume_intent_dispatch_interval_s),
@@ -113,6 +118,11 @@ def _build_beat_schedule(*, task_mode: TaskMode | None = None) -> dict[str, dict
             "schedule": float(settings.behavior_observation_retry_interval_s),
             "options": {"queue": "ingestion"},
         }
+    schedule["shadowtrace-refresh-telemetry-board"] = {
+        "task": "shadowtrace.refresh_telemetry_board",
+        "schedule": 5.0,
+        "options": {"queue": "ingestion"},
+    }
     if settings.detection_governance_expire_enabled:
         schedule["shadowtrace-detection-governance-expire"] = {
             "task": "shadowtrace.detection_governance.expire_active_approvals",
@@ -144,6 +154,7 @@ celery_app.conf.update(
         "shadowtrace.poll_sources": {"queue": "ingestion"},
         "shadowtrace.dispatch_investigation_intents": {"queue": "investigation"},
         "shadowtrace.reconcile_investigation_intents": {"queue": "investigation"},
+        "shadowtrace.consume_readonly_reviews": {"queue": "investigation"},
         "shadowtrace.dispatch_graph_resume_intents": {"queue": "investigation"},
         "shadowtrace.reconcile_graph_resume_intents": {"queue": "investigation"},
         "shadowtrace.process_disposition_outboxes": {"queue": "investigation"},
@@ -151,6 +162,7 @@ celery_app.conf.update(
         "shadowtrace.detection_governance.expire_active_approvals": {"queue": "investigation"},
         "shadowtrace.reconcile_stale_executions": {"queue": "investigation"},
         "shadowtrace.repair_state_transition_projections": {"queue": "investigation"},
+        "shadowtrace.refresh_telemetry_board": {"queue": "ingestion"},
         "shadowtrace.refine_storyline": {"queue": "investigation"},
     },
     task_acks_late=True,

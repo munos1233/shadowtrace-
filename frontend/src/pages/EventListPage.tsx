@@ -35,14 +35,17 @@ import type {
   EventListParams,
   EventStatus,
   EventType,
-  InvestigationHealthConfig,
   Severity,
 } from "../types/event";
-import { listEvents, triggerInvestigation, getHealth } from "../services/eventApi";
+import {
+  listEvents,
+  triggerInvestigation,
+  getInvestigationCapability,
+  type InvestigationCapability,
+} from "../services/eventApi";
 import { useCeleryInvestigationTasks } from "../hooks/useCeleryInvestigationTasks";
 import type { RegisterCeleryTrackInput } from "../hooks/useCeleryInvestigationTasks";
 import {
-  isCeleryTaskMode,
   isTerminalTaskState,
   labelTaskState,
 } from "../utils/investigationTaskTracking";
@@ -51,7 +54,12 @@ import { ApiError } from "../services/apiClient";
 import EventTable from "../components/event/EventTable";
 import AlertGroupList from "../components/event/AlertGroupList";
 import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
-import { listRawSources, type GroupCategory, type RawSourceRecord } from "../services/alertGroupApi";
+import {
+  getRawSourcesTotal,
+  listRawSources,
+  type GroupCategory,
+  type RawSourceRecord,
+} from "../services/alertGroupApi";
 import {
   SEVERITY_FILTER_OPTIONS,
   STATUS_FILTER_OPTIONS,
@@ -59,7 +67,7 @@ import {
 } from "../components/event/constants";
 
 const DEFAULT_PAGE_SIZE = 20;
-type BoardView = GroupCategory | "all";
+type BoardView = GroupCategory | "all" | "events";
 
 /** Parse a numeric query param. */
 function parseNum(v: string | null, fallback: number): number {
@@ -97,7 +105,7 @@ export default function EventListPage() {
   const filters = useMemo(() => paramsFromURL(searchParams), [searchParams]);
   const scoped = import.meta.env.VITE_PROBE_SCOPED === "true";
   const requested = searchParams.get("view");
-  const view: BoardView = requested === "all" || requested === "alerts" || requested === "telemetry"
+  const view: BoardView = requested === "all" || requested === "alerts" || requested === "telemetry" || requested === "events"
     ? requested
     : scoped ? "alerts" : "all";
   const daysParam = searchParams.get("days");
@@ -107,16 +115,19 @@ export default function EventListPage() {
   const [items, setItems] = useState<EventListItem[]>([]);
   const [openSourceId, setOpenSourceId] = useState<string | null>(null);
   const [rawItems, setRawItems] = useState<RawSourceRecord[]>([]);
+  const [rawCursorStack, setRawCursorStack] = useState<(string | undefined)[]>([]);
+  const [rawCursor, setRawCursor] = useState<string | undefined>(undefined);
+  const [rawNextCursor, setRawNextCursor] = useState<string | null>(null);
+  const [rawHasMore, setRawHasMore] = useState(false);
+  const [rawSnapshotAt, setRawSnapshotAt] = useState<string | undefined>(undefined);
+  const [rawTotal, setRawTotal] = useState<number | null>(null);
+  const [rawTotalLoading, setRawTotalLoading] = useState(false);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
-  const [fullLoopAvailable, setFullLoopAvailable] = useState(false);
-  const [investigationHealth, setInvestigationHealth] = useState<InvestigationHealthConfig | null>(
-    null,
-  );
-  const [investigationHealthLoaded, setInvestigationHealthLoaded] = useState(false);
-  const [investigationHealthFailed, setInvestigationHealthFailed] = useState(false);
-  const pendingCeleryTracksRef = useRef<RegisterCeleryTrackInput[]>([]);
+  const [capability, setCapability] = useState<InvestigationCapability | null>(null);
+  const [capabilityFailed, setCapabilityFailed] = useState(false);
+  const [capabilityLoading, setCapabilityLoading] = useState(false);
   const [investigateModalOpen, setInvestigateModalOpen] = useState(false);
   const [pendingInvestigateEventId, setPendingInvestigateEventId] = useState<string | null>(
     null,
@@ -125,28 +136,12 @@ export default function EventListPage() {
   // Default ON so investigate can leave REPORTING and reach CLOSED (API default).
   const [generateReport, setGenerateReport] = useState(true);
 
-  const celeryPollingEnabled =
-    isCeleryTaskMode(investigationHealth?.task_mode) ||
-    (investigationHealthLoaded && investigationHealthFailed);
+  const celeryPollingEnabled = true;
   const { tracksByEventId, registerTrack } = useCeleryInvestigationTasks(
     celeryPollingEnabled,
   );
   const notifiedTerminalTasksRef = useRef<Set<string>>(new Set());
   const notifiedPollInterruptedRef = useRef<Set<string>>(new Set());
-
-  const flushPendingCeleryTracks = useCallback(() => {
-    if (
-      !isCeleryTaskMode(investigationHealth?.task_mode) &&
-      !investigationHealthFailed
-    ) {
-      pendingCeleryTracksRef.current = [];
-      return;
-    }
-    for (const input of pendingCeleryTracksRef.current) {
-      registerTrack(input);
-    }
-    pendingCeleryTracksRef.current = [];
-  }, [investigationHealth?.task_mode, investigationHealthFailed, registerTrack]);
 
   // Keep latest items in a ref so the socket handler (registered once) can
   // mutate without stale-closure issues.
@@ -155,6 +150,8 @@ export default function EventListPage() {
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
   const requestRef = useRef(0);
+  const rawAbortRef = useRef<AbortController | null>(null);
+  const rawTotalAbortRef = useRef<AbortController | null>(null);
 
   // ---- Data loading ----------------------------------------------------
   const loadEvents = useCallback(
@@ -178,41 +175,130 @@ export default function EventListPage() {
     [],
   );
 
-  const loadRaw = useCallback(async (params: ResolvedParams) => {
-    const request = ++requestRef.current;
-    setLoading(true);
-    try {
-      const res = await listRawSources(params);
-      if (request !== requestRef.current) return;
-      setRawItems(res.data.items);
-      setTotal(res.data.total);
-    } catch {
-      if (request === requestRef.current) {
-        setRawItems([]);
-        setTotal(0);
+  const loadRaw = useCallback(
+    async (
+      params: ResolvedParams,
+      options?: { cursor?: string; snapshotAt?: string; preserveTotal?: boolean },
+    ) => {
+      const request = ++requestRef.current;
+      rawAbortRef.current?.abort();
+      const controller = new AbortController();
+      rawAbortRef.current = controller;
+      if (!options?.preserveTotal) {
+        rawTotalAbortRef.current?.abort();
+        setRawTotal(null);
       }
-    } finally {
-      if (request === requestRef.current) setLoading(false);
-    }
-  }, []);
+      setLoading(true);
+      try {
+        const res = await listRawSources(
+          {
+            page: options?.cursor ? 1 : params.page,
+            page_size: params.page_size,
+            status: params.status,
+            severity: params.severity,
+            event_type: params.event_type,
+            ...(options?.cursor ? { cursor: options.cursor } : {}),
+            ...(options?.snapshotAt ? { snapshot_at: options.snapshotAt } : {}),
+            include_total: false,
+          },
+          controller.signal,
+        );
+        if (request !== requestRef.current || controller.signal.aborted) return;
+        const data = res.data;
+        setRawItems(data.items);
+        setRawNextCursor(data.next_cursor ?? null);
+        setRawHasMore(Boolean(data.has_more));
+        const snap = data.snapshot_at ?? options?.snapshotAt;
+        setRawSnapshotAt(snap ?? undefined);
+        if (typeof data.total === "number") {
+          setRawTotal(data.total);
+          setTotal(data.total);
+          setRawTotalLoading(false);
+        } else if (!options?.preserveTotal) {
+          setTotal(0);
+          setRawTotalLoading(true);
+          rawTotalAbortRef.current?.abort();
+          const totalController = new AbortController();
+          rawTotalAbortRef.current = totalController;
+          void getRawSourcesTotal(
+            {
+              status: params.status,
+              severity: params.severity,
+              event_type: params.event_type,
+              ...(snap ? { snapshot_at: snap } : {}),
+            },
+            totalController.signal,
+          )
+            .then((totalRes) => {
+              if (request !== requestRef.current || totalController.signal.aborted) return;
+              if (typeof totalRes.data?.total === "number") {
+                setRawTotal(totalRes.data.total);
+                setTotal(totalRes.data.total);
+              }
+            })
+            .catch(() => {
+              if (request === requestRef.current && !totalController.signal.aborted) {
+                setRawTotal(null);
+              }
+            })
+            .finally(() => {
+              if (request === requestRef.current && !totalController.signal.aborted) {
+                setRawTotalLoading(false);
+              }
+            });
+        }
+      } catch {
+        if (request === requestRef.current && !controller.signal.aborted) {
+          setRawItems([]);
+          setRawNextCursor(null);
+          setRawHasMore(false);
+          setRawSnapshotAt(undefined);
+          setRawTotal(null);
+          setRawTotalLoading(false);
+          setTotal(0);
+        }
+      } finally {
+        if (request === requestRef.current && !controller.signal.aborted) setLoading(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     setOpenSourceId(null);
-    if (view === "all" && scoped) void loadRaw(filters);
-    else if (view === "all") void loadEvents(filters);
-    else {
+    if (view === "all") {
+      setRawCursorStack([]);
+      setRawCursor(undefined);
+      setRawSnapshotAt(undefined);
+      void loadRaw(filters);
+    } else if (view === "events") {
+      void loadEvents(filters);
+    } else {
       requestRef.current++;
+      rawAbortRef.current?.abort();
+      rawTotalAbortRef.current?.abort();
       setItems([]);
       setRawItems([]);
+      setRawTotal(null);
+      setRawNextCursor(null);
+      setRawHasMore(false);
       setTotal(0);
     }
+    return () => {
+      rawAbortRef.current?.abort();
+      rawTotalAbortRef.current?.abort();
+    };
   }, [filters, loadEvents, loadRaw, scoped, view]);
 
   const refreshBoard = useCallback(() => {
-    if (view === "all" && scoped) void loadRaw(filtersRef.current);
-    else if (view === "all") void loadEvents(filtersRef.current);
+    if (view === "all") {
+      setRawCursorStack([]);
+      setRawCursor(undefined);
+      setRawSnapshotAt(undefined);
+      void loadRaw(filtersRef.current);
+    } else if (view === "events") void loadEvents(filtersRef.current);
     else setGroupRefresh((n) => n + 1);
-  }, [loadRaw, scoped, view, loadEvents]);
+  }, [loadRaw, view, loadEvents]);
 
   // ---- Socket subscription (global) ------------------------------------
   useEffect(() => {
@@ -222,7 +308,7 @@ export default function EventListPage() {
     const unsub = socketClient.onEvent((evt) => {
       // A socket envelope cannot establish device visibility or group membership.
       // Coalesce bursts into a single scoped server refresh.
-      if (view !== "all" || scoped) {
+      if (view !== "events") {
         if ((evt.type === "event_created" || evt.type === "state_change") && refreshTimer === undefined) {
           refreshTimer = window.setTimeout(() => {
             refreshTimer = undefined;
@@ -325,27 +411,11 @@ export default function EventListPage() {
 
   // ---- Trigger investigation -----------------------------------------
   useEffect(() => {
-    void (async () => {
-      try {
-        const res = await getHealth();
-        const investigation = res.data.investigation;
-        setInvestigationHealth(investigation ?? null);
-        setFullLoopAvailable(investigation?.full_loop_available === true);
-        setInvestigationHealthFailed(false);
-      } catch {
-        setInvestigationHealth(null);
-        setFullLoopAvailable(false);
-        setInvestigationHealthFailed(true);
-      } finally {
-        setInvestigationHealthLoaded(true);
-      }
-    })();
-  }, []);
-
-  useEffect(() => {
-    if (!investigationHealthLoaded) return;
-    flushPendingCeleryTracks();
-  }, [investigationHealthLoaded, flushPendingCeleryTracks]);
+    if (view !== "telemetry" || !searchParams.get("status")) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("status");
+    setSearchParams(next, { replace: true });
+  }, [view, searchParams, setSearchParams]);
 
   // Surface terminal celery task states once (do not infer event success from task).
   useEffect(() => {
@@ -394,6 +464,8 @@ export default function EventListPage() {
         const res = await triggerInvestigation(eventId, {
           includeResponseExecution: withResponse,
           generateReport: withReport,
+          evidenceVersion: capability?.evidence_version,
+          policyVersion: capability?.policy_version,
         });
         const data = res.data;
         const newStatus = (data?.status as EventStatus) ?? "triaging";
@@ -410,13 +482,8 @@ export default function EventListPage() {
             intent_id: data.intent_id ?? null,
             state: "PENDING",
           };
-          if (celeryPollingEnabled) {
-            registerTrack(trackInput);
-          } else if (!investigationHealthLoaded) {
-            pendingCeleryTracksRef.current.push(trackInput);
-          }
-          const showCeleryAcceptedToast =
-            celeryPollingEnabled || !investigationHealthLoaded;
+          registerTrack(trackInput);
+          const showCeleryAcceptedToast = true;
           if (showCeleryAcceptedToast) {
             message.success(
               withResponse
@@ -464,7 +531,7 @@ export default function EventListPage() {
         });
       }
     },
-    [message, celeryPollingEnabled, investigationHealthLoaded, registerTrack],
+    [message, capability, registerTrack],
   );
 
   const handleTrigger = useCallback(
@@ -472,18 +539,31 @@ export default function EventListPage() {
       setPendingInvestigateEventId(eventId);
       setIncludeResponseExecution(false);
       setGenerateReport(true);
+      setCapability(null);
+      setCapabilityFailed(false);
+      setCapabilityLoading(true);
       setInvestigateModalOpen(true);
+      void getInvestigationCapability(eventId)
+        .then((res) => {
+          setCapability(res.data);
+          setCapabilityFailed(false);
+        })
+        .catch(() => {
+          setCapability(null);
+          setCapabilityFailed(true);
+        })
+        .finally(() => setCapabilityLoading(false));
     },
     [],
   );
 
   const handleConfirmInvestigate = useCallback(async () => {
     const eventId = pendingInvestigateEventId;
-    if (!eventId) return;
+    if (!eventId || !capability?.can_analyze) return;
     setInvestigateModalOpen(false);
     setPendingInvestigateEventId(null);
     await runInvestigation(eventId, includeResponseExecution, generateReport);
-  }, [pendingInvestigateEventId, includeResponseExecution, generateReport, runInvestigation]);
+  }, [pendingInvestigateEventId, includeResponseExecution, generateReport, runInvestigation, capability]);
 
   const handleRowClick = useCallback(
     (eventId: string) => {
@@ -520,10 +600,16 @@ export default function EventListPage() {
           <Radio.Button value="alerts">安全告警</Radio.Button>
           <Radio.Button value="telemetry">普通遥测</Radio.Button>
           <Radio.Button value="all">全部原始事件</Radio.Button>
+          <Radio.Button value="events">安全事件</Radio.Button>
         </Radio.Group>
         {view !== "all" && (
           <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
             高危、紧急、IOC、行为链或明确告警进入安全告警。FORK/EXIT、低危文件进程网络、审计记录、系统基线和采集缺口进入普通遥测，没有案件状态。
+          </Typography.Paragraph>
+        )}
+        {view === "telemetry" && (
+          <Typography.Paragraph type="secondary">
+            普通遥测没有案件状态，已清除状态筛选。时间范围仍按当前选择生效。
           </Typography.Paragraph>
         )}
         <Form layout="inline" size="small">
@@ -545,7 +631,7 @@ export default function EventListPage() {
                 </Form.Item>
               </Col>
             )}
-            <Col>
+            {view !== "telemetry" && <Col>
               <Form.Item label="状态" style={{ marginBottom: 0 }}>
                 <Select
                   allowClear
@@ -557,7 +643,7 @@ export default function EventListPage() {
                   data-testid="filter-status"
                 />
               </Form.Item>
-            </Col>
+            </Col>}
             <Col>
               <Form.Item label="严重度" style={{ marginBottom: 0 }}>
                 <Select
@@ -599,10 +685,15 @@ export default function EventListPage() {
         </Form>
       </Card>
 
-      {view === "all" && scoped ? (
+      {view === "all" ? (
         <Card variant="outlined">
           <Typography.Paragraph type="secondary">
             按来源检索。没有安全事件的记录是遥测，不显示为待处置。
+            {rawTotal != null
+              ? ` 共 ${rawTotal.toLocaleString("zh-CN")} 条`
+              : rawTotalLoading
+                ? " 正在统计精确总数…"
+                : ""}
           </Typography.Paragraph>
           <List
             dataSource={rawItems}
@@ -616,7 +707,7 @@ export default function EventListPage() {
                       {row.event_name}
                     </Typography.Link>
                   ) : row.event_name}
-                  description={`${row.source_object_id} · ${row.device_id} · ${new Date(row.seen_at).toLocaleString("zh-CN", { hour12: false })} · ${row.occurrence_count} 次`}
+                  description={`${row.device_id} · ${row.event_name} · ${row.source_object_id} · ${new Date(row.seen_at).toLocaleString("zh-CN", { hour12: false })} · ${row.occurrence_count} 次`}
                 />
                 <Space wrap>
                   {row.security_event_id ? <Tag>已关联安全事件</Tag> : <Tag>遥测，无案件状态</Tag>}
@@ -635,16 +726,53 @@ export default function EventListPage() {
               <ProbeTimelinePanel key={openSourceId} sourceRecordId={openSourceId} />
             </Modal>
           )}
-          <Pagination
-            current={filters.page}
-            pageSize={filters.page_size}
-            total={total}
-            onChange={handlePageChange}
-            showSizeChanger={false}
-            hideOnSinglePage
-          />
+          {(rawCursorStack.length > 0 || rawHasMore) ? (
+            <Space style={{ marginTop: 12 }}>
+              <AntButton
+                disabled={rawCursorStack.length === 0 || loading}
+                onClick={() => {
+                  const prevStack = rawCursorStack.slice(0, -1);
+                  const prevCursor = rawCursorStack[rawCursorStack.length - 1];
+                  setRawCursorStack(prevStack);
+                  setRawCursor(prevCursor);
+                  void loadRaw(filters, {
+                    cursor: prevCursor,
+                    snapshotAt: rawSnapshotAt,
+                    preserveTotal: true,
+                  });
+                }}
+              >
+                上一页
+              </AntButton>
+              <Typography.Text type="secondary">第 {rawCursorStack.length + 1} 页</Typography.Text>
+              <AntButton
+                disabled={!rawHasMore || !rawNextCursor || loading}
+                onClick={() => {
+                  if (!rawNextCursor) return;
+                  setRawCursorStack((prev) => [...prev, rawCursor]);
+                  setRawCursor(rawNextCursor);
+                  void loadRaw(filters, {
+                    cursor: rawNextCursor,
+                    snapshotAt: rawSnapshotAt,
+                    preserveTotal: true,
+                  });
+                }}
+              >
+                下一页
+              </AntButton>
+            </Space>
+          ) : (
+            <Pagination
+              current={filters.page}
+              pageSize={filters.page_size}
+              total={total}
+              onChange={handlePageChange}
+              showSizeChanger={false}
+              hideOnSinglePage
+            />
+          )}
         </Card>
-      ) : view === "all" ? (
+      ) : view === "events" ? (
         <Card variant="outlined" styles={{ body: { padding: 0 } }}>
           <EventTable
             items={items}
@@ -683,6 +811,7 @@ export default function EventListPage() {
         onOk={() => void handleConfirmInvestigate()}
         okText="开始调查"
         cancelText="取消"
+        okButtonProps={{ disabled: capabilityLoading || capabilityFailed || !capability?.can_analyze }}
         data-testid="investigate-mode-modal"
       >
         <Typography.Paragraph type="secondary">
@@ -700,16 +829,16 @@ export default function EventListPage() {
             </Radio>
             <Radio
               value="full"
-              disabled={!fullLoopAvailable}
+              disabled={!capability?.can_propose_response}
               data-testid="investigate-mode-full-loop"
             >
               分析并生成处置方案
-              {!fullLoopAvailable
-                ? investigationHealthFailed
-                  ? "（调查健康检查失败）"
-                  : investigationHealth?.orchestration_mode === "analysis_only"
+              {!capability?.can_propose_response
+                ? capabilityFailed
+                  ? "（当前事件调查能力读取失败）"
+                  : capability?.analysis_mode === "analysis_only"
                     ? "（当前 ORCHESTRATION_MODE=analysis_only 不可用）"
-                    : "（完整调查暂不可用）"
+                    : `（${capability?.disabled_reasons?.[0] ?? "完整调查暂不可用"}）`
                 : ""}
             </Radio>
           </Space>
@@ -725,14 +854,20 @@ export default function EventListPage() {
             （默认开启；关闭则调查停在 REPORTING，不会 CLOSED）
           </Typography.Text>
         </Checkbox>
-        {investigationHealth?.approval_policy_version ? (
+        {capabilityLoading && <Typography.Paragraph type="secondary">正在核对当前事件的调查权限…</Typography.Paragraph>}
+        {capabilityFailed && <Typography.Paragraph type="danger">无法读取该事件的调查能力，不能提交。</Typography.Paragraph>}
+        {capability && !capability.can_analyze && (
+          <Typography.Paragraph type="danger">{capability.disabled_reasons[0] ?? "当前不能发起调查"}</Typography.Paragraph>
+        )}
+        {capability?.policy_version ? (
           <Typography.Paragraph
             type="secondary"
             style={{ marginTop: 12, marginBottom: 0 }}
             data-testid="investigation-policy-version"
           >
-            审批策略版本：{investigationHealth.approval_policy_version}
-            {investigationHealth.auto_response_enabled ? " · 自动响应已启用" : ""}
+            审批策略版本：{capability.policy_version}
+            {capability.model_state === "mock" ? " · 模型为模拟" : ""}
+            {includeResponseExecution ? " · 将请求处置方案" : " · 仅分析，不提交审批"}
           </Typography.Paragraph>
         ) : null}
       </Modal>
