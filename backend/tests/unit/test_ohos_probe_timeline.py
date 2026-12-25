@@ -658,7 +658,10 @@ async def test_signature_order_restart_and_conflicts(timeline_db, monkeypatch, t
         assert len(evidence) == 3
         assert {x["certificate_sha256"] for x in evidence} == {v * 64 for v in "abc"}
         assert all(x["runtime_integrity"] == "unverified" for x in evidence)
-        pending = (await db.get(models.ProbeObservation, ("board", KIND))).state["waiting"]
-        assert len(pending) == 4
-        assert sum(x.get("reason", "").endswith("_conflict") for x in pending.values()) == 3
+        state = (await db.get(models.ProbeObservation, ("board", KIND))).state
+        pending = state["waiting"]
+        conflicts = state.get("conflicts") or {}
+        assert len(pending) == 1
         assert any(x["tenant"] == "other" for x in pending.values())
+        assert len(conflicts) == 3
+        assert all(x.get("reason", "").endswith("_conflict") for x in conflicts.values())

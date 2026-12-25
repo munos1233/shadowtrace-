@@ -76,7 +76,7 @@ describe("文件证据弹窗", () => {
             total: 3,
             page,
             items,
-            records: items.map(id => ({ id, source_object_id: id, source_record_id: id })),
+            records: items.map(id => ({ id, source_object_id: id, source_record_id: `src-${id}` })),
             truncated: page === 1,
             has_more: page === 1,
           },
@@ -96,7 +96,7 @@ describe("文件证据弹窗", () => {
     expect(await screen.findByText("src-a-2")).toBeInTheDocument();
     expect(screen.getByText(/已加载 3 \/ 完整 3/)).toBeInTheDocument();
     fireEvent.click(screen.getAllByText("打开原始详情")[0]);
-    expect(await screen.findByText("原始详情 src-a-0")).toBeInTheDocument();
+    expect(await screen.findByText("原始详情 src-src-a-0")).toBeInTheDocument();
   });
 
   it("切换案件后旧来源和旧冲突都不能写进新弹窗", async () => {
@@ -278,6 +278,38 @@ describe("文件证据弹窗", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.click((await screen.findAllByText("查看证据"))[0]);
     expect(await screen.findByRole("dialog")).toHaveTextContent("/data/case-a");
+    expect(screen.queryByText("src-b-0")).toBeNull();
+  });
+
+  it("B 详情未返回时只切到 A 筛选，不能再打开 B 弹窗", async () => {
+    const { default: IncidentListPage } = await import("../../src/pages/IncidentListPage");
+    let releaseDetail: (value: unknown) => void = () => {};
+    get.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
+      if (url === "/incidents") return { data: queue() };
+      if (url === "/incidents/file-activity") {
+        const device = config?.params?.device;
+        const items = device === "board-a"
+          ? [fileRow("case-a", "board-a", ["src-a-0"])]
+          : [fileRow("case-b", "board-b", ["src-b-0"]), fileRow("case-a", "board-a", ["src-a-0"])];
+        return { data: { items, total: items.length, page: 1, page_size: 20 } };
+      }
+      if (url === "/incidents/file-activity/case-b") {
+        return new Promise(resolve => { releaseDetail = resolve; });
+      }
+      if (url === "/incidents/file-activity/case-a") {
+        return { data: fileRow("case-a", "board-a", ["src-a-0"]) };
+      }
+      return { data: {} };
+    });
+    render(<MemoryRouter><IncidentListPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByText("查看文件活动案件"));
+    fireEvent.click((await screen.findAllByText("查看证据"))[0]);
+    fireEvent.change(screen.getByLabelText("设备"), { target: { value: "board-a" } });
+    fireEvent.click(screen.getByRole("button", { name: /筛.*选/ }));
+    expect(await screen.findByText("/data/case-a")).toBeInTheDocument();
+    releaseDetail({ data: fileRow("case-b", "board-b", ["src-b-0", "src-b-1"]) });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByText("/data/case-b")).toBeNull();
     expect(screen.queryByText("src-b-0")).toBeNull();
   });
 });

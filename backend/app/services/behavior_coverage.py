@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -53,7 +53,7 @@ async def snapshot(
     if visible and policy is not None:
         since = datetime.now(UTC) - timedelta(hours=24)
         seen = await db.scalar(
-            select(func.count())
+            select(literal(1))
             .select_from(orm.BehaviorObservation)
             .where(
                 orm.BehaviorObservation.source_tenant_id == policy.tenant_id,
@@ -61,6 +61,7 @@ async def snapshot(
                 orm.BehaviorObservation.source_product.in_(PROBE_PRODUCTS),
                 orm.BehaviorObservation.observed_at >= since,
             )
+            .limit(1)
         )
         object_status = "observed" if seen else "not_observed"
     settings = get_settings()
@@ -86,11 +87,8 @@ async def snapshot(
         (policy.tenant_id if policy else None, visible) if visible is not None else None,
     )
     upload = (sources.get("upload_audit") or {}).get("status")
-    transfer = (
-        "当前无法判断成功外传"
-        if upload in {None, "unconfigured", "not_observed", "missing", "invalid_registry"}
-        else "上传审计已接入，仍须按任务核对成功分片"
-    )
+    transfer = "当前无法判断成功外传"
+    proven_exfil = False
     items = {
         "account_audit": sources.get("account_audit") or {"status": health.get("status")},
         "business_audit": sources.get("business_audit") or {"status": health.get("status")},
@@ -127,6 +125,7 @@ async def snapshot(
         "status": health.get("status"),
         "sampled_at": health.get("sampled_at") or datetime.now(UTC).isoformat(),
         "transfer_judgment": transfer,
+        "proven_exfil": proven_exfil,
         "items": {
             key: {**value, "label": _label(value.get("status"))}
             for key, value in items.items()

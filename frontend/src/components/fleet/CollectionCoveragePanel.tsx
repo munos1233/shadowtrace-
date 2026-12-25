@@ -154,14 +154,14 @@ function locationText(row: CollectorGap) {
 
 export function CollectorGapPanel({ view }: { view: CollectorGapView }) {
   if (!view.items.length) return <Typography.Text type="secondary">保留期内未查到审计或文件监听缺口记录</Typography.Text>;
-  return <Space direction="vertical" style={{ width: "100%" }}>
+  return <Space direction="vertical" style={{ width: "100%", minWidth: 0 }}>
     <Typography.Text type="secondary">
       按入库时间倒序，每源最多 {view.limit_per_source} 条。次数按原因与单位分别记录，缺口不代表漏检的安全事件数。
     </Typography.Text>
     {view.truncated_sources.length > 0 && <Alert type="info" message={
       `还有更早记录 · ${view.truncated_sources.map(s => labelFor(sourceNames, s) ?? s).join("、")}`
     } />}
-    <Table<CollectorGap> size="small" rowKey="id" dataSource={view.items} scroll={{ x: 850 }}
+    <Table<CollectorGap> size="small" rowKey="id" dataSource={view.items} scroll={{ x: "max-content" }}
       pagination={view.items.length > 15 ? { pageSize: 15, showSizeChanger: false } : false}
       columns={[
         { title: "来源与原因", key: "reason", width: 225,
@@ -249,7 +249,7 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
     { title: "预期深度上限", render: (_, row) => limits.get(row.root) ?? "未知" },
   ];
   return (
-    <Space direction="vertical" style={{ width: "100%" }}>
+    <Space direction="vertical" style={{ width: "100%", minWidth: 0 }}>
       <Descriptions size="small" column={2}>
         <Descriptions.Item label="快照采样">{date(files.sampled_at_ms)}</Descriptions.Item>
         <Descriptions.Item label="监听通道">
@@ -278,6 +278,7 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
           <Typography.Text type="secondary">轮换从目录被发现或失去监听开始计时，含待挂载和限额等待。历史最长取当前代已知目录，拒权和暂缺计入未覆盖时长。</Typography.Text>}
         <Typography.Text>HAP 按用户统计已监听数 / 已发现数。未能遍历的目录不在分母内，业务目录含文件、数据库和偏好设置等目录。</Typography.Text>
         <Table size="small" rowKey="user_id" dataSource={files.hap_users}
+          scroll={{ x: "max-content" }}
           pagination={files.hap_users.length > 8 ? { pageSize: 8 } : false}
           columns={[
             { title: "用户", dataIndex: "user_id" },
@@ -309,7 +310,9 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
         <Typography.Text>业务目录按未覆盖时长排序。应用和目录使用本轮匿名编号，时长截至采样时。
           {!!files.business_waits_omitted && `另有 ${files.business_waits_omitted} 个目录未列出。`}
         </Typography.Text>
-        <Table size="small" rowKey="directory_id" dataSource={files.business_waits} pagination={{ pageSize: 6 }}
+        <Table size="small" rowKey="directory_id" dataSource={files.business_waits}
+          scroll={{ x: "max-content" }}
+          pagination={{ pageSize: 6 }}
           columns={[
             { title: "用户 / 应用", render: (_, r) => `${r.user_id} / #${r.app_id}` },
             { title: "业务目录", render: (_, r) => `${r.kind} #${r.directory_id}` },
@@ -336,6 +339,7 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
         size="small"
         rowKey="root"
         dataSource={files.roots}
+        scroll={{ x: "max-content" }}
         locale={{ emptyText: "没有 watch 根目录记录" }}
         pagination={files.roots.length > 8 ? { pageSize: 8 } : false}
         columns={[
@@ -365,6 +369,7 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
         rowKey={(row) => JSON.stringify([row.root, row.user_id, row.entry, row.device, row.mount_id])}
         dataSource={files.scopes}
         columns={scopeColumns}
+        scroll={{ x: "max-content" }}
         locale={{ emptyText: "未上报用户或卷的有效 watch 范围" }}
         pagination={files.scopes.length > 8 ? { pageSize: 8 } : false}
       />
@@ -373,6 +378,7 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
           size="small"
           rowKey={(row) => JSON.stringify([row.root, row.entry])}
           dataSource={files.last_failures}
+          scroll={{ x: "max-content" }}
           pagination={files.last_failures.length > 8 ? { pageSize: 8 } : false}
           columns={[
             { title: "最近失败的根", dataIndex: "root" },
@@ -386,6 +392,7 @@ function FileCoverage({ files }: { files: FileWatchCoverage }) {
           size="small"
           rowKey="path"
           dataSource={files.canaries}
+          scroll={{ x: "max-content" }}
           pagination={false}
           columns={[
             { title: "诱饵文件", dataIndex: "path" },
@@ -434,7 +441,7 @@ function gateState(gate: AuditGate, interval: AuditInterval) {
 function AuditCoverage({ audit }: { audit: NonNullable<CollectionCoverage["audit_activity"]> }) {
   const current = audit.current;
   return (
-    <Space direction="vertical" style={{ width: "100%" }}>
+    <Space direction="vertical" style={{ width: "100%", minWidth: 0 }}>
       <Descriptions size="small" column={2}>
         <Descriptions.Item label="最近门控状态">{statusTag(current.state)}{current.error ? `错误码 ${current.error}` : ""}</Descriptions.Item>
         <Descriptions.Item label="快照采样">{date(audit.sampled_at_ms)}</Descriptions.Item>
@@ -457,6 +464,7 @@ function AuditCoverage({ audit }: { audit: NonNullable<CollectionCoverage["audit
       <Table
         size="small"
         rowKey="label"
+        scroll={{ x: "max-content" }}
         pagination={false}
         dataSource={gates}
         columns={[
@@ -471,6 +479,7 @@ function AuditCoverage({ audit }: { audit: NonNullable<CollectionCoverage["audit
           size="small"
           title={() => "近期审计采样时段"}
           rowKey={(row) => JSON.stringify([row.state, row.from_ms, row.to_ms, row.requested, row.effective])}
+          scroll={{ x: "max-content" }}
           pagination={false}
           dataSource={[...audit.recent_intervals].reverse()}
           columns={[
@@ -566,7 +575,7 @@ export default function CollectionCoveragePanel({ view }: { view: CollectionCove
     return <Alert type="info" message="设备尚未上报采集覆盖" />;
   }
   return (
-    <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+    <Space direction="vertical" size="middle" style={{ width: "100%", minWidth: 0 }}>
       <Space wrap>
         <Tag color={view.heartbeat_freshness === "stale" ? "orange" : undefined}>
           覆盖快照 · {labelFor(freshnessLabels, view.heartbeat_freshness) ?? view.heartbeat_freshness}
@@ -585,7 +594,7 @@ export default function CollectionCoveragePanel({ view }: { view: CollectionCove
         dataSource={view.sources}
         columns={sourceColumns}
         pagination={view.sources.length > 16 ? { pageSize: 16 } : false}
-        scroll={{ x: 900 }}
+        scroll={{ x: "max-content" }}
       />
       {countText(view.uplink_rejected) && (
         <Alert type="warning" message={`受保护通道拒绝新记录，尚未入队 · ${countText(view.uplink_rejected)}`} />

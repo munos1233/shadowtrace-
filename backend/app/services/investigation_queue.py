@@ -98,7 +98,7 @@ async def page_of(db, combined, *, principal, devices, filters, page, size, toke
             raise HTTPException(409, "调查队列已过期或可见范围变化，请刷新首页")
         changed = result.changed
     else:
-        # 单页命中时保持纯只读事务，不触发任何 queue_snapshot 写锁或清理 DELETE。
+        # 单次执行授权聚合，避免无论单页或多页都重复扫描 combined/authorized。
         read = (
             await db.execute(
                 select(
@@ -110,9 +110,11 @@ async def page_of(db, combined, *, principal, devices, filters, page, size, toke
                 )
             )
         ).one()
-        all_ids = list(read.ids or [])
         total = int(read.probe or 0) + int(read.cross or 0) + int(read.alert or 0)
+        all_ids = list(read.ids or [])
         page_ids = all_ids[start : start + size]
+        if total <= size:
+            return page_ids, (read.probe, read.cross, read.alert), token, changed
         if total > size:
             key = secrets.token_urlsafe(24)
             await db.execute(

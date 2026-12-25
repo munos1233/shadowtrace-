@@ -54,6 +54,16 @@ def _scope(row):
     )
 
 
+def _transfer_key(row):
+    a = row.normalized_attributes
+    return (
+        task(row),
+        a.get("destination_alias") or a.get("destination_fingerprint"),
+        a.get("transfer_alias"),
+        a.get("volume_kind"),
+    )
+
+
 def metered(rows):
     """只在计量路径折叠同一签发分片。原始记录仍在会话中可查。"""
     stream = []
@@ -66,12 +76,12 @@ def metered(rows):
         if row.action != "egress" or not mode:
             stream.append(row)
             continue
-        key = _scope(row)
+        key = _transfer_key(row)
         size = a.get("upload_bytes")
-        if not key[1] or not key[4] or type(size) is not int:
+        if not key[1] or not key[2] or type(size) is not int:
             continue
         if mode == "snapshot":
-            # 快照是本传输已接收总量。重复或回退不能重置上传发生时间。
+            # 快照是本传输已接收总量。重复、回退或仅风险标签变化不能重置上传发生时间。
             if size > high_water.get(key, -1):
                 high_water[key] = size
                 stream.append(row)

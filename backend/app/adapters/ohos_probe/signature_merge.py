@@ -20,9 +20,20 @@ from app.db import models as orm
 
 logger = logging.getLogger(__name__)
 KIND = "SIGNATURE_PENDING"
-MAX_WAITING = 128
+MAX_WAITING = 1024
 MAX_EVIDENCE = 32
 MAX_WAIT_MS = 30 * 86400000
+MAINTENANCE_BATCH = 64
+MAX_CONFLICTS = 256
+_FINAL_CONFLICTS = {
+    "revision_conflict",
+    "boot_conflict",
+    "identity_conflict",
+    "path_conflict",
+    "bundle_conflict",
+    "user_conflict",
+    "evidence_full",
+}
 
 
 def _identity(frame):
@@ -278,13 +289,20 @@ async def _process(db, device, now, *, translated=None, sample=None):
     waiting = dict(state.get("waiting", {}))
     pending = {k: v for k, v in waiting.items() if now - v["received"] <= MAX_WAIT_MS}
     dropped = len(waiting) - len(pending)
+    conflicts = dict(state.get("conflicts", {}))
+    conflict_delta = 0
+    for key, item in list(pending.items()):
+        if item.get("reason") in _FINAL_CONFLICTS or item.get("retryable") is False:
+            conflicts[key] = item
+            del pending[key]
+            conflict_delta += 1
     if sample:
         pending.setdefault(sample["key"], {**sample, "received": now})
     maintenance = translated is None
     if maintenance:
         # 每轮最多八条，游标持久化，冲突项不会永久阻挡后续未处理样本。
         cursor = state.get("cursor", "")
-        keys = sorted(pending, key=lambda k: (k <= cursor, k))[:8]
+        keys = sorted(pending, key=lambda k: (k <= cursor, k))[:MAINTENANCE_BATCH]
         if keys:
             state["cursor"] = keys[-1]
     else:
@@ -328,24 +346,57 @@ async def _process(db, device, now, *, translated=None, sample=None):
             if outcome in ("merged", "duplicate"):
                 del pending[item["key"]]
                 changed |= outcome == "merged"
+            elif outcome in _FINAL_CONFLICTS or str(outcome).endswith("_conflict"):
+                # 已确定冲突的样本离开等待池，单独记账，避免挡住可重试缺来源项。
+                conflicts[item["key"]] = {
+                    "target": [source.source_record_id, source.current_state_version],
+                    **item,
+                    "reason": outcome,
+                    "retryable": False,
+                }
+                pending.pop(item["key"], None)
+                conflict_delta += 1
             else:
-                # 已见过具体修订的冲突证据不能在后续修订或重新建档时自动改绑。
                 pending[item["key"]] = {
                     "target": [source.source_record_id, source.current_state_version],
                     **item,
                     "reason": outcome,
+                    "retryable": True,
                 }
     if len(pending) > MAX_WAITING:
-        oldest = min(pending, key=lambda k: (not pending[k].get("reason"), pending[k]["received"]))
+        oldest = min(
+            pending,
+            key=lambda k: (
+                pending[k].get("retryable") is not False,
+                not pending[k].get("reason"),
+                pending[k]["received"],
+            ),
+        )
         del pending[oldest]
         dropped += 1
     if dropped:
         logger.warning("COLLECTOR_GAP source=SIGNATURE device=%s dropped=%d", device, dropped)
-    if waiting != pending or dropped or (maintenance and keys):
+    if len(conflicts) > MAX_CONFLICTS:
+        for key, _item in sorted(conflicts.items(), key=lambda pair: pair[1].get("received", 0))[
+            : len(conflicts) - MAX_CONFLICTS
+        ]:
+            del conflicts[key]
+    if waiting != pending or dropped or conflict_delta or (maintenance and keys):
         if record is None:
             record = orm.ProbeObservation(device_id=device, kind=KIND)
             db.add(record)
-        record.state = {**state, "waiting": pending, "dropped": state.get("dropped", 0) + dropped}
+        record.state = {
+            **state,
+            "waiting": pending,
+            "conflicts": conflicts,
+            "conflict_count": int(state.get("conflict_count", 0)) + conflict_delta,
+            "dropped": state.get("dropped", 0) + dropped,
+            "dropped_delta": dropped,
+            "waiting_count": len(pending),
+            "oldest_waiting_ms": (
+                min(item["received"] for item in pending.values()) if pending else None
+            ),
+        }
         changed = True
     return changed
 

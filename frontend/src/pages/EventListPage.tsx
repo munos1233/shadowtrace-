@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
+  Alert,
   Card,
   Checkbox,
   Col,
@@ -30,6 +31,7 @@ import {
   App,
 } from "antd";
 import { ReloadOutlined, FilterOutlined } from "@ant-design/icons";
+import { markBoardRefreshed } from "../components/RealtimeStatus";
 import type {
   EventListItem,
   EventListParams,
@@ -122,6 +124,9 @@ export default function EventListPage() {
   const [rawSnapshotAt, setRawSnapshotAt] = useState<string | undefined>(undefined);
   const [rawTotal, setRawTotal] = useState<number | null>(null);
   const [rawTotalLoading, setRawTotalLoading] = useState(false);
+  const [rawError, setRawError] = useState<string | null>(null);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
@@ -152,21 +157,29 @@ export default function EventListPage() {
   const requestRef = useRef(0);
   const rawAbortRef = useRef<AbortController | null>(null);
   const rawTotalAbortRef = useRef<AbortController | null>(null);
+  const rawCursorRef = useRef(rawCursor);
+  rawCursorRef.current = rawCursor;
+  const rawSnapshotRef = useRef(rawSnapshotAt);
+  rawSnapshotRef.current = rawSnapshotAt;
 
   // ---- Data loading ----------------------------------------------------
   const loadEvents = useCallback(
     async (params: EventListParams) => {
       const request = ++requestRef.current;
       setLoading(true);
+      setEventsError(null);
       try {
         const res = await listEvents(params);
         if (request !== requestRef.current) return;
         setItems(res.data.items);
         setTotal(res.data.total);
-      } catch {
+        setLastSuccessAt(new Date().toLocaleString("zh-CN", { hour12: false }));
+        markBoardRefreshed();
+      } catch (err) {
         if (request === requestRef.current) {
           setItems([]);
           setTotal(0);
+          setEventsError(err instanceof Error && err.message ? err.message : "安全事件加载失败");
         }
       } finally {
         if (request === requestRef.current) setLoading(false);
@@ -189,6 +202,7 @@ export default function EventListPage() {
         setRawTotal(null);
       }
       setLoading(true);
+      setRawError(null);
       try {
         const res = await listRawSources(
           {
@@ -210,6 +224,8 @@ export default function EventListPage() {
         setRawHasMore(Boolean(data.has_more));
         const snap = data.snapshot_at ?? options?.snapshotAt;
         setRawSnapshotAt(snap ?? undefined);
+        setLastSuccessAt(new Date().toLocaleString("zh-CN", { hour12: false }));
+        markBoardRefreshed();
         if (typeof data.total === "number") {
           setRawTotal(data.total);
           setTotal(data.total);
@@ -230,24 +246,24 @@ export default function EventListPage() {
             totalController.signal,
           )
             .then((totalRes) => {
-              if (request !== requestRef.current || totalController.signal.aborted) return;
+              if (totalController.signal.aborted) return;
               if (typeof totalRes.data?.total === "number") {
                 setRawTotal(totalRes.data.total);
                 setTotal(totalRes.data.total);
               }
             })
             .catch(() => {
-              if (request === requestRef.current && !totalController.signal.aborted) {
+              if (!totalController.signal.aborted) {
                 setRawTotal(null);
               }
             })
             .finally(() => {
-              if (request === requestRef.current && !totalController.signal.aborted) {
+              if (!totalController.signal.aborted) {
                 setRawTotalLoading(false);
               }
             });
         }
-      } catch {
+      } catch (err) {
         if (request === requestRef.current && !controller.signal.aborted) {
           setRawItems([]);
           setRawNextCursor(null);
@@ -256,6 +272,7 @@ export default function EventListPage() {
           setRawTotal(null);
           setRawTotalLoading(false);
           setTotal(0);
+          setRawError(err instanceof Error && err.message ? err.message : "原始来源查询失败");
         }
       } finally {
         if (request === requestRef.current && !controller.signal.aborted) setLoading(false);
@@ -292,6 +309,16 @@ export default function EventListPage() {
 
   const refreshBoard = useCallback(() => {
     if (view === "all") {
+      const cursor = rawCursorRef.current;
+      const snapshotAt = rawSnapshotRef.current;
+      if (cursor) {
+        void loadRaw(filtersRef.current, {
+          cursor,
+          snapshotAt,
+          preserveTotal: true,
+        });
+        return;
+      }
       setRawCursorStack([]);
       setRawCursor(undefined);
       setRawSnapshotAt(undefined);
@@ -694,40 +721,56 @@ export default function EventListPage() {
               : rawTotalLoading
                 ? " 正在统计精确总数…"
                 : ""}
+            {lastSuccessAt ? ` · 最近成功刷新 ${lastSuccessAt}` : ""}
           </Typography.Paragraph>
-          <List
-            dataSource={rawItems}
-            loading={loading}
-            locale={{ emptyText: "当前筛选范围内没有来源记录" }}
-            renderItem={(row) => (
-              <List.Item>
-                <List.Item.Meta
-                  title={row.security_event_id ? (
-                    <Typography.Link onClick={() => handleRowClick(row.security_event_id!)}>
-                      {row.event_name}
-                    </Typography.Link>
-                  ) : row.event_name}
-                  description={`${row.device_id} · ${row.event_name} · ${row.source_object_id} · ${new Date(row.seen_at).toLocaleString("zh-CN", { hour12: false })} · ${row.occurrence_count} 次`}
-                />
-                <Space wrap>
-                  {row.security_event_id ? <Tag>已关联安全事件</Tag> : <Tag>遥测，无案件状态</Tag>}
-                  {row.source_record_id && (
-                    <AntButton size="small" onClick={() => setOpenSourceId(row.source_record_id)}>
-                      查看来源时间线
-                    </AntButton>
-                  )}
-                </Space>
-              </List.Item>
-            )}
-          />
+          {rawError ? (
+            <Alert
+              type="error"
+              showIcon
+              data-testid="raw-sources-error"
+              message="原始来源加载失败"
+              description={`${rawError} · 最近成功刷新：${lastSuccessAt ?? "尚未成功刷新"}`}
+              action={
+                <AntButton size="small" onClick={refreshBoard}>
+                  重试
+                </AntButton>
+              }
+            />
+          ) : (
+            <List
+              dataSource={rawItems}
+              loading={loading}
+              locale={{ emptyText: "当前筛选范围内没有来源记录" }}
+              renderItem={(row) => (
+                <List.Item>
+                  <List.Item.Meta
+                    title={row.security_event_id ? (
+                      <Typography.Link onClick={() => handleRowClick(row.security_event_id!)}>
+                        {row.event_name}
+                      </Typography.Link>
+                    ) : row.event_name}
+                    description={`${row.device_id} · ${row.event_name} · ${row.source_object_id} · ${new Date(row.seen_at).toLocaleString("zh-CN", { hour12: false })} · ${row.occurrence_count} 次`}
+                  />
+                  <Space wrap>
+                    {row.security_event_id ? <Tag>已关联安全事件</Tag> : <Tag>遥测，无案件状态</Tag>}
+                    {row.source_record_id && (
+                      <AntButton size="small" onClick={() => setOpenSourceId(row.source_record_id)}>
+                        查看来源时间线
+                      </AntButton>
+                    )}
+                  </Space>
+                </List.Item>
+              )}
+            />
+          )}
           {openSourceId && rawItems.some(row => row.source_record_id === openSourceId) && (
             <Modal open footer={null} width="min(1150px, 95vw)" onCancel={() => setOpenSourceId(null)}
               title="来源记录">
               <ProbeTimelinePanel key={openSourceId} sourceRecordId={openSourceId} />
             </Modal>
           )}
-          {(rawCursorStack.length > 0 || rawHasMore) ? (
-            <Space style={{ marginTop: 12 }}>
+          {!rawError && (rawCursorStack.length > 0 || rawHasMore) ? (
+            <Space wrap style={{ marginTop: 12 }}>
               <AntButton
                 disabled={rawCursorStack.length === 0 || loading}
                 onClick={() => {
@@ -761,7 +804,7 @@ export default function EventListPage() {
                 下一页
               </AntButton>
             </Space>
-          ) : (
+          ) : !rawError ? (
             <Pagination
               current={filters.page}
               pageSize={filters.page_size}
@@ -770,22 +813,37 @@ export default function EventListPage() {
               showSizeChanger={false}
               hideOnSinglePage
             />
-          )}
+          ) : null}
         </Card>
       ) : view === "events" ? (
-        <Card variant="outlined" styles={{ body: { padding: 0 } }}>
-          <EventTable
-            items={items}
-            loading={loading}
-            total={total}
-            page={filters.page}
-            pageSize={filters.page_size}
-            onPageChange={handlePageChange}
-            onTriggerInvestigation={handleTrigger}
-            triggeringIds={triggeringIds}
-            celeryTracksByEventId={tracksByEventId}
-            onRowClick={handleRowClick}
-          />
+        <Card variant="outlined" styles={{ body: { padding: eventsError ? 16 : 0 } }}>
+          {eventsError ? (
+            <Alert
+              type="error"
+              showIcon
+              data-testid="events-list-error"
+              message="安全事件加载失败"
+              description={`${eventsError} · 最近成功刷新：${lastSuccessAt ?? "尚未成功刷新"}`}
+              action={
+                <AntButton size="small" onClick={refreshBoard}>
+                  重试
+                </AntButton>
+              }
+            />
+          ) : (
+            <EventTable
+              items={items}
+              loading={loading}
+              total={total}
+              page={filters.page}
+              pageSize={filters.page_size}
+              onPageChange={handlePageChange}
+              onTriggerInvestigation={handleTrigger}
+              triggeringIds={triggeringIds}
+              celeryTracksByEventId={tracksByEventId}
+              onRowClick={handleRowClick}
+            />
+          )}
         </Card>
       ) : (
         <AlertGroupList

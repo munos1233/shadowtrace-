@@ -169,9 +169,36 @@ def test_json_encoded_reference_lists_are_accepted():
     )
     rows = []
     for index, source in enumerate(("w1", "m1", "w2", "m2", "w3", "m3"), start=1):
-        row = _plain_record(index, START + timedelta(milliseconds=index))
+        pair_idx = (index + 1) // 2
+        is_move = source.startswith("m")
+        write_path = f"{DIR}/part{pair_idx}.bin"
+        if is_move:
+            move_path = f"{write_path}.enc"
+            attrs_row = {
+                "source_event_name": "FILE_MOVED_TO",
+                "file_path": move_path,
+                "boot_id": BOOT_A,
+                "attributes": {
+                    "boot_id": BOOT_A,
+                    "file_path": move_path,
+                    "fromPath": write_path,
+                    "fileObjectId": f"2049:{pair_idx}",
+                    "directory": DIR,
+                },
+            }
+            row = {
+                **_plain_record(index, START + timedelta(milliseconds=index)),
+                "kind": "rename",
+                "path": move_path,
+                "attrs": attrs_row,
+            }
+        else:
+            row = _plain_record(index, START + timedelta(milliseconds=index))
+            row["path"] = write_path
+            row["attrs"]["file_path"] = write_path
+            row["attrs"]["attributes"]["file_path"] = write_path
         row["source_object_id"] = source
-        row["object_id"] = f"2049:{(index + 1) // 2}"
+        row["object_id"] = f"2049:{pair_idx}"
         rows.append(row)
     rows.append(
         {

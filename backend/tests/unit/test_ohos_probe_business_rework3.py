@@ -189,9 +189,11 @@ async def test_revisions_and_identity_conflicts(timeline_db, harness):
         source.current_state_version = 2
         source.current_source_updated_at = datetime.fromtimestamp((TIME + 20) / 1000, UTC)
         source.normalized = revision.normalized
-        pending = (await db.get(m.ProbeObservation, ("board", sig.KIND))).state["waiting"]
-        assert sum(x.get("reason", "").endswith("conflict") for x in pending.values()) == 6
-        assert len(pending) == 7
+        state = (await db.get(m.ProbeObservation, ("board", sig.KIND))).state
+        pending = state["waiting"]
+        conflicts = state.get("conflicts", {})
+        assert sum(x.get("reason", "").endswith("conflict") for x in conflicts.values()) == 6
+        assert len(pending) == 1
         assert (await db.get(m.ProbeObservation, ("other", sig.KIND))).state["waiting"]
     await send(sample("delayed"))
     await send(sample("replay-of-revision-one", stamp=TIME + 30))
@@ -452,7 +454,7 @@ async def test_signature_bounds_and_expiry(timeline_db, harness, caplog):
     send, _, _ = harness
     now = time_ns() // 1000000
     waiting = {}
-    for n in range(128):
+    for n in range(sig.MAX_WAITING):
         fact = sig._sample(translate_security_event(sample(f"pending{n}", f"missing{n}")))
         waiting[fact["key"]] = dict(fact, received=now + n)
     async with timeline_db() as db, db.begin():
@@ -460,10 +462,10 @@ async def test_signature_bounds_and_expiry(timeline_db, harness, caplog):
     await send(sample("excess", "other-source"))
     async with timeline_db() as db, db.begin():
         row = await db.get(m.ProbeObservation, ("board", sig.KIND))
-        assert row.state["dropped"] == 1 and len(row.state["waiting"]) == 128
+        assert row.state["dropped"] == 1 and len(row.state["waiting"]) == sig.MAX_WAITING
         assert "COLLECTOR_GAP source=SIGNATURE" in caplog.text
         await sig._process(db, "board", now + sig.MAX_WAIT_MS + 100000)
-        assert row.state["dropped"] == 129 and not row.state["waiting"]
+        assert row.state["dropped"] == sig.MAX_WAITING + 1 and not row.state["waiting"]
     await send(original())
     for n in range(33):
         await send(sample(f"fact{n}", stamp=TIME + 1 + n))
@@ -471,4 +473,5 @@ async def test_signature_bounds_and_expiry(timeline_db, harness, caplog):
         archive = (await db.scalars(select(m.ProbeSignatureArchive))).one()
         assert len(archive.evidence) == 32
         row = await db.get(m.ProbeObservation, ("board", sig.KIND))
-        assert [v["reason"] for v in row.state["waiting"].values()] == ["evidence_full"]
+        assert not row.state["waiting"]
+        assert [v["reason"] for v in row.state["conflicts"].values()] == ["evidence_full"]

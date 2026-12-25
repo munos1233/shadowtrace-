@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 SOCKETIO_NAMESPACE = "/events"
 GLOBAL_ROOM = "global"
+SCOPED_ROOM = "scoped"
 EVENT_ROOM_PREFIX = "event:"
 
 
@@ -229,6 +230,25 @@ async def _event_readable(event_id: str, principal: Principal) -> bool:
     return event is not None
 
 
+async def _emit_subscription_status(
+    sio: socketio.AsyncServer,
+    sid: str,
+    *,
+    mode: str,
+    scope: str,
+    reason: str | None = None,
+) -> None:
+    payload: dict[str, Any] = {"mode": mode, "scope": scope}
+    if reason:
+        payload["reason"] = reason
+    await sio.emit(
+        "subscription_status",
+        payload,
+        to=sid,
+        namespace=SOCKETIO_NAMESPACE,
+    )
+
+
 async def _emit_auth_error(
     sio: socketio.AsyncServer,
     sid: str,
@@ -306,15 +326,37 @@ def register_handlers(
         if can_join_global_broadcast(principal):
             await sio.enter_room(sid, GLOBAL_ROOM, namespace=SOCKETIO_NAMESPACE)
             sessions.track_room(sid, GLOBAL_ROOM)
+            await _emit_subscription_status(sio, sid, mode="realtime", scope="global")
             logger.debug(
                 "socketio connect sid=%s subject=%s → room=%s",
                 sid,
                 principal.subject,
                 GLOBAL_ROOM,
             )
-        else:
+        elif (
+            policy is not None
+            and principal.has_read_access()
+            and policy.grants_for(principal).read
+        ):
+            await sio.enter_room(sid, SCOPED_ROOM, namespace=SOCKETIO_NAMESPACE)
+            sessions.track_room(sid, SCOPED_ROOM)
+            await _emit_subscription_status(sio, sid, mode="realtime", scope="scoped")
             logger.debug(
-                "socketio connect sid=%s subject=%s — no global room (missing role)",
+                "socketio connect sid=%s subject=%s → room=%s",
+                sid,
+                principal.subject,
+                SCOPED_ROOM,
+            )
+        else:
+            await _emit_subscription_status(
+                sio,
+                sid,
+                mode="polling",
+                scope="none",
+                reason="not authorized for global broadcasts",
+            )
+            logger.debug(
+                "socketio connect sid=%s subject=%s — no global/scoped room (missing role)",
                 sid,
                 principal.subject,
             )
@@ -340,6 +382,9 @@ def register_handlers(
                 sid,
             )
             await _emit_auth_error(sio, sid, "subscribe requires a valid event_id string")
+            await _emit_subscription_status(
+                sio, sid, mode="polling", scope="none", reason="invalid event_id"
+            )
             return
 
         if not await _event_readable(event_id, session.principal):
@@ -350,11 +395,16 @@ def register_handlers(
                 event_id,
             )
             await _emit_auth_error(sio, sid, "event not found or not accessible")
+            await _emit_subscription_status(
+                sio, sid, mode="polling", scope="none", reason="event not accessible"
+            )
             return
 
         room = _event_room(event_id)
         await sio.leave_room(sid, GLOBAL_ROOM, namespace=SOCKETIO_NAMESPACE)
         sessions.untrack_room(sid, GLOBAL_ROOM)
+        await sio.leave_room(sid, SCOPED_ROOM, namespace=SOCKETIO_NAMESPACE)
+        sessions.untrack_room(sid, SCOPED_ROOM)
         try:
             rooms = sio.rooms(sid, namespace=SOCKETIO_NAMESPACE)
         except KeyError:
@@ -365,30 +415,29 @@ def register_handlers(
                 sessions.untrack_room(sid, prior)
         await sio.enter_room(sid, room, namespace=SOCKETIO_NAMESPACE)
         sessions.track_room(sid, room)
+        await _emit_subscription_status(sio, sid, mode="realtime", scope="event")
         logger.debug(
-            "socketio subscribe sid=%s subject=%s → room=%s (left %s)",
+            "socketio subscribe sid=%s subject=%s → room=%s (left %s/%s)",
             sid,
             session.principal.subject,
             room,
             GLOBAL_ROOM,
+            SCOPED_ROOM,
         )
 
-    @sio.event(namespace=SOCKETIO_NAMESPACE)  # type: ignore[untyped-decorator]
-    async def join_global(sid: str, data: dict[str, Any] | None = None) -> None:  # noqa: ARG001
-        """Re-enter the global room when the principal has dashboard broadcast access."""
-        session = await _require_session(sio, sid, sessions)
-        if session is None:
-            return
-
-        if not can_join_global_broadcast(session.principal):
-            logger.info(
-                "socketio join_global rejected sid=%s subject=%s — missing role",
-                sid,
-                session.principal.subject,
-            )
-            await _emit_auth_error(sio, sid, "not authorized for global broadcasts")
-            return
-
+    async def _enter_scoped_board(sid: str, session: _SocketSession) -> bool:
+        try:
+            policy = probe_access_policy()
+        except (OSError, ValueError):
+            policy = None
+        if (
+            policy is None
+            or not session.principal.has_read_access()
+            or not policy.grants_for(session.principal).read
+        ):
+            return False
+        await sio.leave_room(sid, GLOBAL_ROOM, namespace=SOCKETIO_NAMESPACE)
+        sessions.untrack_room(sid, GLOBAL_ROOM)
         try:
             rooms = sio.rooms(sid, namespace=SOCKETIO_NAMESPACE)
         except KeyError:
@@ -397,18 +446,75 @@ def register_handlers(
             if isinstance(room, str) and room.startswith(EVENT_ROOM_PREFIX):
                 await sio.leave_room(sid, room, namespace=SOCKETIO_NAMESPACE)
                 sessions.untrack_room(sid, room)
-        await sio.enter_room(sid, GLOBAL_ROOM, namespace=SOCKETIO_NAMESPACE)
-        sessions.track_room(sid, GLOBAL_ROOM)
-        logger.debug(
-            "socketio join_global sid=%s subject=%s → room=%s",
+        await sio.enter_room(sid, SCOPED_ROOM, namespace=SOCKETIO_NAMESPACE)
+        sessions.track_room(sid, SCOPED_ROOM)
+        await _emit_subscription_status(sio, sid, mode="realtime", scope="scoped")
+        return True
+
+    @sio.event(namespace=SOCKETIO_NAMESPACE)  # type: ignore[untyped-decorator]
+    async def join_scoped(sid: str, data: dict[str, Any] | None = None) -> None:  # noqa: ARG001
+        """Join the device-scoped board notification room (filtered per emit)."""
+        session = await _require_session(sio, sid, sessions)
+        if session is None:
+            return
+        if not await _enter_scoped_board(sid, session):
+            await _emit_auth_error(sio, sid, "not authorized for scoped broadcasts")
+            await _emit_subscription_status(
+                sio, sid, mode="polling", scope="none", reason="not authorized for scoped broadcasts"
+            )
+
+    @sio.event(namespace=SOCKETIO_NAMESPACE)  # type: ignore[untyped-decorator]
+    async def join_global(sid: str, data: dict[str, Any] | None = None) -> None:  # noqa: ARG001
+        """Re-enter the global room when allowed, or downgrade to device-scoped room."""
+        session = await _require_session(sio, sid, sessions)
+        if session is None:
+            return
+
+        if can_join_global_broadcast(session.principal):
+            await sio.leave_room(sid, SCOPED_ROOM, namespace=SOCKETIO_NAMESPACE)
+            sessions.untrack_room(sid, SCOPED_ROOM)
+            try:
+                rooms = sio.rooms(sid, namespace=SOCKETIO_NAMESPACE)
+            except KeyError:
+                rooms = []
+            for room in list(rooms):
+                if isinstance(room, str) and room.startswith(EVENT_ROOM_PREFIX):
+                    await sio.leave_room(sid, room, namespace=SOCKETIO_NAMESPACE)
+                    sessions.untrack_room(sid, room)
+            await sio.enter_room(sid, GLOBAL_ROOM, namespace=SOCKETIO_NAMESPACE)
+            sessions.track_room(sid, GLOBAL_ROOM)
+            await _emit_subscription_status(sio, sid, mode="realtime", scope="global")
+            logger.debug(
+                "socketio join_global sid=%s subject=%s → room=%s",
+                sid,
+                session.principal.subject,
+                GLOBAL_ROOM,
+            )
+            return
+
+        if await _enter_scoped_board(sid, session):
+            logger.debug(
+                "socketio join_global sid=%s subject=%s → scoped room=%s",
+                sid,
+                session.principal.subject,
+                SCOPED_ROOM,
+            )
+            return
+
+        logger.info(
+            "socketio join_global rejected sid=%s subject=%s — missing role",
             sid,
             session.principal.subject,
-            GLOBAL_ROOM,
+        )
+        await _emit_auth_error(sio, sid, "not authorized for global broadcasts")
+        await _emit_subscription_status(
+            sio, sid, mode="polling", scope="none", reason="not authorized for global broadcasts"
         )
 
 
 __all__ = [
     "GLOBAL_ROOM",
+    "SCOPED_ROOM",
     "SOCKETIO_NAMESPACE",
     "SocketIOSessionRegistry",
     "_event_room",

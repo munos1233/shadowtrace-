@@ -75,6 +75,14 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
             "group_id, primary_event_id, member_event_ids, object_ids, split, version",
             "probe_investigation_group",
         ),
+        (
+            "source_tenant_id, device_id, dirty_seq, synced_seq, updated_at",
+            "probe_investigation_group_state",
+        ),
+        (
+            "source_tenant_id, device_id, source_object_id",
+            "probe_investigation_group_ref",
+        ),
         ("claim_owner, claim_expires_at, attempt_count, status", "probe_readonly_review"),
         (
             "board_seen_at, board_last_at, board_bucket, board_clock_segment, board_rule_revision, board_gap_reason",
@@ -123,6 +131,7 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("behavior_observation", "ix_behavior_observation_probe_source"),
         ("security_event", "ix_security_event_urgent_probe"),
         ("probe_investigation_group", "ix_probe_investigation_group_members"),
+        ("probe_investigation_group_state", "ix_probe_investigation_group_state_dirty"),
         ("probe_pending_correlation", "ix_probe_pending_scope_created"),
         ("probe_incident", "ix_ops_probe_incident"),
         ("cross_domain_incident", "ix_ops_cross_domain_incident"),
@@ -159,6 +168,17 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
             {"tbl": tbl, "tgname": tgname},
         ):
             raise ValueError(f"遥测增量聚合触发器不可用 {tgname}")
+    from app.db.investigation_group_schema import INVESTIGATION_GROUP_TRIGGER_NAMES
+
+    for tbl, tgname in INVESTIGATION_GROUP_TRIGGER_NAMES:
+        if not connection.scalar(
+            text("""
+            SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass(:tbl)
+            AND tgname=:tgname AND tgenabled IN ('O','A'))
+        """),
+            {"tbl": tbl, "tgname": tgname},
+        ):
+            raise ValueError(f"调查分组脏水位触发器不可用 {tgname}")
 
 
 def main() -> None:

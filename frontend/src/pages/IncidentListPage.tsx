@@ -5,7 +5,8 @@ import IncidentWorkPanel, { EventReferences, WorkStatus, WorkHistory } from "../
 import MappingContext from "../components/event/MappingContext";
 import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
 import { useEffect, useRef, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { markBoardRefreshed } from "../components/RealtimeStatus";
 import { Alert, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import {
@@ -69,8 +70,41 @@ const conclusionLabel: Record<string, string> = {
   likely_benign: "倾向正常",
 };
 
+const URL_FILTER_KEYS = [
+  "device",
+  "account",
+  "rule",
+  "asset",
+  "investigator",
+  "risk",
+  "state",
+  "since",
+  "until",
+] as const;
+
+function parseFiltersFromSearch(search: URLSearchParams): QueueFilters {
+  const next: QueueFilters = { priority: true };
+  for (const key of URL_FILTER_KEYS) {
+    const val = search.get(key)?.trim();
+    if (val) (next as Record<string, unknown>)[key] = val;
+  }
+  if (search.get("overdue") === "1" || search.get("overdue") === "true") {
+    next.overdue = true;
+  }
+  return next;
+}
+
+function toDatetimeLocalValue(iso?: string): string | undefined {
+  if (!iso) return undefined;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return undefined;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
+
 export default function IncidentListPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [pending, setPending] = useState<PendingCorrelation[]>([]);
   const [crossDomain, setCrossDomain] = useState<CrossDomainCase[]>([]);
@@ -78,7 +112,16 @@ export default function IncidentListPage() {
   const [order, setOrder] = useState<string[]>([]);
   const [search, setSearch] = useSearchParams();
   const eventId = search.get("event_id") ?? undefined;
-  const [filters, setFilters] = useState<QueueFilters>({ priority: true });
+  const [filters, setFilters] = useState<QueueFilters>(() => parseFiltersFromSearch(search));
+  const initialFormValues = {
+    ...filters,
+    since: toDatetimeLocalValue(filters.since),
+    until: toDatetimeLocalValue(filters.until),
+  };
+  const backState = {
+    backTo: `${location.pathname}${location.search}`,
+    backLabel: "返回待调查案件",
+  };
   const [page, setPage] = useState(1);
   const [pendingPage, setPendingPage] = useState(1);
   const [attempt, setAttempt] = useState(0);
@@ -218,6 +261,7 @@ export default function IncidentListPage() {
         if (!controller.signal.aborted) {
           setFailed(false);
           setLoading(false);
+          markBoardRefreshed();
           snapshot.current = response.data.queue_snapshot ?? undefined;
           setChanged(Boolean(response.data.queue_changed));
           setAlerts(response.data.alerts ?? []);
@@ -323,9 +367,10 @@ export default function IncidentListPage() {
 
   useEffect(() => {
     if (!fileActivityOpen) return;
+    closeFileDetail();
     setFileSnapshot(undefined);
     void loadFileActivity(1, undefined);
-    // 主筛选或文件筛选变化时，已展开的文件表必须重取，不能残留上一台设备。
+    // 主筛选或文件筛选变化时，已展开的文件表必须重取，并取消未返回的详情。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filters.device, filters.since, filters.until, fileDirectory, fileRisk, fileWriter, fileState]);
 
@@ -343,9 +388,13 @@ export default function IncidentListPage() {
     { title: "案件与规则", render: (_, row) => "event_id" in row
       ? <><Tag>{(row.stage_count ?? 1) > 1 ? `主任务 · ${row.stage_count} 个阶段` : "单事件"}</Tag>
         <Typography.Link onClick={() => void openAlert(row)}>{row.title}</Typography.Link>
-        <div>检测等级 {riskText[row.detection_severity ?? ""] ?? "未知"} · 研判 {row.assessment_score == null ? "未评估" : `${row.assessment_score} 分`}</div>
-        {row.readonly_review && <div>{row.readonly_review.status_label ?? row.readonly_review.status}
-          {row.readonly_review.expected != null && ` · 代表来源 ${row.readonly_review.arrived ?? 0}/${row.readonly_review.expected}`}</div>}
+        {row.readonly_review ? <>
+          <div>检测等级 {riskText[row.detection_severity ?? ""] ?? "未知"} · {row.assessment_score == null ? "人工评分 待评" : `人工评分 ${row.assessment_score} 分`}</div>
+          <div>AI 只读研判：<span>{row.readonly_review.status_label ?? row.readonly_review.status}</span>
+            {row.readonly_review.expected != null && ` · 代表来源 ${row.readonly_review.arrived ?? 0}/${row.readonly_review.expected}`}</div>
+        </> : (
+          <div>检测等级 {riskText[row.detection_severity ?? ""] ?? "未知"} · 研判 {row.assessment_score == null ? "未评估" : `${row.assessment_score} 分`}</div>
+        )}
         {(row.stages ?? []).length > 1 && <details>
           <summary>展开阶段</summary>
           {row.stages!.map(stage => <div key={stage.event_id}>
@@ -454,12 +503,13 @@ export default function IncidentListPage() {
       if (data.activity_id !== activityId || data.publication_version !== version) return;
       if (data.device_id && data.device_id !== deviceId) return;
       const records = (data.records ?? data.items.map(item => (
-        typeof item === "string" ? { id: item, source_object_id: item, source_record_id: item } : item as FileActivityEvidenceRecord
+        typeof item === "string" ? { id: item, source_object_id: item } : item as FileActivityEvidenceRecord
       )));
       setFileEvidenceKind(kind);
       setFileEvidencePage(data.page ?? page);
       setFileEvidenceTotal(data.total ?? records.length);
       setFileEvidence(currentItems => page > 1 ? [...currentItems, ...records] : records);
+      if (data.incomplete) setFileEvidenceError("该版本成员无法完整恢复，请重新读取案件");
     }).catch((error: { status?: number; name?: string }) => {
       if (current !== detailGeneration.current || controller.signal.aborted || error?.name === "CanceledError") return;
       setFileEvidenceError(error?.status === 409 ? "文件活动证据版本已变化，请重新读取" : error?.status === 403 || error?.status === 404 ? "当前账号无权查看该案件证据" : "续查来源失败");
@@ -477,6 +527,7 @@ export default function IncidentListPage() {
       </Typography.Paragraph>
       {eventId && <Tag closable onClose={() => { setSearch({}); setPage(1); }}>关联事件 {eventId}</Tag>}
       <Form layout="inline" style={{ gap: 8, marginBottom: 16 }}
+        initialValues={initialFormValues}
         onValuesChange={() => { generation.current++; setEdited(true); }}
         onFinish={values => {
           const next = Object.fromEntries(Object.entries(values)
@@ -485,9 +536,17 @@ export default function IncidentListPage() {
           for (const key of ["since", "until"] as const) {
             if (next[key]) next[key] = new Date(next[key]).toISOString();
           }
+          const params: Record<string, string> = {};
+          if (eventId) params.event_id = eventId;
+          for (const key of URL_FILTER_KEYS) {
+            const val = next[key];
+            if (typeof val === "string" && val) params[key] = val;
+          }
+          if (next.overdue) params.overdue = "1";
+          setSearch(params, { replace: true });
           setEdited(false); setFilters({ ...next, priority: true }); setPage(1); setPendingPage(1);
         }}
-        onReset={() => { setEdited(false); setSearch({}); setFilters({ priority: true }); setPage(1); setPendingPage(1); }}>
+        onReset={() => { setEdited(false); setSearch({}, { replace: true }); setFilters({ priority: true }); setPage(1); setPendingPage(1); }}>
         {Object.entries({ device: "设备", account: "业务账号", rule: "规则或关系码",
           asset: "资产分类、别名或路径", investigator: "调查人" }).map(([name, label]) =>
           <Form.Item key={name} name={name}><Input style={{ width: 150 }} allowClear
@@ -497,7 +556,7 @@ export default function IncidentListPage() {
         <Form.Item name="since" label="从"><Input type="datetime-local" /></Form.Item>
         <Form.Item name="until" label="至"><Input type="datetime-local" /></Form.Item>
         <Form.Item name="overdue" valuePropName="checked"><Checkbox>只看超时</Checkbox></Form.Item>
-        <Space><Button htmlType="submit" type="primary">筛选</Button><Button htmlType="reset">重置</Button>
+        <Space wrap><Button htmlType="submit" type="primary">筛选</Button><Button htmlType="reset">重置</Button>
           <Button onClick={refresh}>刷新</Button>
           <Button loading={exporting} disabled={edited || loading || !queue.length} onClick={() => void exportPage()}>导出本页</Button>
           {edited && <Typography.Text type="secondary">筛选条件有改动，请先应用筛选。</Typography.Text>}
@@ -511,14 +570,18 @@ export default function IncidentListPage() {
       {changed && <Alert type="info" showIcon message="有新增、升级或进度变化，当前保留原翻页顺序"
         action={<Button onClick={refresh}>查看最新排序</Button>} />}
       {active && <Modal open title={active.title} footer={null} onCancel={() => setActive(undefined)}>
-          <EventReferences ids={[...new Set([active.event_id, ...(active.stages ?? []).map(stage => stage.event_id)])]} />
+          <EventReferences
+            ids={[...new Set([active.event_id, ...(active.stages ?? []).map(stage => stage.event_id)])]}
+            backTo={backState.backTo}
+            backLabel={backState.backLabel}
+          />
           {active.readonly_review && <Alert type="info" showIcon
-            message={active.readonly_review.status_label ?? active.readonly_review.status}
+            message={`AI 只读研判：${active.readonly_review.status_label ?? active.readonly_review.status}`}
             description={`尝试 ${active.readonly_review.attempt_count} 次 · 代表来源 ${active.readonly_review.arrived ?? 0}/${active.readonly_review.expected ?? 0} · 不产生处置`} />}
           {(active.stages ?? []).length > 1 && <>
             <Typography.Paragraph>同一办理义务包含 {active.stages!.length} 个阶段，可分别打开原告警。</Typography.Paragraph>
             {active.stages!.map(stage => <div key={stage.event_id}>
-              <Typography.Link onClick={() => navigate(`/events/${encodeURIComponent(stage.event_id)}`)}>
+              <Typography.Link onClick={() => navigate(`/events/${encodeURIComponent(stage.event_id)}`, { state: backState })}>
                 {stage.severity} · {stage.rule_id || stage.title}
               </Typography.Link>
             </div>)}
@@ -555,7 +618,7 @@ export default function IncidentListPage() {
             options={[{ value: "active", label: "当前" }, { value: "withdrawn", label: "已撤回" }]} />
         </Space>
         {fileActivityStatus === "loading" && <Alert type="info" showIcon message="正在读取文件活动案件" />}
-        {fileActivityStatus === "failed" && <Alert type="warning" showIcon message="文件活动案件暂时不可用" description="主调查队列不受影响，请稍后重试。" />}
+        {fileActivityStatus === "failed" && <Alert type="warning" showIcon message="文件活动案件暂时不可用" description="主调查队列不受影响，请稍后重试。" action={<Button size="small" onClick={() => void loadFileActivity(fileActivityPage, fileSnapshot)}>重试</Button>} />}
         {fileActivityStatus === "forbidden" && <Alert type="warning" showIcon message="当前账号无权查看该范围的文件活动" />}
         {fileActivityStatus === "stale" && <Alert type="warning" showIcon message="文件活动证据版本已变化，请重新读取" />}
         {fileActivityStatus === "empty" && <Alert type="info" showIcon message="当前筛选范围没有文件活动案件" />}
@@ -587,7 +650,7 @@ export default function IncidentListPage() {
           scroll={{ x: 1200 }} />
         </>}
       </Card>}
-      {fileDetail && <Modal open title={fileDetail.directory} footer={null} onCancel={closeFileDetail}>
+      {fileDetail && <Modal open title={fileDetail.directory} width="min(640px, calc(100vw - 24px))" styles={{ body: { overflowWrap: "anywhere" } }} footer={null} onCancel={closeFileDetail}>
         <div>设备 {fileDetail.device_id} · 版本 {fileDetail.publication_version}</div>
         <div>检测等级 {fileDetail.assessment?.detected_level ?? "未分级"} · 写者 {fileDetail.writer?.strength ?? "未知"}</div>
         <div>
@@ -609,6 +672,7 @@ export default function IncidentListPage() {
           <Button onClick={() => loadFileEvidence(fileDetail, "sources", 1)}>续查来源</Button>
           <Button onClick={() => loadFileEvidence(fileDetail, "observations", 1)}>续查观察</Button>
           <Button onClick={() => loadFileEvidence(fileDetail, "objects", 1)}>续查对象</Button>
+          <Button onClick={() => loadFileEvidence(fileDetail, "writers", 1)}>续查写者</Button>
         </Space>
         {fileEvidenceError && <Alert type="warning" showIcon message={fileEvidenceError} />}
         {fileEvidence.length > 0 && <div>
@@ -616,7 +680,7 @@ export default function IncidentListPage() {
         </div>}
         {fileEvidence.map(item => {
           const key = String(item.id ?? item.source_object_id ?? item.observation_id ?? item.object_id);
-          const sourceId = item.source_record_id ?? item.source_object_id;
+          const sourceId = item.source_record_id;
           return <div key={`${fileEvidenceKind}-${key}`}>
             {key}
             {sourceId && <Button type="link" size="small" onClick={() => setOpenSourceId(sourceId)}>打开原始详情</Button>}
@@ -640,11 +704,11 @@ export default function IncidentListPage() {
         />
       )}
       {pendingTotal > 0 && (
-        <div style={{ marginTop: 8 }}>
+        <Space wrap style={{ marginTop: 8 }}>
           <Typography.Text type="secondary">尚未成立案件 · 独立分页</Typography.Text>
           <Button disabled={pendingPage <= 1} onClick={() => setPendingPage(value => value - 1)}>上一页待核</Button>
           <Button disabled={pendingPage * 20 >= pendingTotal} onClick={() => setPendingPage(value => value + 1)}>下一页待核</Button>
-        </div>
+        </Space>
       )}
     </Card>
   );

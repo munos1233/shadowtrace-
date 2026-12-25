@@ -121,15 +121,12 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     async def _readonly_review_loop() -> None:
         from app.db.session import get_session_factory
-        from app.services.readonly_review import consume_readonly_reviews
+        from app.services.readonly_review import consume_readonly_reviews_detached
 
         while True:
             await asyncio.sleep(15)
             try:
-                factory = get_session_factory()
-                async with factory() as session:
-                    async with session.begin():
-                        await consume_readonly_reviews(session)
+                await consume_readonly_reviews_detached(get_session_factory())
             except asyncio.CancelledError:
                 raise
             except Exception:

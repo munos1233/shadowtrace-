@@ -7,8 +7,8 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, tuple_
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy import delete, func, select, text, tuple_
+from sqlalchemy.dialects.postgresql import array, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.ohos_probe.translator import normalized_boot_id
@@ -145,12 +145,20 @@ async def _batch_sources(
     return result
 
 
+def _rep_boot(row: orm.SourceObject) -> str:
+    payload = row.raw_payload if isinstance(row.raw_payload, dict) else {}
+    normalized = row.normalized if isinstance(row.normalized, dict) else {}
+    return normalized_boot_id(payload.get("bootId")) or normalized_boot_id(
+        normalized.get("boot_id")
+    )
+
+
 async def _batch_event_objects(
     session: AsyncSession,
     events: list[orm.SecurityEvent],
     sources: dict[str, orm.SourceObject],
 ) -> dict[str, set[str]]:
-    """批量加载所有代表来源对象编号，避免逐事件循环查询。"""
+    """批量加载所有代表来源对象编号，并核对代表来源与告警的 boot_id 一致。"""
     needed: set[tuple[str, str, str, str, str]] = set()
     event_refs: dict[str, list[tuple[str, str, str, str, str]]] = {}
     for event in events:
@@ -176,7 +184,7 @@ async def _batch_event_objects(
 
     if not needed:
         return {}
-    resolved: dict[tuple[str, str, str, str, str], str] = {}
+    resolved: dict[tuple[str, str, str, str, str], tuple[str, str]] = {}
     all_keys = sorted(needed)
     for start in range(0, len(all_keys), 512):
         rows = await session.scalars(
@@ -201,13 +209,25 @@ async def _batch_event_objects(
                         row.source_kind,
                         row.source_object_id,
                     )
-                ] = oid
+                ] = (oid, _rep_boot(row))
 
     objects_by_event: dict[str, set[str]] = {}
-    for event_id, keys in event_refs.items():
-        objs = {resolved[k] for k in keys if k in resolved}
+    for event in events:
+        keys = event_refs.get(event.event_id)
+        if not keys:
+            continue
+        event_boot = _boot(event, sources.get(event.event_id))
+        objs = set()
+        for k in keys:
+            item = resolved.get(k)
+            if item is None:
+                continue
+            oid, rep_boot = item
+            if event_boot and (not rep_boot or rep_boot != event_boot):
+                continue
+            objs.add(oid)
         if objs:
-            objects_by_event[event_id] = objs
+            objects_by_event[event.event_id] = objs
     return objects_by_event
 
 
@@ -231,12 +251,49 @@ def _primary(events: list[orm.SecurityEvent]) -> orm.SecurityEvent:
     return max(events, key=key)
 
 
+def _collect_watched_refs(
+    events: list[orm.SecurityEvent], sources: dict[str, orm.SourceObject]
+) -> dict[str, set[str]]:
+    watched: dict[str, set[str]] = defaultdict(set)
+    for event in events:
+        ref = event.creation_source_ref or {}
+        connector = str(ref.get("connector_id") or "") if isinstance(ref, dict) else ""
+        if not connector:
+            continue
+        primary_oid = str(ref.get("source_object_id") or "") if isinstance(ref, dict) else ""
+        if primary_oid:
+            watched[connector].add(primary_oid)
+        source = sources.get(event.event_id)
+        if source is not None:
+            if source.source_object_id:
+                watched[connector].add(source.source_object_id)
+            raw_payload = source.raw_payload if isinstance(source.raw_payload, dict) else {}
+            payload = raw_payload.get("payload")
+            for rep_id in _ids(payload if isinstance(payload, dict) else None):
+                watched[connector].add(rep_id)
+    return watched
+
+
 async def _compute_desired_groups(
     session: AsyncSession, tenant: str, device: str | None = None
 ) -> tuple[
     dict[str, dict[str, Any]],
     set[str],
     list[orm.ProbeInvestigationGroup],
+]:
+    desired, keep_split, existing, _watched = await _compute_desired_groups_with_refs(
+        session, tenant, device
+    )
+    return desired, keep_split, existing
+
+
+async def _compute_desired_groups_with_refs(
+    session: AsyncSession, tenant: str, device: str | None = None
+) -> tuple[
+    dict[str, dict[str, Any]],
+    set[str],
+    list[orm.ProbeInvestigationGroup],
+    dict[str, set[str]],
 ]:
     query = select(orm.SecurityEvent).where(
         orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext == tenant,
@@ -262,9 +319,10 @@ async def _compute_desired_groups(
         )
     )
     if not events:
-        return {}, set(), existing
+        return {}, set(), existing, {}
 
     sources = await _batch_sources(session, events)
+    watched_refs = _collect_watched_refs(events, sources)
     objects_by_event = await _batch_event_objects(session, events, sources)
 
     facts: list[tuple[orm.SecurityEvent, str, str, str, set[str]]] = []
@@ -278,49 +336,49 @@ async def _compute_desired_groups(
         if boot and batch and connector and objects:
             facts.append((event, connector, boot, batch, objects))
 
-    parent = {event.event_id: event.event_id for event, *_ in facts}
+    def _cluster(items: list[tuple[orm.SecurityEvent, str, str, str, set[str]]]):
+        parent = {event.event_id: event.event_id for event, *_ in items}
 
-    def find(item: str) -> str:
-        while parent[item] != item:
-            parent[item] = parent[parent[item]]
-            item = parent[item]
-        return item
+        def find(item: str) -> str:
+            while parent[item] != item:
+                parent[item] = parent[parent[item]]
+                item = parent[item]
+            return item
 
-    def union(left: str, right: str) -> None:
-        a, b = find(left), find(right)
-        if a != b:
-            parent[b] = a
+        def union(left: str, right: str) -> None:
+            a, b = find(left), find(right)
+            if a != b:
+                parent[b] = a
 
-    # 按 (device, boot, batch, object_id) 倒排索引在线性时间内求交集并查集。
-    owner_by_object: dict[tuple[str, str, str, str], str] = {}
-    for event, device_id, boot, batch, objects in facts:
-        for obj in objects:
-            key = (device_id, boot, batch, obj)
-            prev = owner_by_object.get(key)
-            if prev is None:
-                owner_by_object[key] = event.event_id
-            else:
-                union(prev, event.event_id)
+        owner_by_object: dict[tuple[str, str, str, str], str] = {}
+        for event, device_id, boot, batch, objects in items:
+            for obj in objects:
+                key = (device_id, boot, batch, obj)
+                prev = owner_by_object.get(key)
+                if prev is None:
+                    owner_by_object[key] = event.event_id
+                else:
+                    union(prev, event.event_id)
 
-    clusters: dict[str, list[tuple[orm.SecurityEvent, str, str, str, set[str]]]] = defaultdict(list)
-    for item in facts:
-        clusters[find(item[0].event_id)].append(item)
+        grouped: dict[str, list[tuple[orm.SecurityEvent, str, str, str, set[str]]]] = defaultdict(
+            list
+        )
+        for item in items:
+            grouped[find(item[0].event_id)].append(item)
+        return list(grouped.values())
 
-    split_by_members = {
-        frozenset(str(item) for item in row.member_event_ids): row.group_id
+    split_rows = [
+        (row.group_id, frozenset(str(item) for item in row.member_event_ids))
         for row in existing
         if row.split
-    }
+    ]
     keep_split: set[str] = set()
     desired: dict[str, dict[str, Any]] = {}
-    for members in clusters.values():
+
+    def _emit_group(members: list[tuple[orm.SecurityEvent, str, str, str, set[str]]]) -> None:
         if len(members) < 2:
-            continue
+            return
         ids = sorted(item[0].event_id for item in members)
-        member_set = frozenset(ids)
-        if member_set in split_by_members:
-            keep_split.add(split_by_members[member_set])
-            continue
         events_in = [item[0] for item in members]
         primary = _primary(events_in)
         objects = sorted(set().union(*(item[4] for item in members)))
@@ -335,7 +393,25 @@ async def _compute_desired_groups(
             "member_event_ids": ids,
             "object_ids": objects,
         }
-    return desired, keep_split, existing
+
+    for members in _cluster(facts):
+        if len(members) < 2:
+            continue
+        member_set = frozenset(item[0].event_id for item in members)
+        matched_splits = [
+            (gid, sset) for gid, sset in split_rows if sset and sset <= member_set
+        ]
+        if matched_splits:
+            protected: set[str] = set()
+            for gid, sset in matched_splits:
+                keep_split.add(gid)
+                protected.update(sset)
+            remaining = [item for item in members if item[0].event_id not in protected]
+            for sub_members in _cluster(remaining):
+                _emit_group(sub_members)
+            continue
+        _emit_group(members)
+    return desired, keep_split, existing, watched_refs
 
 
 def _groups_differs(
@@ -363,17 +439,109 @@ def _groups_differs(
 async def sync_groups_if_needed(
     session_factory: Any, tenant: str, device: str | None = None
 ) -> int:
-    """只读预检是否有合并义务变更；稳态读请求零写事务、零表锁竞争。"""
+    """只读预检调查分组脏水位；无关普通遥测零重算、零写事务、零表锁竞争。"""
+    dirty_devices: list[str] = []
     async with session_factory() as reader:
-        desired, keep_split, existing = await _compute_desired_groups(reader, tenant, device)
-        if not _groups_differs(desired, keep_split, existing):
-            return 0
+        state_t = orm.ProbeInvestigationGroupState
+        dirty_q = select(state_t.device_id).where(
+            state_t.source_tenant_id == tenant,
+            state_t.dirty_seq > state_t.synced_seq,
+        )
+        if device:
+            dirty_q = dirty_q.where(state_t.device_id == device)
+        dirty_devices = sorted({str(d) for d in await reader.scalars(dirty_q)})
+        if not dirty_devices:
+            # 兼容绕过触发器或历史未初始化水位行的场景：仅当水位表为空时做一次轻量核对。
+            any_state_q = select(state_t.device_id).where(state_t.source_tenant_id == tenant)
+            if device:
+                any_state_q = any_state_q.where(state_t.device_id == device)
+            has_state = await reader.scalar(any_state_q.limit(1)) is not None
+            if has_state:
+                return 0
+            ev_q = select(orm.SecurityEvent.event_id).where(
+                orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext == tenant,
+                orm.SecurityEvent.creation_source_ref["source_product"].astext.in_(PROBE_PRODUCTS),
+                orm.SecurityEvent.severity.in_(("critical", "high")),
+            )
+            grp_q = select(orm.ProbeInvestigationGroup.group_id).where(
+                orm.ProbeInvestigationGroup.source_tenant_id == tenant,
+            )
+            if device:
+                ev_q = ev_q.where(
+                    orm.SecurityEvent.creation_source_ref["connector_id"].astext == device
+                )
+                grp_q = grp_q.where(orm.ProbeInvestigationGroup.device_id == device)
+            if (
+                await reader.scalar(ev_q.limit(1)) is None
+                and await reader.scalar(grp_q.limit(1)) is None
+            ):
+                return 0
+            dirty_devices = [device] if device else []
+
+    written = 0
+    if dirty_devices:
+        for dev in dirty_devices:
+            async with session_factory() as writer, writer.begin():
+                written += await refresh_groups(writer, tenant, dev)
+        return written
     async with session_factory() as writer, writer.begin():
         return await refresh_groups(writer, tenant, device)
 
 
+async def _sync_watched_refs(
+    session: AsyncSession,
+    tenant: str,
+    target_devices: set[str],
+    watched_refs: dict[str, set[str]],
+) -> None:
+    ref_t = orm.ProbeInvestigationGroupRef
+    for dev in sorted(target_devices):
+        desired = watched_refs.get(dev, set())
+        current = set(
+            await session.scalars(
+                select(ref_t.source_object_id).where(
+                    ref_t.source_tenant_id == tenant,
+                    ref_t.device_id == dev,
+                )
+            )
+        )
+        to_remove = sorted(current - desired)
+        if to_remove:
+            await session.execute(
+                delete(ref_t).where(
+                    ref_t.source_tenant_id == tenant,
+                    ref_t.device_id == dev,
+                    ref_t.source_object_id.in_(to_remove),
+                )
+            )
+        to_add = sorted(desired - current)
+        if to_add:
+            stmt = pg_insert(ref_t).values(
+                [
+                    {"source_tenant_id": tenant, "device_id": dev, "source_object_id": oid}
+                    for oid in to_add
+                ]
+            ).on_conflict_do_nothing()
+            await session.execute(stmt)
+
+
 async def refresh_groups(session: AsyncSession, tenant: str, device: str | None = None) -> int:
-    desired, keep_split, existing = await _compute_desired_groups(session, tenant, device)
+    lock_key = f"probe_investigation_group:{tenant}:{device}" if device else f"probe_investigation_group:{tenant}"
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": lock_key},
+    )
+    state_t = orm.ProbeInvestigationGroupState
+    seq_q = select(state_t.device_id, state_t.dirty_seq).where(
+        state_t.source_tenant_id == tenant
+    )
+    if device:
+        seq_q = seq_q.where(state_t.device_id == device)
+    seq_snapshot = {str(dev): int(seq) for dev, seq in (await session.execute(seq_q)).all()}
+
+    desired, keep_split, existing, watched_refs = await _compute_desired_groups_with_refs(
+        session, tenant, device
+    )
     existing_by_id = {row.group_id: row for row in existing}
     keep = set(desired) | keep_split
     written = 0
@@ -410,6 +578,32 @@ async def refresh_groups(session: AsyncSession, tenant: str, device: str | None 
             deleted += 1
     if written or deleted:
         await session.flush()
+
+    target_devices = set(seq_snapshot) | set(watched_refs) | {row.device_id for row in existing}
+    if device:
+        target_devices.add(device)
+    if target_devices:
+        await _sync_watched_refs(session, tenant, target_devices, watched_refs)
+        now = datetime.now(UTC)
+        state_rows = [
+            {
+                "source_tenant_id": tenant,
+                "device_id": dev,
+                "dirty_seq": seq_snapshot.get(dev, 0),
+                "synced_seq": seq_snapshot.get(dev, 0),
+                "updated_at": now,
+            }
+            for dev in sorted(target_devices)
+        ]
+        stmt = pg_insert(state_t).values(state_rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[state_t.source_tenant_id, state_t.device_id],
+            set_={
+                "synced_seq": func.greatest(state_t.synced_seq, stmt.excluded.synced_seq),
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        await session.execute(stmt)
     return written
 
 
@@ -467,6 +661,30 @@ async def stages_for_many(
         )
         result[eid] = [_stage_payload(row) for row in rows]
     return result
+
+
+async def group_object_keys_for_many(
+    session: AsyncSession, event_ids: list[str]
+) -> dict[str, str]:
+    unique_ids = sorted({str(eid) for eid in event_ids if eid})
+    if not unique_ids:
+        return {}
+    groups = list(
+        await session.scalars(
+            select(orm.ProbeInvestigationGroup).where(
+                orm.ProbeInvestigationGroup.split.is_(False),
+                orm.ProbeInvestigationGroup.member_event_ids.op("?|")(array(unique_ids)),
+            )
+        )
+    )
+    keys: dict[str, str] = {}
+    for group in groups:
+        gkey = f"{group.device_id}:group:{group.group_id}"
+        for eid in group.member_event_ids or []:
+            eid_str = str(eid)
+            if eid_str in unique_ids and eid_str not in keys:
+                keys[eid_str] = gkey
+    return keys
 
 
 async def stages_for(session: AsyncSession, event_id: str) -> list[dict[str, Any]]:

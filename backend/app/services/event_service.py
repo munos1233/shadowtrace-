@@ -7,11 +7,13 @@ Status mutations are delegated exclusively to ``StateMachineService.transition``
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
+from weakref import WeakKeyDictionary
 
 import orjson
 from pydantic import BaseModel, ConfigDict, Field
@@ -91,6 +93,41 @@ from app.services.source_policy_resolver import (
 )
 
 logger = logging.getLogger(__name__)
+_RECHECK_TASKS: set[asyncio.Task[Any]] = set()
+_RECHECK_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_recheck_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _RECHECK_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(4)
+        _RECHECK_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _schedule_late_evidence_recheck(
+    session_factory: Any, source_record_id: str
+) -> None:
+    from app.services.readonly_review import recheck_source_record
+
+    sem = _get_recheck_semaphore()
+
+    async def _recheck() -> None:
+        async with sem:
+            try:
+                await recheck_source_record(session_factory, source_record_id)
+            except Exception:
+                logger.exception(
+                    "late evidence recheck failed after source commit source_record_id=%s",
+                    source_record_id,
+                )
+
+    task = asyncio.create_task(_recheck())
+    _RECHECK_TASKS.add(task)
+    task.add_done_callback(_RECHECK_TASKS.discard)
 
 FILE_DEDUP_WINDOW = timedelta(hours=1)
 LINK_ROLE_PRIMARY = "primary"
@@ -651,9 +688,11 @@ class EventService:
             await self._store.delete_cached_context(merged_event_id)
         result = _ingest_result_from_bundle(bundle)
         if result.accepted and result.source_record_id:
-            from app.services.readonly_review import recheck_source_record
+            from app.core.probe_access import PROBE_PRODUCTS
 
-            await recheck_source_record(self._session_factory, result.source_record_id)
+            ref = getattr(source_object, "reference", None)
+            if ref is None or getattr(ref, "source_product", None) in PROBE_PRODUCTS:
+                _schedule_late_evidence_recheck(self._session_factory, result.source_record_id)
         return result
 
     async def create_event_from_source(

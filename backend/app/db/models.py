@@ -2447,6 +2447,42 @@ class ProbeTelemetryBackfill(Base):
     )
 
 
+class ProbeInvestigationGroupState(Base):
+    """按租户与设备跟踪调查分组脏水位，避免无关遥测触发全量重算。"""
+
+    __tablename__ = "probe_investigation_group_state"
+    __table_args__ = (
+        Index(
+            "ix_probe_investigation_group_state_dirty",
+            "source_tenant_id",
+            "device_id",
+            postgresql_where=text("dirty_seq > synced_seq"),
+        ),
+    )
+
+    source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String, primary_key=True)
+    dirty_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    synced_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        _TS, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ProbeInvestigationGroupRef(Base):
+    """调查分组关注的主来源与代表来源编号集合。"""
+
+    __tablename__ = "probe_investigation_group_ref"
+
+    source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_object_id: Mapped[str] = mapped_column(String, primary_key=True)
+
+
 def _install_telemetry_triggers(_target: Any, connection: Any, **kw: Any) -> None:
     """仅当相关表均被创建时挂载脏桶触发器，兼容按表子集建表的隔离单测。"""
     if connection.dialect.name != "postgresql":
@@ -2463,7 +2499,30 @@ def _install_telemetry_triggers(_target: Any, connection: Any, **kw: Any) -> Non
         connection.execute(text(stmt))
 
 
+def _install_investigation_group_triggers(_target: Any, connection: Any, **kw: Any) -> None:
+    """仅当相关表均被创建时挂载调查分组脏水位触发器，兼容按表子集建表的隔离单测。"""
+    if connection.dialect.name != "postgresql":
+        return
+    tables = kw.get("tables")
+    required = {
+        SecurityEvent.__table__,
+        SourceObject.__table__,
+        ProbeInvestigationGroupState.__table__,
+        ProbeInvestigationGroupRef.__table__,
+    }
+    if tables is not None and not required.issubset(set(tables)):
+        return
+    from app.db.investigation_group_schema import (
+        INVESTIGATION_GROUP_TRIGGER_FUNCTIONS,
+        INVESTIGATION_GROUP_TRIGGERS,
+    )
+
+    for stmt in (*INVESTIGATION_GROUP_TRIGGER_FUNCTIONS, *INVESTIGATION_GROUP_TRIGGERS):
+        connection.execute(text(stmt))
+
+
 event.listen(Base.metadata, "after_create", _install_telemetry_triggers)
+event.listen(Base.metadata, "after_create", _install_investigation_group_triggers)
 
 
 def _auto_stamp_source_board_insert(_mapper: Any, _connection: Any, target: SourceObject) -> None:

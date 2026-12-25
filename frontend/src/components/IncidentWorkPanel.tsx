@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { App, Button, Card, Input, Select, Space, Tag, Typography } from "antd";
 import { statusText, updateIncidentWork, workHistory, type WorkEntry, type WorkOutcome, type CaseWork, type Operation } from "../services/incidentApi";
 
@@ -7,15 +8,31 @@ const actionText: Record<Operation, string> = {
   resolve: "确认办结", reopen: "重新打开", waive: "确认豁免处置要求",
 };
 
-export function EventReferences({ ids }: { ids?: string[] }) {
+export function EventReferences({
+  ids,
+  backTo,
+  backLabel,
+}: {
+  ids?: string[];
+  backTo?: string;
+  backLabel?: string;
+}) {
   if (!ids?.length) return null;
+  const renderLink = (to: string, label: string) =>
+    backTo ? (
+      <Link to={to} state={{ backTo, backLabel }}>
+        {label}
+      </Link>
+    ) : (
+      <Typography.Link href={to}>{label}</Typography.Link>
+    );
   return <Card size="small" title="关联事件" style={{ marginBlock: 12 }}>
     {ids.map(id => {
       const path = `/events/${encodeURIComponent(id)}`;
       return <div key={id}><Space wrap>
-        <Typography.Link href={path}>{id}</Typography.Link>
-        <Typography.Link href={`${path}#actions`}>审批与处置</Typography.Link>
-        <Typography.Link href={`${path}#writeback`}>回执与复核</Typography.Link>
+        {renderLink(path, id)}
+        {renderLink(`${path}#actions`, "审批与处置")}
+        {renderLink(`${path}#writeback`, "回执与复核")}
       </Space></div>;
     })}
   </Card>;

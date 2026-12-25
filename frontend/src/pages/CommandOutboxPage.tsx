@@ -181,10 +181,11 @@ export default function CommandOutboxPage() {
   return (
     <Card
       title="命令 Outbox / 回执 readback"
+      styles={{ header: { flexWrap: "wrap", gap: 8 } }}
       extra={
-        <Space>
+        <Space wrap>
           <Select
-            style={{ width: 220 }}
+            style={{ width: "min(220px, 100%)", minWidth: 160 }}
             placeholder="选择探针设备"
             value={deviceId}
             onChange={(v) => setDeviceId(v)}
@@ -203,9 +204,9 @@ export default function CommandOutboxPage() {
       {deviceId && <Typography.Paragraph type="secondary">当前设备 {deviceId} · 命令和回执保留设备与事件上下文</Typography.Paragraph>}
       {deviceId && !devices.some(d => d.connector_id === deviceId && ["offline", "never_connected"].includes(d.status)) &&
         <OperationCatalogPanel key={deviceId} deviceId={deviceId} revision={catalogRevision} />}
-      <Space style={{ marginBottom: 12 }}>
+      <Space wrap style={{ marginBottom: 12, width: "100%" }}>
         <Input
-          style={{ width: 280 }}
+          style={{ width: "min(280px, 100%)" }}
           placeholder="command_id 或 evt- 开头的事件 ID"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -233,8 +234,10 @@ export default function CommandOutboxPage() {
         pagination={false}
         scroll={{ x: 960 }}
       />
-      <Space>
-        共 {total} 个命令 · 第 {pages.length || 1} 页
+      <Space wrap style={{ marginTop: 12 }}>
+        <Typography.Text style={{ whiteSpace: "nowrap" }}>
+          共 {total} 个命令 · 第 {pages.length || 1} 页
+        </Typography.Text>
         <Button disabled={loading || pages.length < 2} onClick={() => void loadReceipts(pages.slice(0, -1))}>上一页</Button>
         <Button disabled={loading || !next} onClick={() => next && void loadReceipts([...pages, next])}>下一页</Button>
       </Space>

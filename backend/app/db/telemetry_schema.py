@@ -10,7 +10,7 @@ BEGIN
     WHERE board_bucket IS NOT NULL
     ORDER BY 1, 2, 3
     ON CONFLICT (tenant_id, device_id, bucket)
-    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1, dirty_at = now();
+    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1;
     RETURN NULL;
 END
 $$
@@ -81,7 +81,7 @@ BEGIN
     ) touched
     ORDER BY 1, 2, 3
     ON CONFLICT (tenant_id, device_id, bucket)
-    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1, dirty_at = now();
+    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1;
     RETURN NULL;
 END
 $$
@@ -97,7 +97,7 @@ BEGIN
     WHERE board_bucket IS NOT NULL
     ORDER BY 1, 2, 3
     ON CONFLICT (tenant_id, device_id, bucket)
-    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1, dirty_at = now();
+    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1;
     RETURN NULL;
 END
 $$
@@ -114,7 +114,7 @@ BEGIN
     WHERE s.board_bucket IS NOT NULL
     ORDER BY 1, 2, 3
     ON CONFLICT (tenant_id, device_id, bucket)
-    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1, dirty_at = now();
+    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1;
     RETURN NULL;
 END
 $$
@@ -135,7 +135,7 @@ BEGIN
     WHERE s.board_bucket IS NOT NULL
     ORDER BY 1, 2, 3
     ON CONFLICT (tenant_id, device_id, bucket)
-    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1, dirty_at = now();
+    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1;
     RETURN NULL;
 END
 $$
@@ -152,7 +152,7 @@ BEGIN
     WHERE s.board_bucket IS NOT NULL
     ORDER BY 1, 2, 3
     ON CONFLICT (tenant_id, device_id, bucket)
-    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1, dirty_at = now();
+    DO UPDATE SET dirty_seq = probe_telemetry_dirty.dirty_seq + 1;
     RETURN NULL;
 END
 $$

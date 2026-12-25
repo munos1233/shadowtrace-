@@ -9,6 +9,9 @@ const mockConnect = vi.fn();
 const mockDisconnect = vi.fn();
 
 let connectHandler: (() => void) | undefined;
+let disconnectHandler: (() => void) | undefined;
+let errorHandler: ((payload?: unknown) => void) | undefined;
+let subscriptionStatusHandler: ((payload?: unknown) => void) | undefined;
 let eventHandler: ((envelope: unknown) => void) | undefined;
 
 vi.mock("socket.io-client", () => ({
@@ -16,6 +19,11 @@ vi.mock("socket.io-client", () => ({
     on: (event: string, handler: (...args: unknown[]) => void) => {
       mockOn(event, handler);
       if (event === "connect") connectHandler = handler as () => void;
+      if (event === "disconnect") disconnectHandler = handler as () => void;
+      if (event === "error") errorHandler = handler as (payload?: unknown) => void;
+      if (event === "subscription_status") {
+        subscriptionStatusHandler = handler as (payload?: unknown) => void;
+      }
       if (event === "event") eventHandler = handler as (envelope: unknown) => void;
     },
     off: mockOff,
@@ -35,6 +43,9 @@ describe("socketClient", () => {
     mockConnect.mockClear();
     mockDisconnect.mockClear();
     connectHandler = undefined;
+    disconnectHandler = undefined;
+    errorHandler = undefined;
+    subscriptionStatusHandler = undefined;
     eventHandler = undefined;
   });
 
@@ -247,5 +258,34 @@ describe("socketClient", () => {
       event_id: "evt-detail",
       payload: { resource_id: "resource-1" },
     });
+  });
+
+  it("distinguishes connecting, confirmed scoped realtime, and refused polling modes", async () => {
+    const { socketClient } = await import("../../src/services/socketClient");
+    const states: unknown[] = [];
+    socketClient.onMode((state) => states.push(state));
+    socketClient.connect();
+    connectHandler?.();
+    expect(socketClient.state).toEqual(
+      expect.objectContaining({ connected: true, mode: "connecting" }),
+    );
+    subscriptionStatusHandler?.({ mode: "realtime", scope: "scoped" });
+    expect(socketClient.state).toEqual(
+      expect.objectContaining({ connected: true, mode: "realtime", scope: "scoped" }),
+    );
+    errorHandler?.({ message: "not authorized for global broadcasts" });
+    expect(socketClient.state).toEqual(
+      expect.objectContaining({
+        connected: true,
+        mode: "polling",
+        scope: "none",
+        reason: "not authorized for global broadcasts",
+      }),
+    );
+    disconnectHandler?.();
+    expect(socketClient.state).toEqual(
+      expect.objectContaining({ connected: false, mode: "disconnected" }),
+    );
+    expect(states.length).toBeGreaterThanOrEqual(4);
   });
 });

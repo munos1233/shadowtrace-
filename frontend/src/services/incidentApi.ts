@@ -434,6 +434,7 @@ export function getFileActivityEvidence(
     records?: FileActivityEvidenceRecord[];
     truncated: boolean;
     has_more?: boolean;
+    incomplete?: boolean;
   }>(`/incidents/file-activity/${encodeURIComponent(activityId)}/evidence`, {
     params: { kind, publication_version: publicationVersion, page, page_size: 50 },
     signal,

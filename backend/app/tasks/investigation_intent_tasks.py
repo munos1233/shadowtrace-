@@ -82,12 +82,9 @@ def reconcile_investigation_intents() -> dict[str, Any]:
 
 
 async def _consume_readonly_async() -> dict[str, Any]:
-    from app.services.readonly_review import consume_readonly_reviews
+    from app.services.readonly_review import consume_readonly_reviews_detached
 
-    factory = get_session_factory()
-    async with factory() as session:
-        async with session.begin():
-            return await consume_readonly_reviews(session)
+    return await consume_readonly_reviews_detached(get_session_factory())
 
 
 @celery_app.task(  # type: ignore[untyped-decorator]

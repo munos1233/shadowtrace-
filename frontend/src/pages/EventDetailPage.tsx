@@ -32,6 +32,8 @@ import { generateReport } from "../services/eventApi";
 import ProbeGradePanel from "../components/event/ProbeGradePanel";
 import { assessed } from "../utils/assessment";
 import EventOverviewCard from "../components/event/EventOverviewCard";
+import { getStatusConfig } from "../components/event/constants";
+import { markBoardRefreshed } from "../components/RealtimeStatus";
 import ProbeExecutionPanel from "../components/event/ProbeExecutionPanel";
 import ProbeReviewPanel from "../components/event/ProbeReviewPanel";
 import EventActionDraftPanel from "../components/event/EventActionDraftPanel";
@@ -593,6 +595,7 @@ export default function EventDetailPage() {
   const { eventId } = useParams<{ eventId: string }>();
   const location = useLocation();
   const navigate = useNavigate();
+  const navState = location.state as { backTo?: string; backLabel?: string } | null;
   const {
     event,
     traces,
@@ -608,6 +611,9 @@ export default function EventDetailPage() {
     refresh,
   } = useEventDetail(eventId);
   const selectedTab = activeTab(location.hash);
+  useEffect(() => {
+    if (event) markBoardRefreshed();
+  }, [event]);
   const tabsAnchorRef = useRef<HTMLDivElement>(null);
   const pendingTabScrollRef = useRef(selectedTab === "timeline" || selectedTab === "evidence");
   const [pendingMemoryReviewCount, setPendingMemoryReviewCount] = useState(0);
@@ -767,7 +773,7 @@ export default function EventDetailPage() {
       }
       navigate(
         { pathname: location.pathname, search: location.search, hash: nextKey },
-        { replace: true },
+        { replace: true, state: location.state },
       );
     },
     [location.hash, location.pathname, location.search, navigate, scrollTabsIntoView],
@@ -825,7 +831,7 @@ export default function EventDetailPage() {
     if (!eventDetailTabKeys().includes(raw as TabKey)) {
       navigate(
         { pathname: location.pathname, search: location.search, hash: "source" },
-        { replace: true },
+        { replace: true, state: location.state },
       );
     }
   }, [location.hash, location.pathname, location.search, navigate]);
@@ -1147,15 +1153,15 @@ export default function EventDetailPage() {
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Typography.Paragraph type="secondary">
-        调查进度 {event.event.status} · 动作 {actions.length} ·
+        调查进度 {getStatusConfig(event.event.status).label} · 动作 {actions.length} ·
         回执 {event.writeback_overall_status ?? "未形成"} ·
         证据 {evidenceDetail ? "可读取" : "待核"} ·
         更新 {formatWhen(event.event.updated_at)} ·
         当前效果与执行成功分开判断。
       </Typography.Paragraph>
-      <Space className="shadowtrace-event-toolbar">
-        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/events")}>
-          返回事件列表
+      <Space wrap className="shadowtrace-event-toolbar">
+        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(navState?.backTo || "/events")}>
+          {navState?.backLabel || "返回事件列表"}
         </Button>
         <Button
           icon={<ReloadOutlined />}
@@ -1199,7 +1205,7 @@ export default function EventDetailPage() {
             onChange={(key) =>
               navigate(
                 { pathname: location.pathname, search: location.search, hash: key },
-                { replace: true },
+                { replace: true, state: location.state },
               )
             }
           />

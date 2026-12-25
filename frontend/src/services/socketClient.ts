@@ -14,16 +14,37 @@ const DEV_AUTH_TOKEN = import.meta.env.VITE_DEV_AUTH_TOKEN?.trim() ?? "";
 
 type EventHandler = (event: SocketEvent) => void;
 
+export type RealtimeMode = "connecting" | "realtime" | "polling" | "disconnected";
+
+export interface RealtimeState {
+  connected: boolean;
+  mode: RealtimeMode;
+  scope?: "global" | "scoped" | "event" | "none";
+  reason?: string;
+}
+
 class SocketClient {
   private socket: Socket | null = null;
   private handlers: Set<EventHandler> = new Set();
   private statusHandlers: Set<(connected: boolean) => void> = new Set();
+  private modeHandlers: Set<(state: RealtimeState) => void> = new Set();
   private connected = false;
+  private realtimeState: RealtimeState = { connected: false, mode: "disconnected" };
   private envelopeListenerAttached = false;
   /** Event rooms to (re)join once the transport is up. */
   private pendingEventIds = new Set<string>();
   /** When true, emit join_global on (re)connect — SOC dashboard / list. */
   private preferGlobalRoom = false;
+
+  private updateState(next: RealtimeState): void {
+    const prevConnected = this.connected;
+    this.connected = next.connected;
+    this.realtimeState = next;
+    if (prevConnected !== next.connected) {
+      this.statusHandlers.forEach((handler) => handler(next.connected));
+    }
+    this.modeHandlers.forEach((handler) => handler(next));
+  }
 
   /** Connect to /events namespace. Safe to call multiple times (dedup). */
   connect(): void {
@@ -43,13 +64,41 @@ class SocketClient {
           autoConnect: true,
         });
         this.socket.on("connect", () => {
-          this.connected = true;
-          this.statusHandlers.forEach((handler) => handler(true));
+          this.updateState({ connected: true, mode: "connecting" });
           this.flushSubscriptions();
         });
         this.socket.on("disconnect", () => {
-          this.connected = false;
-          this.statusHandlers.forEach((handler) => handler(false));
+          this.updateState({ connected: false, mode: "disconnected" });
+        });
+        this.socket.on(
+          "subscription_status",
+          (payload?: {
+            mode?: "realtime" | "polling";
+            scope?: "global" | "scoped" | "event" | "none";
+            reason?: string;
+          }) => {
+            if (!payload) return;
+            const mode: RealtimeMode =
+              payload.mode === "realtime" ? "realtime" : "polling";
+            this.updateState({
+              connected: this.connected,
+              mode,
+              scope: payload.scope,
+              reason: payload.reason,
+            });
+          },
+        );
+        this.socket.on("error", (payload?: { message?: string }) => {
+          const message =
+            typeof payload?.message === "string" && payload.message.trim()
+              ? payload.message.trim()
+              : "订阅被拒绝";
+          this.updateState({
+            connected: this.connected,
+            mode: "polling",
+            scope: "none",
+            reason: message,
+          });
         });
       } else {
         this.socket.connect();
@@ -62,8 +111,17 @@ class SocketClient {
         this.envelopeListenerAttached = true;
       }
     } catch {
-      this.connected = false;
+      this.updateState({ connected: false, mode: "disconnected" });
     }
+  }
+
+  retry(): void {
+    if (this.socket && this.connected) {
+      this.updateState({ connected: true, mode: "connecting" });
+      this.flushSubscriptions();
+      return;
+    }
+    this.connect();
   }
 
   disconnect(): void {
@@ -73,13 +131,17 @@ class SocketClient {
     }
     this.socket?.disconnect();
     this.socket = null;
-    this.connected = false;
     this.pendingEventIds.clear();
     this.preferGlobalRoom = false;
+    this.updateState({ connected: false, mode: "disconnected" });
   }
 
   get isConnected(): boolean {
     return this.connected;
+  }
+
+  get state(): RealtimeState {
+    return this.realtimeState;
   }
 
   onStatus(handler: (connected: boolean) => void): () => void {
@@ -87,6 +149,14 @@ class SocketClient {
     handler(this.connected);
     return () => {
       this.statusHandlers.delete(handler);
+    };
+  }
+
+  onMode(handler: (state: RealtimeState) => void): () => void {
+    this.modeHandlers.add(handler);
+    handler(this.realtimeState);
+    return () => {
+      this.modeHandlers.delete(handler);
     };
   }
 

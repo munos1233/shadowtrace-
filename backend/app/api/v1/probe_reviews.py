@@ -105,14 +105,25 @@ async def _history(event_id: str) -> list[Review]:
 async def read_readonly_reviews(event_id: str, principal: ReadPrincipal) -> dict:
     await _current(event_id, principal, None)
     async with get_session_factory()() as db:
+        from sqlalchemy import or_
+
         from app.db.models import ProbeReadonlyReview
+        from app.services.investigation_group import group_object_keys_for_many
         from app.services.readonly_review import review_view
 
+        group_keys = await group_object_keys_for_many(db, [event_id])
+        gkey = group_keys.get(event_id)
+        predicate = ProbeReadonlyReview.event_id == event_id
+        if gkey:
+            predicate = or_(predicate, ProbeReadonlyReview.object_key == gkey)
         plans = list(
             await db.scalars(
                 select(ProbeReadonlyReview)
-                .where(ProbeReadonlyReview.event_id == event_id)
-                .order_by(ProbeReadonlyReview.version.desc())
+                .where(predicate)
+                .order_by(
+                    (ProbeReadonlyReview.status == "superseded").asc(),
+                    ProbeReadonlyReview.version.desc(),
+                )
             )
         )
     return {

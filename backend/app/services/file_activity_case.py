@@ -81,7 +81,7 @@ _WRITER_CANDIDATE = frozenset(
         "open_candidate",
     }
 )
-_WRITER_CONFIRMED = frozenset({"direct_process", "kernel_event", "fd_corroborated"})
+_WRITER_CONFIRMED = frozenset({"direct_process", "kernel_event"})
 _REASON_ALIASES = {
     "ransomware_combined": "combined",
     "ransomware_bulk_rename": "bulk_rename",
@@ -336,7 +336,7 @@ def _write_evidence(record: dict[str, Any], attrs: dict[str, Any]) -> bool:
         return False
     writer = str(_nested(attrs, "writer_attribution", "") or "")
     state = str(_nested(attrs, "writer_audit_state", "") or "")
-    return writer in _WRITER_CONFIRMED or state == "fd_corroborated"
+    return writer in _WRITER_CONFIRMED
 
 
 def _process_candidate(
@@ -355,12 +355,18 @@ def _process_candidate(
         strength = "conflict"
     elif _write_evidence(record, attrs):
         strength = "confirmed"
-    elif state in _WRITER_CANDIDATE or writer in _WRITER_CANDIDATE or subject in {
-        "fd_candidate",
-        "proc_snapshot",
-        "kernel_event",
-        "audit_open_candidate",
-    }:
+    elif (
+        state in _WRITER_CANDIDATE
+        or writer in _WRITER_CANDIDATE
+        or state == "fd_corroborated"
+        or writer == "audit_open_fd_candidate"
+        or subject in {
+            "fd_candidate",
+            "proc_snapshot",
+            "kernel_event",
+            "audit_open_candidate",
+        }
+    ):
         strength = "candidate"
     else:
         strength = "candidate"
@@ -378,7 +384,7 @@ def _process_candidate(
     }
 
 
-def _writer_for_rows(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def _writer_for_rows(records: Iterable[dict[str, Any]], *, preview: bool = True) -> dict[str, Any]:
     candidates: dict[str, dict[str, Any]] = {}
     pid_only = 0
     conflicts = 0
@@ -406,36 +412,53 @@ def _writer_for_rows(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         strength = items[0]["strength"]
     return {
         "strength": strength,
-        "candidates": items[:MAX_WRITERS],
+        "candidates": items[:MAX_WRITERS] if preview else items,
         "candidate_count": len(items),
         "pid_only_count": pid_only,
         "truncated": len(items) > MAX_WRITERS,
     }
 
 
+def _content_version(attrs: dict[str, Any]) -> str:
+    return (
+        _text(_nested(attrs, "fileContentStamp"), 128)
+        or _text(_nested(attrs, "file_content_stamp"), 128)
+        or _text(_nested(attrs, "contentHash"), 128)
+        or _text(_nested(attrs, "fileVersion"), 64)
+    )
+
+
 def writer_attribution(
     records: Iterable[dict[str, Any]], *, preview: bool = True
 ) -> dict[str, Any]:
-    """按对象和内容版本分别计算写者。同目录其他对象的确认不能延伸过来。"""
+    """按对象和内容版本分别计算写者。同目录或同对象其他版本的确认不能延伸过来。"""
     rows = [record for record in records if isinstance(record, dict)]
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    slot_object: dict[str, str] = {}
     for record in rows:
         object_id = record.get("object_id") or ""
-        grouped[
-            object_id or "path:" + str(record.get("path") or record.get("observation_id"))
-        ].append(record)
+        attrs = record.get("attrs", record) if isinstance(record, dict) else {}
+        version = _content_version(attrs) if isinstance(attrs, dict) else ""
+        if object_id:
+            slot = f"{object_id}@{version}" if version else object_id
+            slot_object[slot] = object_id
+        else:
+            slot = "path:" + str(record.get("path") or record.get("observation_id"))
+            slot_object[slot] = slot
+        grouped[slot].append(record)
     object_views = []
     confirmed_keys: set[str] = set()
     strengths = []
     merged: dict[str, dict[str, Any]] = {}
     pid_only = 0
-    for object_id, items in grouped.items():
-        view = _writer_for_rows(items)
+    for slot, items in grouped.items():
+        view = _writer_for_rows(items, preview=preview)
         pid_only += view["pid_only_count"]
         strengths.append(view["strength"])
         object_views.append(
             {
-                "object_id": object_id,
+                "object_id": slot_object[slot],
+                "content_version": slot.split("@", 1)[1] if "@" in slot else None,
                 "strength": view["strength"],
                 "candidate_count": view["candidate_count"],
             }
@@ -469,13 +492,14 @@ def writer_attribution(
         strength = "pid_only"
     else:
         strength = "unknown"
+    distinct_objects = len({item["object_id"] for item in object_views})
     return {
         "strength": strength,
         "candidates": items[:MAX_WRITERS] if preview else items,
         "candidate_count": len(items),
         "pid_only_count": pid_only,
         "truncated": len(items) > MAX_WRITERS or len(object_views) > MAX_OBJECTS,
-        "object_count": len(object_views),
+        "object_count": distinct_objects,
         "objects": object_views[:MAX_OBJECTS] if preview else object_views,
     }
 
@@ -597,9 +621,13 @@ def _record(row: Any) -> dict[str, Any] | None:
     observed = row.observed_at
     bucket = bucket_of(observed)
     object_id = _text(_nested(attrs, "fileObjectId"), 96)
+    provenance = row.provenance if isinstance(getattr(row, "provenance", None), dict) else {}
     return {
         "observation_id": row.observation_id,
         "source_object_id": row.source_object_id,
+        "source_record_id": provenance.get("source_record_id"),
+        "source_product": getattr(row, "source_product", None),
+        "source_kind": getattr(row, "source_kind", None),
         "tenant": row.source_tenant_id,
         "device": row.connector_id,
         "boot_id": boot,
@@ -671,16 +699,61 @@ def _verified_objects(signal: dict[str, Any], rows: list[dict[str, Any]]) -> int
     present = {item["source_object_id"] for item in rows if item.get("source_object_id")}
     pairs = _as_list(signal.get("objectPairs"))
     if pairs:
+        from app.adapters.ohos_probe.ransomware import _scope as _path_scope
+
         matched = 0
+        seen_objects: set[str] = set()
         sources = {item["source_object_id"]: item for item in rows if item.get("source_object_id")}
         for pair in pairs:
             if not isinstance(pair, dict):
                 continue
             write = sources.get(pair.get("writeId"))
             move = sources.get(pair.get("moveId"))
-            same_object = write and move and write.get("object_id")
-            if same_object and write.get("object_id") == move.get("object_id"):
-                matched += 1
+            if not write or not move or not write.get("object_id"):
+                continue
+            if write.get("object_id") != move.get("object_id"):
+                continue
+            if write.get("kind") != "write" or move.get("kind") != "rename":
+                continue
+            write_attrs = write.get("attrs") or {}
+            move_attrs = move.get("attrs") or {}
+            write_name = _text(_nested(write_attrs, "source_event_name"), 64)
+            move_name = _text(_nested(move_attrs, "source_event_name"), 64)
+            if write_name and write_name not in {"FILE_CLOSE_WRITE", "FILE_WRITER_EVIDENCE"}:
+                continue
+            if move_name and move_name != "FILE_MOVED_TO":
+                continue
+            object_id = str(write["object_id"])
+            if object_id in seen_objects:
+                continue
+            write_ver = _content_version(write_attrs)
+            move_ver = _content_version(move_attrs)
+            if (write_ver or move_ver) and write_ver != move_ver:
+                continue
+            write_path = normalize_path(write.get("path") or "")
+            move_path = normalize_path(move.get("path") or "")
+            from_path = normalize_path(
+                _nested(move_attrs, "fromPath") or _nested(move_attrs, "from_path") or ""
+            )
+            if not write_path or not move_path or not from_path or from_path == move_path:
+                continue
+            if _path_scope(from_path) != _path_scope(move_path):
+                continue
+            after = pair.get("writeAfterMove")
+            write_at = write.get("observed_at")
+            move_at = move.get("observed_at")
+            if after is not True:
+                if write_path != from_path:
+                    continue
+                if write_at and move_at and write_at > move_at:
+                    continue
+            else:
+                if write_path != move_path:
+                    continue
+                if write_at and move_at and write_at < move_at:
+                    continue
+            seen_objects.add(object_id)
+            matched += 1
         return matched
     return len(claimed & present)
 
@@ -1292,14 +1365,52 @@ async def reconstruct_case_members(
     return []
 
 
+def _published_counts_match(case: orm.ProbeFileActivityCase, members: list[dict[str, Any]]) -> bool:
+    source_total = getattr(case, "source_object_count", None)
+    if source_total is None:
+        source_total = len(case.source_object_ids or [])
+    observation_ids = {item["observation_id"] for item in members}
+    sources = {item["source_object_id"] for item in members if item.get("source_object_id")}
+    objects = {item["object_id"] for item in members if item.get("object_id")}
+    return (
+        len(members) == case.observation_count
+        and len(sources) == source_total
+        and len(objects) == case.object_count
+        and set(case.observation_ids or []).issubset(observation_ids)
+        and set(case.source_object_ids or []).issubset(sources)
+        and set(case.object_ids or []).issubset(objects)
+    )
+
+
+def _freeze_members(case: orm.ProbeFileActivityCase, members: list[dict[str, Any]]) -> None:
+    case.observation_ids = [item["observation_id"] for item in members]
+    case.source_object_ids = sorted(
+        {item["source_object_id"] for item in members if item.get("source_object_id")}
+    )
+    case.object_ids = sorted({item["object_id"] for item in members if item.get("object_id")})
+
+
 async def case_members(
     session: AsyncSession, case: orm.ProbeFileActivityCase
 ) -> list[dict[str, Any]]:
+    members, _complete = await published_case_members(session, case)
+    return members
+
+
+async def published_case_members(
+    session: AsyncSession, case: orm.ProbeFileActivityCase
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return the published member set. Incomplete historical cases stay explicit."""
     if _stored_complete(case):
         stored = await _members_from_stored_ids(session, case)
-        if len(stored) == case.observation_count:
-            return stored
-    return await reconstruct_case_members(session, case)
+        return stored, len(stored) == case.observation_count
+    reconstructed = await reconstruct_case_members(session, case)
+    if _published_counts_match(case, reconstructed):
+        _freeze_members(case, reconstructed)
+        await session.flush()
+        return reconstructed, True
+    stored = await _members_from_stored_ids(session, case)
+    return stored, False
 
 
 def _evidence_records(kind: str, members: list[dict[str, Any]]) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -1310,7 +1421,7 @@ def _evidence_records(kind: str, members: list[dict[str, Any]]) -> tuple[list[An
                 "id": item["observation_id"],
                 "observation_id": item["observation_id"],
                 "source_object_id": item["source_object_id"],
-                "source_record_id": item["source_object_id"],
+                "source_record_id": item.get("source_record_id") or None,
                 "observed_at": item["observed_at"].isoformat(),
                 "kind": item["kind"],
             }
@@ -1328,7 +1439,7 @@ def _evidence_records(kind: str, members: list[dict[str, Any]]) -> tuple[list[An
             {
                 "id": source_id,
                 "source_object_id": source_id,
-                "source_record_id": source_id,
+                "source_record_id": first[source_id].get("source_record_id") or None,
                 "observation_id": first[source_id]["observation_id"],
                 "observed_at": first[source_id]["observed_at"].isoformat(),
             }
@@ -1346,6 +1457,39 @@ def _evidence_records(kind: str, members: list[dict[str, Any]]) -> tuple[list[An
     raise ValueError("unsupported evidence kind")
 
 
+async def _fill_source_record_ids(
+    session: AsyncSession,
+    case: orm.ProbeFileActivityCase,
+    members: list[dict[str, Any]],
+) -> None:
+    missing = [
+        item
+        for item in members
+        if item.get("source_object_id") and not item.get("source_record_id")
+    ]
+    if not missing:
+        return
+    source_ids = sorted({str(item["source_object_id"]) for item in missing})
+    rows = (
+        await session.execute(
+            select(
+                orm.SourceObject.source_object_id,
+                orm.SourceObject.source_record_id,
+            ).where(
+                orm.SourceObject.source_tenant_id == case.source_tenant_id,
+                orm.SourceObject.connector_id == case.device_id,
+                orm.SourceObject.source_product.in_(PROBE_PRODUCTS),
+                orm.SourceObject.source_object_id.in_(source_ids),
+            )
+        )
+    ).all()
+    found = {str(source_id): str(record_id) for source_id, record_id in rows}
+    for item in missing:
+        record_id = found.get(str(item["source_object_id"]))
+        if record_id:
+            item["source_record_id"] = record_id
+
+
 async def evidence_page(
     session: AsyncSession,
     case: orm.ProbeFileActivityCase,
@@ -1355,7 +1499,8 @@ async def evidence_page(
     page_size: int = 50,
 ) -> dict[str, Any]:
     """按当前发布版本的冻结成员续查来源、观察、对象或写者。"""
-    members = await case_members(session, case)
+    members, complete = await published_case_members(session, case)
+    await _fill_source_record_ids(session, case, members)
     values, records = _evidence_records(kind, members)
     total = len(values)
     start_at = max(page - 1, 0) * page_size
@@ -1373,6 +1518,7 @@ async def evidence_page(
         "records": page_records,
         "truncated": start_at + len(items) < total,
         "has_more": start_at + len(items) < total,
+        "incomplete": not complete,
     }
 
 

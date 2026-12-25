@@ -355,6 +355,20 @@ def execution_policy(release: SequenceRelease) -> dict[str, Any]:
     return {**policy, "policy_hash": _build_sequence_hash(policy)}
 
 
+def transfer_trust_matches(release: SequenceRelease, item: Any) -> bool:
+    attrs = item.normalized_attributes
+    trust = attrs.get("destination_trust", "unknown")
+    new = trust == "new" or attrs.get("destination_new") is True
+    # 先准入成功的分片，门槛由同范围上传窗口统一判定。
+    if release == UNTRUSTED_TRANSFER:
+        return trust == "untrusted"
+    if release == ORDINARY_TRANSFER:
+        return new and trust in ("new", "unknown")
+    if release == UNKNOWN_TRANSFER:
+        return trust == "unknown" and not new
+    return trust in ("new", "untrusted", "unknown")
+
+
 def eligible_rows(release, rows):
     # 成功的一字节尾片可补足上传总量。保留原始待核记录，单独一片绝不完成外传。
     upload = release.sequence_steps[-1]["action"] == "egress"
@@ -413,16 +427,11 @@ def eligible_step(release: SequenceRelease, item: Any) -> bool:
                 and n > 0
                 and ((n < BULK_MINIMUM) == (release == CUMULATIVE_TRANSFER))
             )
-        trust = attrs.get("destination_trust", "unknown")
-        new = trust == "new" or attrs.get("destination_new") is True
-        # 先准入成功的分片，门槛由同范围上传窗口统一判定。
-        if release == UNTRUSTED_TRANSFER:
-            return trust == "untrusted"
-        if release == ORDINARY_TRANSFER:
-            return new and trust in ("new", "unknown")
-        if release == UNKNOWN_TRANSFER:
-            return trust == "unknown" and not new
-        return trust in ("new", "untrusted", "unknown")
+        # 跨页影子批处理保留同一传输的 snapshot/delta 全部版本，
+        # 待完整分组后由 metered() 先按稳定传输键折叠，再按 destination_trust 分档过滤。
+        if attrs.get("volume_kind") in ("snapshot", "delta"):
+            return True
+        return transfer_trust_matches(release, item)
     if release not in (*SENSITIVE_UPLOADS, *DEVICE_REVIEWS, *ANOMALOUS_UNTRUSTED):
         return True
     if not attrs.get("audit_issuer") or not attrs.get("trusted_device_fingerprint"):

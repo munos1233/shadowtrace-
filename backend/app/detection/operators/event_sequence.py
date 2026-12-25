@@ -26,6 +26,7 @@ from app.detection.sequences.releases import (
     SequenceRelease,
     eligible_rows,
     execution_policy,
+    transfer_trust_matches,
 )
 from app.detection.sequences.selection import select_evidence
 from app.detection.sequences.volume import metered, windows
@@ -226,15 +227,19 @@ def selected_sequences(observations, release, window_seconds=None):
     if release in TRANSFER_RULES:
         from app.detection.sequences.transfers import transfers
 
-        yield from transfers(metered(_dedupe_observations(observations)), release, window)
+        metered_rows = metered(_dedupe_observations(observations))
+        filtered_rows = [
+            r for r in metered_rows
+            if r.action != "egress" or transfer_trust_matches(release, r)
+        ]
+        yield from transfers(filtered_rows, release, window)
         return
-    rows = _dedupe_observations(
-        [o for o in observations if any(_matches_step(o, s) for s in steps)]
-    )
+    base_rows = _dedupe_observations(observations)
+    if steps[-1]["action"] == "egress":
+        base_rows = metered(base_rows)
+    rows = [o for o in base_rows if any(_matches_step(o, s) for s in steps)]
     if release in PRIVILEGE_RULES:
         rows = list(resolve_grants(rows))
-    if steps[-1]["action"] == "egress":
-        rows = metered(rows)
     # 无法跨越的空档切成独立分量。不同分量不争用触发名额。
     start = 0
     for end in range(1, len(rows) + 1):

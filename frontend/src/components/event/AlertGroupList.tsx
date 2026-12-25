@@ -12,6 +12,7 @@ import {
 import { NON_TRIGGERABLE_STATUSES } from "./constants";
 import SeverityTag from "./SeverityTag";
 import StatusBadge from "./StatusBadge";
+import { markBoardRefreshed } from "../RealtimeStatus";
 
 interface MemberProps {
   params: BoardParams;
@@ -162,7 +163,10 @@ export default function AlertGroupList({
     setFailed(false);
     listAlertGroups(category, query, signal)
       .then(({ data }) => {
-        if (!signal.aborted) setResult({ data, query });
+        if (!signal.aborted) {
+          setResult({ data, query });
+          markBoardRefreshed();
+        }
       })
       .catch(() => {
         if (!signal.aborted) {

@@ -224,6 +224,30 @@
         }
       }
     },
+    "/api/v1/events/telemetry-status": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Telemetry Status",
+        "description": "报告当前授权范围的遥测聚合进度，不触发读时补算。",
+        "operationId": "telemetry_status_api_v1_events_telemetry_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Telemetry Status Api V1 Events Telemetry Status Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/events": {
       "post": {
         "tags": [
@@ -3125,15 +3149,45 @@
         "summary": "Get Behavior Coverage",
         "description": "按授权设备汇总账号、业务、上传、对象链、模型和影子规则状态。",
         "operationId": "get_behavior_coverage_api_v1_incidents_behavior_coverage_get",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Device"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Get Behavior Coverage Api V1 Incidents Behavior Coverage Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }

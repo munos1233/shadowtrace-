@@ -886,8 +886,12 @@ def online_status(view: dict[str, Any], *, connected: bool) -> dict[str, Any]:
     if view.get("clock_untrusted"):
         reasons.append("clock_untrusted")
     for row in view.get("sources", []):
-        if isinstance(row, dict) and row.get("freshness") == "stale":
+        if not isinstance(row, dict):
+            continue
+        if row.get("freshness") == "stale":
             reasons.append(f"source_stale:{row.get('source')}")
+        if row.get("state") in {"degraded", "unavailable", "permission_denied"}:
+            reasons.append(f"source_{row.get('state')}:{row.get('source')}")
     rejected = view.get("uplink_rejected")
     if isinstance(rejected, dict):
         for channel in ("alert", "receipt", "gap"):

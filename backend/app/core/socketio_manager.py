@@ -32,12 +32,14 @@ from app.core.event_bus import SOCKET_MESSAGE_TYPES, sanitize_payload
 from app.core.redis_client import RedisClient
 from app.core.socketio_events import (
     GLOBAL_ROOM,
+    SCOPED_ROOM,
     SOCKETIO_NAMESPACE,
     SocketIOSessionRegistry,
     _event_room,
     disconnect_invalid_sessions,
     register_handlers,
 )
+from app.core.probe_access import event_is_in_scope, probe_access_policy, subscription_sources
 
 logger = logging.getLogger(__name__)
 
@@ -483,7 +485,9 @@ class SocketIOManager:
         targets = [
             (sid, session)
             for sid, session in self._sessions.items()
-            if event_room in session.rooms or GLOBAL_ROOM in session.rooms
+            if event_room in session.rooms
+            or GLOBAL_ROOM in session.rooms
+            or SCOPED_ROOM in session.rooms
         ]
         if not targets:
             return
@@ -494,12 +498,64 @@ class SocketIOManager:
             )
             return
 
-        recipients = [
-            sid
+        surviving = [
+            (sid, session)
             for sid, session in targets
             if self._sessions.get(sid) is session
-            and (event_room in session.rooms or GLOBAL_ROOM in session.rooms)
+            and (
+                event_room in session.rooms
+                or GLOBAL_ROOM in session.rooms
+                or SCOPED_ROOM in session.rooms
+            )
         ]
+        if not surviving:
+            return
+        needs_scope_filter = any(
+            event_room not in session.rooms
+            and GLOBAL_ROOM not in session.rooms
+            and SCOPED_ROOM in session.rooms
+            for _sid, session in surviving
+        )
+        recipients: list[str] = []
+        if needs_scope_filter:
+            try:
+                policy = probe_access_policy()
+            except (OSError, ValueError):
+                logger.warning("SocketIOManager scoped policy unavailable — broadcast dropped")
+                return
+            try:
+                sources = await subscription_sources({event_id})
+            except Exception:
+                logger.warning(
+                    "SocketIOManager scoped source lookup failed event_id=%s — broadcast dropped",
+                    event_id,
+                    exc_info=True,
+                )
+                return
+            try:
+                if probe_access_policy() is not policy:
+                    logger.warning(
+                        "SocketIOManager policy changed during scoped lookup — broadcast dropped"
+                    )
+                    return
+            except (OSError, ValueError):
+                return
+            source_ref = sources.get(event_id)
+            for sid, session in surviving:
+                if self._sessions.get(sid) is not session:
+                    continue
+                if event_room in session.rooms or GLOBAL_ROOM in session.rooms:
+                    recipients.append(sid)
+                elif (
+                    SCOPED_ROOM in session.rooms
+                    and policy is not None
+                    and event_is_in_scope(
+                        source_ref, policy, policy.grants_for(session.principal).read
+                    )
+                ):
+                    recipients.append(sid)
+        else:
+            recipients = [sid for sid, _session in surviving]
         if not recipients:
             return
         try:

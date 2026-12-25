@@ -2069,7 +2069,7 @@ class OhosProbeTCPServer:
                 logger.exception("探针网关遥测留存执行失败")
             if self.on_signature_sweep is not None:
                 try:
-                    async with asyncio.timeout(1.0):
+                    async with asyncio.timeout(8.0):
                         signature_cursor = await self.on_signature_sweep(signature_cursor)
                 except Exception:
                     logger.exception("异步补证恢复失败，下一轮重试")

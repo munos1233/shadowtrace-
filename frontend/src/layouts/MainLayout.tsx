@@ -71,7 +71,10 @@ export default function MainLayout() {
   }, [initGlobalListener, stopPolling]);
 
   useEffect(() => {
-    getAccess().then(({ data }) => setAccess(data.pages)).catch(() => setAccess(undefined));
+    getAccess().then(({ data }) => setAccess(data.pages)).catch(() => setAccess({
+      events: true, incidents: true, approvals: true, fleet: true, commands: true,
+      tools_audit: false, knowledge: false, governance: false, dashboard: false, ops: false,
+    }));
   }, []);
 
   useEffect(() => {
@@ -120,7 +123,10 @@ export default function MainLayout() {
         <Header className="shadowtrace-header"
           style={{
             background: "#fff",
-            padding: "0 16px",
+            height: "auto",
+            minHeight: 64,
+            lineHeight: 1.4,
+            padding: "10px 16px",
             borderBottom: "1px solid #f0f0f0",
             display: "flex",
             alignItems: "center",
@@ -132,7 +138,7 @@ export default function MainLayout() {
           }}
         >
           <span>ShadowTrace — 多 Agent 安全运营系统</span>
-          <Space size="middle">
+          <Space size="middle" wrap style={{ minWidth: 0 }}>
             <RealtimeStatus />
             {(!access || access.knowledge) && !scopedMenu && <GlobalSearchBox />}
             <Badge count={unreadCount} overflowCount={99} onClick={handleBellClick}>

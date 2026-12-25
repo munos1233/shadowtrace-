@@ -2,7 +2,7 @@ import { Alert, Space, Tag, Typography } from "antd";
 import type { EventDetailResponse } from "../../types/event";
 
 const labels: Record<string, string> = {
-  high: "高危", medium: "中危", low: "低危", critical: "严重", info: "信息",
+  high: "高危", medium: "中危", low: "低危", critical: "紧急", info: "信息",
   unknown: "未知", on: "开启", off: "关闭", risk_enabled: "风险开启", risk_disabled: "风险关闭",
   first_seen: "首次观察", changed: "设置变化", success: "阶段成功", failed: "阶段失败",
   canceled: "阶段取消", inconsistent: "证据冲突",

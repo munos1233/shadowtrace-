@@ -588,6 +588,43 @@ def _source_seen() -> Any:
     return func.coalesce(SourceObject.source_updated_at, SourceObject.ingested_at, SourceObject.created_at)
 
 
+def _telemetry_event_name() -> Any:
+    return func.coalesce(_source_field("source_event_name"), SourceObject.source_object_id)
+
+
+def _telemetry_event_type() -> Any:
+    raw_type = func.coalesce(_source_field("event_type"), "A9_SYS_LOG")
+    return case(
+        (raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="A9_SYS_LOG"
+    )
+
+
+def _telemetry_severity() -> Any:
+    raw_severity = func.lower(
+        func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low")
+    )
+    return case(
+        (raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low"
+    )
+
+
+def _telemetry_weight() -> Any:
+    n = _source_field("window_agg_count")
+    return case((n.op("~")("^[1-9][0-9]{0,9}$"), cast(n, BigInteger)), else_=1)
+
+
+def _unstamped_bucket(seen: Any) -> Any:
+    return cast(func.floor(extract("epoch", seen) / BUCKET_SECONDS), BigInteger)
+
+
+def _telemetry_is_param() -> Any:
+    return or_(
+        _source_field("source_event_name") == parameter_view.PARAMETER,
+        _source_field("agg_key").like("A5:PARAM:%"),
+        _source_field("action") == "parameter_change",
+    )
+
+
 def _source_scope(scope: Scope) -> list[Any]:
     if scope is None:
         return []
@@ -682,21 +719,80 @@ def _window_lateral(filters: BoardFilters):
     return detail.correlate(SourceObject).lateral()
 
 
-def _telemetry_select(table, conditions, first, last, occurrences):
+def _telemetry_select(
+    table, conditions, first, last, occurrences, *, include_unstamped: bool = False
+):
+    if not include_unstamped:
+        return select(
+            SourceObject.source_tenant_id.label("tenant_id"),
+            SourceObject.connector_id.label("device_id"),
+            SourceObject.source_product.label("source_product"),
+            SourceObject.board_event_type.label("event_type"),
+            SourceObject.board_event_name.label("event_name"),
+            SourceObject.board_chain_rule.label("chain_rule"),
+            SourceObject.board_ioc_rule.label("ioc_rule"),
+            SourceObject.board_bundle.label("bundle"),
+            SourceObject.board_process.label("process"),
+            SourceObject.board_pid.label("pid"),
+            SourceObject.board_uid.label("uid"),
+            SourceObject.board_probe_key.label("probe_key"),
+            SourceObject.board_bucket.label("bucket"),
+            func.coalesce(SourceObject.board_clock_segment, "").label("clock_segment"),
+            func.coalesce(SourceObject.board_rule_revision, "").label("rule_revision"),
+            func.coalesce(SourceObject.board_gap_reason, "").label("gap_reason"),
+            SourceObject.board_parameter_key.label("parameter_key"),
+            null().label("parameter_batch"),
+            null().label("parameter_sequence"),
+            null().label("parameter_transition"),
+            null().label("parameter_risk"),
+            null().label("command_role"),
+            null().label("command_generation"),
+            null().label("explicit_option"),
+            SourceObject.source_object_id.label("event_id"),
+            SourceObject.board_title.label("title"),
+            null().label("status"),
+            SourceObject.board_severity.label("severity"),
+            first.label("seen_at"),
+            last.label("last_at"),
+            occurrences.label("occurrence_count"),
+            SourceObject.board_seen_at.label("source_seen"),
+        ).select_from(table).where(*conditions)
+
+    is_param = _telemetry_is_param()
+    seen_for_bucket = func.coalesce(SourceObject.board_seen_at, _source_seen())
+    raw_bundle = _source_field("bundle_name")
+    raw_process = _source_field("process_name")
     return select(
         SourceObject.source_tenant_id.label("tenant_id"),
         SourceObject.connector_id.label("device_id"),
         SourceObject.source_product.label("source_product"),
-        SourceObject.board_event_type.label("event_type"),
-        SourceObject.board_event_name.label("event_name"),
-        SourceObject.board_chain_rule.label("chain_rule"),
-        SourceObject.board_ioc_rule.label("ioc_rule"),
-        SourceObject.board_bundle.label("bundle"),
-        SourceObject.board_process.label("process"),
-        SourceObject.board_pid.label("pid"),
-        SourceObject.board_uid.label("uid"),
-        SourceObject.board_probe_key.label("probe_key"),
-        SourceObject.board_bucket.label("bucket"),
+        func.coalesce(SourceObject.board_event_type, _telemetry_event_type()).label("event_type"),
+        func.coalesce(SourceObject.board_event_name, _telemetry_event_name()).label("event_name"),
+        func.coalesce(SourceObject.board_chain_rule, _source_field("chain_rule_id")).label(
+            "chain_rule"
+        ),
+        func.coalesce(SourceObject.board_ioc_rule, _source_field("ioc_rule_id")).label("ioc_rule"),
+        func.coalesce(SourceObject.board_bundle, case((is_param, None), else_=raw_bundle)).label(
+            "bundle"
+        ),
+        func.coalesce(SourceObject.board_process, case((is_param, None), else_=raw_process)).label(
+            "process"
+        ),
+        func.coalesce(
+            SourceObject.board_pid,
+            case(
+                (or_(is_param, raw_bundle.is_not(None), raw_process.is_not(None)), None),
+                else_=_source_field("pid"),
+            ),
+        ).label("pid"),
+        func.coalesce(
+            SourceObject.board_uid, case((is_param, None), else_=_source_field("uid"))
+        ).label("uid"),
+        func.coalesce(SourceObject.board_probe_key, _source_field("agg_key")).label("probe_key"),
+        func.coalesce(
+            SourceObject.board_bucket,
+            _unstamped_bucket(seen_for_bucket),
+        ).label("bucket"),
         func.coalesce(SourceObject.board_clock_segment, "").label("clock_segment"),
         func.coalesce(SourceObject.board_rule_revision, "").label("rule_revision"),
         func.coalesce(SourceObject.board_gap_reason, "").label("gap_reason"),
@@ -709,9 +805,15 @@ def _telemetry_select(table, conditions, first, last, occurrences):
         null().label("command_generation"),
         null().label("explicit_option"),
         SourceObject.source_object_id.label("event_id"),
-        SourceObject.board_title.label("title"),
+        func.coalesce(
+            SourceObject.board_title,
+            case(
+                (is_param, parameter_view.TITLE),
+                else_=func.coalesce(_source_field("title"), _telemetry_event_name()),
+            ),
+        ).label("title"),
         null().label("status"),
-        SourceObject.board_severity.label("severity"),
+        func.coalesce(SourceObject.board_severity, _telemetry_severity()).label("severity"),
         first.label("seen_at"),
         last.label("last_at"),
         occurrences.label("occurrence_count"),
@@ -725,19 +827,38 @@ def _telemetry_rows(
     *,
     bucket_ordinal: int | None = None,
     bucket_keys: list[tuple[str, str, int]] | None = None,
+    include_unstamped: bool = False,
 ) -> Any:
     """未提升的来源。状态筛选无法匹配遥测，因为它们没有案件状态。"""
+    seen = (
+        func.coalesce(SourceObject.board_seen_at, _source_seen())
+        if include_unstamped
+        else SourceObject.board_seen_at
+    )
     conditions = [
         *_source_scope(scope),
-        SourceObject.board_seen_at.is_not(None),
         ~exists(
             select(SourceEventLink.id).where(
                 SourceEventLink.source_record_id == SourceObject.source_record_id
             )
         ),
     ]
+    if not include_unstamped:
+        # 显式限定已落桶行以命中 partial index (ix_source_object_probe_bucket)，避免全表扫描。
+        conditions.append(SourceObject.board_seen_at.is_not(None))
     if bucket_ordinal is not None:
-        conditions.append(SourceObject.board_bucket == bucket_ordinal)
+        if include_unstamped:
+            conditions.append(
+                or_(
+                    SourceObject.board_bucket == bucket_ordinal,
+                    and_(
+                        SourceObject.board_bucket.is_(None),
+                        _unstamped_bucket(seen) == bucket_ordinal,
+                    ),
+                )
+            )
+        else:
+            conditions.append(SourceObject.board_bucket == bucket_ordinal)
     base_table: Any = SourceObject.__table__
     if bucket_keys is not None:
         if not bucket_keys:
@@ -752,7 +873,17 @@ def _telemetry_rows(
                         and_(
                             SourceObject.source_tenant_id == t_id,
                             SourceObject.connector_id == d_id,
-                            SourceObject.board_bucket.in_(sorted(set(bkts))),
+                            (
+                                or_(
+                                    SourceObject.board_bucket.in_(sorted(set(bkts))),
+                                    and_(
+                                        SourceObject.board_bucket.is_(None),
+                                        _unstamped_bucket(seen).in_(sorted(set(bkts))),
+                                    ),
+                                )
+                                if include_unstamped
+                                else SourceObject.board_bucket.in_(sorted(set(bkts)))
+                            ),
                         )
                         for (t_id, d_id), bkts in sorted(grouped_bkts.items())
                     ]
@@ -761,15 +892,32 @@ def _telemetry_rows(
     if filters.status is not None:
         conditions.append(false())
     if filters.severity is not None:
-        conditions.append(SourceObject.board_severity == filters.severity.value)
+        conditions.append(
+            (
+                func.coalesce(SourceObject.board_severity, _telemetry_severity())
+                if include_unstamped
+                else SourceObject.board_severity
+            )
+            == filters.severity.value
+        )
     if filters.event_type is not None:
-        conditions.append(SourceObject.board_event_type == filters.event_type.value)
-    seen = SourceObject.board_seen_at
-    end = SourceObject.board_last_at
-    occurrences = func.coalesce(SourceObject.board_weight, 1)
+        conditions.append(
+            (
+                func.coalesce(SourceObject.board_event_type, _telemetry_event_type())
+                if include_unstamped
+                else SourceObject.board_event_type
+            )
+            == filters.event_type.value
+        )
+    end = func.coalesce(SourceObject.board_last_at, seen)
+    occurrences = (
+        func.coalesce(SourceObject.board_weight, _telemetry_weight())
+        if include_unstamped
+        else func.coalesce(SourceObject.board_weight, 1)
+    )
     if filters.start_time is None and filters.end_time is None:
         return _telemetry_select(
-            base_table, conditions, seen, end, occurrences
+            base_table, conditions, seen, end, occurrences, include_unstamped=include_unstamped
         ).subquery()
 
     valid = SourceObject.board_window_valid.is_(True)
@@ -789,6 +937,7 @@ def _telemetry_rows(
         seen,
         end,
         occurrences,
+        include_unstamped=include_unstamped,
     )
     expanded_rows = _telemetry_select(
         base_table.join(window, true()),
@@ -796,6 +945,7 @@ def _telemetry_rows(
         func.coalesce(window.c.first_at, seen),
         func.coalesce(window.c.last_at, seen),
         func.coalesce(window.c.total, occurrences),
+        include_unstamped=include_unstamped,
     )
     return union_all(contained_rows, expanded_rows).subquery()
 
@@ -929,15 +1079,18 @@ def _bucket_base_conditions(
     return conditions
 
 
-async def _telemetry_live_buckets(
+async def _telemetry_live_buckets_chunk(
     db: AsyncSession,
     scope: Scope,
     filters: GroupFilters,
     bucket_keys: list[tuple[str, str, int]],
+    *,
+    cursor: tuple[datetime, str] | None = None,
+    limit: int | None = None,
 ) -> list[AlertGroup]:
     if not bucket_keys:
         return []
-    c = _telemetry_rows(scope, filters, bucket_keys=bucket_keys).c
+    c = _telemetry_rows(scope, filters, bucket_keys=bucket_keys, include_unstamped=False).c
     rank = case(_SEVERITY_RANK, value=c.severity, else_=0)
     key_cols = telemetry_key_columns(c)
     grouped = (
@@ -951,9 +1104,140 @@ async def _telemetry_live_buckets(
             telemetry_digest_expr(c).label("group_digest"),
         )
         .group_by(*key_cols)
+        .subquery()
     )
-    rows = (await db.execute(grouped)).all()
+    g = grouped.c
+    stmt = select(grouped)
+    if cursor is not None:
+        cur_last, cur_digest = cursor
+        stmt = stmt.where(
+            and_(
+                g.last_seen <= cur_last,
+                or_(
+                    g.last_seen < cur_last,
+                    and_(g.last_seen == cur_last, g.group_digest > cur_digest),
+                ),
+            )
+        )
+    stmt = stmt.order_by(g.last_seen.desc(), g.group_digest.asc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = (await db.execute(stmt)).all()
     return [_row_to_telemetry_group(r, digest=r.group_digest) for r in rows]
+
+
+async def _telemetry_live_buckets(
+    db: AsyncSession,
+    scope: Scope,
+    filters: GroupFilters,
+    bucket_keys: list[tuple[str, str, int]],
+) -> list[AlertGroup]:
+    return await _telemetry_live_buckets_chunk(db, scope, filters, bucket_keys)
+
+
+async def _count_live_telemetry_buckets(
+    db: AsyncSession,
+    scope: Scope,
+    filters: GroupFilters,
+    bucket_keys: list[tuple[str, str, int]],
+) -> int:
+    if not bucket_keys:
+        return 0
+    src = _telemetry_rows(scope, filters, bucket_keys=bucket_keys, include_unstamped=False)
+    c = src.c
+    key_cols = telemetry_key_columns(c)
+    grouped = select(literal(1)).select_from(src).group_by(*key_cols).subquery()
+    return int(await db.scalar(select(func.count()).select_from(grouped)) or 0)
+
+
+async def _telemetry_live_buckets_paged(
+    db: AsyncSession,
+    scope: Scope,
+    filters: GroupFilters,
+    live_buckets: set[tuple[str, str, int]],
+    *,
+    clean_items: list[AlertGroup],
+    fetch_limit: int,
+    cursor: tuple[datetime, str] | None,
+) -> list[AlertGroup]:
+    if not live_buckets:
+        return []
+    if len(live_buckets) <= 4:
+        return await _telemetry_live_buckets_chunk(
+            db, scope, filters, sorted(live_buckets), cursor=cursor, limit=fetch_limit
+        )
+    by_ordinal: dict[int, list[tuple[str, str, int]]] = {}
+    cursor_bucket = (
+        int(cursor[0].timestamp()) // BUCKET_SECONDS if cursor is not None else None
+    )
+    for key in sorted(live_buckets):
+        # 游标只取 last_seen <= cur_last 的组；board_seen_at >= bucket * BUCKET_SECONDS > cur_last 的桶不可能命中。
+        if cursor_bucket is not None and key[2] > cursor_bucket:
+            continue
+        by_ordinal.setdefault(key[2], []).append(key)
+    ordinals = sorted(by_ordinal, reverse=True)
+    if not ordinals:
+        return []
+
+    collected_live: list[AlertGroup] = []
+    idx = 0
+    chunk_size = 2
+    while idx < len(ordinals):
+        chunk_ordinals = ordinals[idx : idx + chunk_size]
+        idx += len(chunk_ordinals)
+        chunk_keys = [k for bkt in chunk_ordinals for k in by_ordinal[bkt]]
+        chunk_items = await _telemetry_live_buckets_chunk(
+            db, scope, filters, chunk_keys, cursor=cursor, limit=fetch_limit
+        )
+        if chunk_items:
+            collected_live.extend(chunk_items)
+            collected_live.sort(key=_group_sort_key)
+            collected_live = collected_live[:fetch_limit]
+        merged = sorted([*clean_items, *collected_live], key=_group_sort_key)
+        if len(merged) >= fetch_limit and idx < len(ordinals):
+            cutoff_last = merged[fetch_limit - 1].last_seen
+            cutoff_bucket = int(cutoff_last.timestamp()) // BUCKET_SECONDS
+            min_done_bucket = chunk_ordinals[-1]
+            # 若仍有剩余桶的序号 >= cutoff_bucket，则仍可能含有更新的组，继续按块读取。
+            if ordinals[idx] >= cutoff_bucket:
+                chunk_size = min(chunk_size * 2, 16)
+                continue
+            # 剩余桶序号均严格小于 cutoff_bucket，仅用索引探查可能跨边界 (board_last_at >= cutoff_last) 的脏桶。
+            remaining_map = {
+                k: k
+                for bkt in ordinals[idx:]
+                for k in by_ordinal[bkt]
+            }
+            straddle_stmt = (
+                select(
+                    SourceObject.source_tenant_id,
+                    SourceObject.connector_id,
+                    SourceObject.board_bucket,
+                )
+                .where(
+                    *_source_scope(scope),
+                    SourceObject.board_seen_at.is_not(None),
+                    SourceObject.board_bucket < min_done_bucket,
+                    SourceObject.board_last_at >= cutoff_last,
+                )
+                .distinct()
+            )
+            straddlers = [
+                (str(r[0]), str(r[1]), int(r[2]))
+                for r in (await db.execute(straddle_stmt)).all()
+                if (str(r[0]), str(r[1]), int(r[2])) in remaining_map
+            ]
+            if straddlers:
+                extra_items = await _telemetry_live_buckets_chunk(
+                    db, scope, filters, sorted(straddlers), cursor=cursor, limit=fetch_limit
+                )
+                if extra_items:
+                    collected_live.extend(extra_items)
+                    collected_live.sort(key=_group_sort_key)
+                    collected_live = collected_live[:fetch_limit]
+            break
+        chunk_size = min(chunk_size * 2, 16)
+    return collected_live
 
 
 async def _find_live_telemetry_buckets(
@@ -1094,9 +1378,12 @@ async def _query_clean_telemetry_buckets(
     if cursor is not None:
         cur_last, cur_digest = cursor
         base.append(
-            or_(
-                b.last_seen < cur_last,
-                and_(b.last_seen == cur_last, b.group_digest > cur_digest),
+            and_(
+                b.last_seen <= cur_last,
+                or_(
+                    b.last_seen < cur_last,
+                    and_(b.last_seen == cur_last, b.group_digest > cur_digest),
+                ),
             )
         )
     cols = [
@@ -1163,9 +1450,12 @@ async def _query_clean_telemetry_buckets(
             if cursor is not None:
                 cur_last, cur_digest = cursor
                 inner_conds.append(
-                    or_(
-                        b.last_seen < cur_last,
-                        and_(b.last_seen == cur_last, b.group_digest > cur_digest),
+                    and_(
+                        b.last_seen <= cur_last,
+                        or_(
+                            b.last_seen < cur_last,
+                            and_(b.last_seen == cur_last, b.group_digest > cur_digest),
+                        ),
                     )
                 )
             sub = (
@@ -1239,7 +1529,7 @@ async def list_telemetry_groups_live(
             has_more=False,
             items=[],
         )
-    c = _telemetry_rows(scope, filters).c
+    c = _telemetry_rows(scope, filters, include_unstamped=True).c
     rank = case(_SEVERITY_RANK, value=c.severity, else_=0)
     key_cols = telemetry_key_columns(c)
     grouped = (
@@ -1260,9 +1550,12 @@ async def list_telemetry_groups_live(
     if filters.cursor is not None:
         cur_last, cur_digest = decode_group_cursor(filters.cursor)
         stmt = stmt.where(
-            or_(
-                g.last_seen < cur_last,
-                and_(g.last_seen == cur_last, g.group_digest > cur_digest),
+            and_(
+                g.last_seen <= cur_last,
+                or_(
+                    g.last_seen < cur_last,
+                    and_(g.last_seen == cur_last, g.group_digest > cur_digest),
+                ),
             )
         )
         rows = list((await db.execute(stmt.limit(filters.page_size + 1))).all())
@@ -1327,16 +1620,15 @@ async def _list_telemetry_groups_incremental(
         fetch_limit=fetch_limit,
         cursor=cursor,
     )
-    live_items = await _telemetry_live_buckets(db, scope, filters, sorted(live_buckets))
-    live_filtered = live_items
-    if cursor is not None:
-        cur_last, cur_digest = cursor
-        live_filtered = [
-            item
-            for item in live_items
-            if (item.last_seen < cur_last)
-            or (item.last_seen == cur_last and item.group_id.rsplit(".", 1)[-1] > cur_digest)
-        ]
+    live_filtered = await _telemetry_live_buckets_paged(
+        db,
+        scope,
+        filters,
+        live_buckets,
+        clean_items=clean_items,
+        fetch_limit=fetch_limit,
+        cursor=cursor,
+    )
 
     merged = sorted([*clean_items, *live_filtered], key=_group_sort_key)
     page_items = merged[offset : offset + filters.page_size]
@@ -1363,7 +1655,10 @@ async def _list_telemetry_groups_incremental(
                 start_aligned=start_aligned,
                 end_bucket=end_bucket,
             )
-            total = clean_count + len(live_items)
+            live_count = await _count_live_telemetry_buckets(
+                db, scope, filters, sorted(live_buckets)
+            )
+            total = clean_count + live_count
     elif cursor is None and offset == 0 and not has_more:
         total = len(page_items)
 
@@ -1399,8 +1694,10 @@ async def count_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) ->
             start_aligned=start_aligned,
             end_bucket=end_bucket,
         )
-        live_items = await _telemetry_live_buckets(db, scope, filters, sorted(live_buckets))
-        return clean_count + len(live_items)
+        live_count = await _count_live_telemetry_buckets(
+            db, scope, filters, sorted(live_buckets)
+        )
+        return clean_count + live_count
     c = _filtered(scope, filters, "alerts").c
     grouped = select(*_keys(c)).group_by(*_keys(c)).subquery()
     return int(await db.scalar(select(func.count()).select_from(grouped)) or 0)
@@ -1486,8 +1783,11 @@ async def list_members(
             return GroupMemberPage(
                 page=filters.page, page_size=filters.page_size, total=0, items=[]
             )
-        # 成员钻取直接走 (tenant, device, board_bucket) 索引，不触发任何读时写库。
-        c = _telemetry_rows(scope, filters, bucket_ordinal=bucket_int).c
+        # 成员钻取直接走 (tenant, device, board_bucket) 索引；仅当存在待补列行时回退兼容。
+        has_unstamped = await _has_unstamped_sources(db, scope)
+        c = _telemetry_rows(
+            scope, filters, bucket_ordinal=bucket_int, include_unstamped=has_unstamped
+        ).c
         digest_predicate = telemetry_digest_expr(c) == digest
     else:
         c = _filtered(scope, filters, "alerts", start).c
@@ -1530,16 +1830,19 @@ def _raw_cursor_predicate(cursor: tuple[datetime, str, str, datetime | None] | N
     if cursor is None:
         return None
     cur_last, cur_oid, cur_rid, _snap = cursor
-    return or_(
-        SourceObject.board_last_at < cur_last,
-        and_(
-            SourceObject.board_last_at == cur_last,
-            SourceObject.source_object_id > cur_oid,
-        ),
-        and_(
-            SourceObject.board_last_at == cur_last,
-            SourceObject.source_object_id == cur_oid,
-            SourceObject.source_record_id > cur_rid,
+    return and_(
+        SourceObject.board_last_at <= cur_last,
+        or_(
+            SourceObject.board_last_at < cur_last,
+            and_(
+                SourceObject.board_last_at == cur_last,
+                SourceObject.source_object_id > cur_oid,
+            ),
+            and_(
+                SourceObject.board_last_at == cur_last,
+                SourceObject.source_object_id == cur_oid,
+                SourceObject.source_record_id > cur_rid,
+            ),
         ),
     )
 

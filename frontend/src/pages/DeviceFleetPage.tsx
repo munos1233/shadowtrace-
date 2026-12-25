@@ -3,6 +3,7 @@ import BehaviorCoveragePanel from "../components/fleet/BehaviorCoveragePanel";
 /** F1: live device fleet view — sessions, capabilities, inventory / net / coverage. */
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { markBoardRefreshed } from "../components/RealtimeStatus";
 import { Alert, Button, Card, Space, Spin, Table, Tag, Typography } from "antd";
 import { ReloadOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
@@ -62,6 +63,7 @@ function useFleetSnapshot<T>(load: (signal: AbortSignal) => Promise<T>, revision
         if (signal.aborted) return;
         setSnapshot({ data, updatedAt: Date.now() });
         setError(undefined);
+        markBoardRefreshed();
       } catch (err) {
         if (!signal.aborted) {
           if (err instanceof ApiError && [401, 403, 404].includes(err.status ?? 0)) setSnapshot(undefined);
@@ -123,7 +125,12 @@ function DevicePanel<T>({ title, deviceId, revision, load, children, refreshMs, 
   const fetchPanel = useCallback((signal: AbortSignal) => load(deviceId, signal), [deviceId, load]);
   const { snapshot, loading, error, retry } = useFleetSnapshot(fetchPanel, revision, refreshMs);
   return (
-    <Card size="small" title={title} extra={refreshMs && `${title === "采集覆盖" ? "覆盖心跳 · " : ""}每 ${refreshMs / 1000} 秒刷新`}>
+    <Card
+      size="small"
+      title={title}
+      style={{ minWidth: 0, maxWidth: "100%", overflow: "hidden" }}
+      extra={refreshMs && `${title === "采集覆盖" ? "覆盖心跳 · " : ""}每 ${refreshMs / 1000} 秒刷新`}
+    >
       {loading && !error && <Spin size="small" aria-label={`正在加载${title}`} />}
       {error && <LoadFailure title={title} error={error} updatedAt={snapshot?.updatedAt} loading={loading} retry={retry} />}
       {snapshot && !(error && hideOnError) && children(snapshot.data)}
@@ -292,6 +299,7 @@ function InventoryPanel({ inventory }: { inventory: InventoryDetail }) {
           rowKey="instanceKey"
           columns={inventoryColumns}
           dataSource={inventoryRows}
+          scroll={{ x: "max-content" }}
           pagination={{ pageSize: 20, showSizeChanger: false }}
         />
       ) : <Typography.Text type="secondary">未上报完整清单</Typography.Text>}
@@ -328,28 +336,30 @@ function DeviceDetails({ deviceId, revision, archived, command }: {
   deviceId: string; revision: number; archived?: boolean; command?: ConnectorItem["last_command_status"];
 }) {
   return (
-    <Space direction="vertical" style={{ width: "100%" }}>
-      {!archived && command && command !== "none" && (
-        <DevicePanel title="历史命令核对" deviceId={deviceId} revision={revision} hideOnError
-          load={getCommandHistory} refreshMs={COVERAGE_REFRESH_MS}>
-          {(data) => <CommandHistoryPanel data={data} />}
+    <div style={{ width: "100%", maxWidth: "100%", overflowX: "auto", minWidth: 0 }}>
+      <Space direction="vertical" style={{ width: "100%", minWidth: 0, display: "flex" }}>
+        {!archived && command && command !== "none" && (
+          <DevicePanel title="历史命令核对" deviceId={deviceId} revision={revision} hideOnError
+            load={getCommandHistory} refreshMs={COVERAGE_REFRESH_MS}>
+            {(data) => <CommandHistoryPanel data={data} />}
+          </DevicePanel>
+        )}
+        {archived ? <Alert type="info" message="没有实时会话，下方仅显示留存的历史数据" /> : <DevicePanel title="采集覆盖" deviceId={deviceId} revision={revision} load={getCollectionCoverage} refreshMs={COVERAGE_REFRESH_MS}>
+          {(coverage) => <CollectionCoveragePanel view={coverage} />}
+        </DevicePanel>}
+        <DevicePanel title="采集缺口明细" deviceId={deviceId} revision={revision} load={getCollectorGaps} refreshMs={COVERAGE_REFRESH_MS}>
+          {(gaps) => <CollectorGapPanel view={gaps} />}
         </DevicePanel>
-      )}
-      {archived ? <Alert type="info" message="没有实时会话，下方仅显示留存的历史数据" /> : <DevicePanel title="采集覆盖" deviceId={deviceId} revision={revision} load={getCollectionCoverage} refreshMs={COVERAGE_REFRESH_MS}>
-        {(coverage) => <CollectionCoveragePanel view={coverage} />}
-      </DevicePanel>}
-      <DevicePanel title="采集缺口明细" deviceId={deviceId} revision={revision} load={getCollectorGaps} refreshMs={COVERAGE_REFRESH_MS}>
-        {(gaps) => <CollectorGapPanel view={gaps} />}
-      </DevicePanel>
-      <DevicePanel title="软件清单" deviceId={deviceId} revision={revision} load={getInventory} refreshMs={120_000}>
-        {(inventory) => <InventoryPanel inventory={inventory} />}
-      </DevicePanel>
-      <DevicePanel title="网络环境" deviceId={deviceId} revision={revision} load={getNetSnapshot} refreshMs={60_000}>
-        {(net) => <NetworkPanel net={net} />}
-      </DevicePanel>
-      <AuditSourcePanel deviceId={deviceId} />
-      <BehaviorCoveragePanel key={revision} deviceId={deviceId} />
-    </Space>
+        <DevicePanel title="软件清单" deviceId={deviceId} revision={revision} load={getInventory} refreshMs={120_000}>
+          {(inventory) => <InventoryPanel inventory={inventory} />}
+        </DevicePanel>
+        <DevicePanel title="网络环境" deviceId={deviceId} revision={revision} load={getNetSnapshot} refreshMs={60_000}>
+          {(net) => <NetworkPanel net={net} />}
+        </DevicePanel>
+        <AuditSourcePanel deviceId={deviceId} />
+        <BehaviorCoveragePanel key={revision} deviceId={deviceId} />
+      </Space>
+    </div>
   );
 }
 
@@ -428,7 +438,7 @@ export default function DeviceFleetPage() {
 
   const columns: ColumnsType<ConnectorItem> = [
     {
-      title: "设备 / 连接器", key: "id",
+      title: "设备 / 连接器", key: "id", width: "24%",
       render: (_, device) => (
         <Space direction="vertical" size={2}>
           <Typography.Text strong>{device.connector_id}</Typography.Text>
@@ -438,17 +448,18 @@ export default function DeviceFleetPage() {
         </Space>
       ),
     },
-    { title: "状态与原因", key: "status", render: (_, device) => <DeviceHealth device={device} /> },
+    { title: "状态与原因", key: "status", width: "28%", render: (_, device) => <DeviceHealth device={device} /> },
     {
-      title: "最近通信", dataIndex: "last_sync_at", key: "lastSync",
+      title: "最近通信", dataIndex: "last_sync_at", key: "lastSync", width: "15%",
       render: (value?: string | null) => value && Number.isFinite(Date.parse(value))
         ? new Date(value).toLocaleString() : "未上报",
     },
-    { title: "来源", dataIndex: "source_product", key: "product" },
+    { title: "来源", dataIndex: "source_product", key: "product", width: "11%" },
     {
       title: "能力",
       dataIndex: "capabilities",
       key: "caps",
+      width: "22%",
       render: (caps: Record<string, string>) => (
         <Space size={[4, 4]} wrap>
           {Object.entries(caps ?? {}).map(([key, value]) => (
@@ -490,6 +501,7 @@ export default function DeviceFleetPage() {
             columns={columns}
             dataSource={snapshot.data}
             pagination={false}
+            tableLayout="fixed"
             scroll={{ x: 960 }}
             expandable={{
               rowExpandable: (record) => record.source_product === "ohos_probe" && record.status !== "never_connected",

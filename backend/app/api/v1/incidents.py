@@ -16,7 +16,7 @@ from sqlalchemy.orm import defer
 
 from app.api.v1.deps import _get_session_factory
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
-from app.core.probe_access import probe_access_policy
+from app.core.probe_access import PROBE_PRODUCTS, probe_access_policy
 from app.db import models as orm
 from app.services import (
     cross_context,
@@ -46,25 +46,35 @@ async def _attach_file_event_ids(db, tenant_id: str, rows, views):
             ids = [str(source_id) for source_id in (row.source_object_ids or []) if source_id]
         sources_by_case[row.activity_id] = ids
         source_ids.update(ids)
-    linked: dict[str, list[str]] = defaultdict(list)
-    if source_ids:
+    devices = {row.device_id for row in rows if row.device_id}
+    linked: dict[tuple[str, str], list[str]] = defaultdict(list)
+    if source_ids and devices:
         found = (
             await db.execute(
                 select(orm.SecurityEvent.event_id, orm.SecurityEvent.creation_source_ref).where(
                     orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext == tenant_id,
+                    orm.SecurityEvent.creation_source_ref["connector_id"].astext.in_(sorted(devices)),
                     orm.SecurityEvent.creation_source_ref["source_object_id"].astext.in_(sorted(source_ids)),
+                    or_(
+                        orm.SecurityEvent.creation_source_ref["source_product"].astext.in_(
+                            PROBE_PRODUCTS
+                        ),
+                        orm.SecurityEvent.creation_source_ref["source_product"].astext.is_(None),
+                    ),
                 )
             )
         ).all()
         for event_id, ref in found:
             source_id = str((ref or {}).get("source_object_id") or "")
-            if source_id and event_id not in linked[source_id]:
-                linked[source_id].append(event_id)
+            device_id = str((ref or {}).get("connector_id") or "")
+            key = (device_id, source_id)
+            if source_id and device_id and event_id not in linked[key]:
+                linked[key].append(event_id)
     for row, view in zip(rows, views, strict=True):
         event_ids: list[str] = []
         seen: set[str] = set()
         for source_id in sources_by_case.get(row.activity_id, []):
-            for event_id in linked.get(source_id, []):
+            for event_id in linked.get((row.device_id, source_id), []):
                 if event_id not in seen:
                     seen.add(event_id)
                     event_ids.append(event_id)
@@ -215,30 +225,67 @@ def _alert_score(item):
 
 
 async def _alert_payloads_in_session(session: AsyncSession, alert_rows):
-    from app.services.investigation_group import stages_for_many
-    from app.services.readonly_review import review_view
+    from app.services.investigation_group import group_object_keys_for_many, stages_for_many
+    from app.services.readonly_review import PURPOSE, review_view
 
     if not alert_rows:
         return []
     event_ids = [item.event_id for item, _task in alert_rows]
     stages_map = await stages_for_many(session, event_ids)
-    latest_reviews: dict[str, orm.ProbeReadonlyReview] = {}
-    review_rows = await session.scalars(
-        select(orm.ProbeReadonlyReview)
-        .where(orm.ProbeReadonlyReview.event_id.in_(event_ids))
-        .distinct(orm.ProbeReadonlyReview.event_id)
-        .order_by(
-            orm.ProbeReadonlyReview.event_id,
-            orm.ProbeReadonlyReview.version.desc(),
+    group_keys = await group_object_keys_for_many(session, event_ids)
+    member_ids_by_event: dict[str, set[str]] = {}
+    all_member_ids: set[str] = set(event_ids)
+    for eid in event_ids:
+        members = {str(s["event_id"]) for s in stages_map.get(eid, []) if s.get("event_id")}
+        members.add(eid)
+        member_ids_by_event[eid] = members
+        all_member_ids.update(members)
+    unique_group_keys = sorted(set(group_keys.values()))
+    review_cond = orm.ProbeReadonlyReview.event_id.in_(sorted(all_member_ids))
+    if unique_group_keys:
+        review_cond = or_(
+            review_cond,
+            orm.ProbeReadonlyReview.object_key.in_(unique_group_keys),
+        )
+    review_rows = list(
+        await session.scalars(
+            select(orm.ProbeReadonlyReview).where(
+                orm.ProbeReadonlyReview.purpose == PURPOSE,
+                review_cond,
+            )
         )
     )
+    reviews_by_event: dict[str, list[orm.ProbeReadonlyReview]] = {}
+    reviews_by_group_key: dict[str, list[orm.ProbeReadonlyReview]] = {}
     for review in review_rows:
-        latest_reviews[review.event_id] = review
+        reviews_by_event.setdefault(review.event_id, []).append(review)
+        reviews_by_group_key.setdefault(review.object_key, []).append(review)
+
+    def _pick_review(eid: str) -> orm.ProbeReadonlyReview | None:
+        gkey = group_keys.get(eid)
+        candidates: dict[str, orm.ProbeReadonlyReview] = {}
+        for mid in member_ids_by_event.get(eid, {eid}):
+            for rev in reviews_by_event.get(mid, ()):
+                candidates[rev.review_id] = rev
+        if gkey:
+            for rev in reviews_by_group_key.get(gkey, ()):
+                candidates[rev.review_id] = rev
+        if not candidates:
+            return None
+        return max(
+            candidates.values(),
+            key=lambda rev: (
+                rev.status != "superseded",
+                bool(gkey and rev.object_key == gkey) if gkey else True,
+                int(rev.version or 0),
+                rev.updated_at or rev.created_at or datetime.min.replace(tzinfo=UTC),
+            ),
+        )
 
     payloads = []
     for item, task in alert_rows:
         stages = stages_map.get(item.event_id, [])
-        review = latest_reviews.get(item.event_id)
+        review = _pick_review(item.event_id)
         payloads.append(
             dict(
                 incident_id=item.incident_id,
@@ -848,7 +895,7 @@ async def list_file_activity(
     frozen = snapshot or datetime.now(UTC)
     query = select(orm.ProbeFileActivityCase).where(
         orm.ProbeFileActivityCase.source_tenant_id == principal.tenant_id,
-        orm.ProbeFileActivityCase.updated_at <= frozen,
+        orm.ProbeFileActivityCase.created_at <= frozen,
     )
     if devices is not None:
         query = query.where(orm.ProbeFileActivityCase.device_id.in_(devices))
@@ -867,17 +914,27 @@ async def list_file_activity(
     if until:
         query = query.where(orm.ProbeFileActivityCase.first_seen <= until)
     async with session_factory() as db:
-        total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
-        rows = (
+        ordered_ids = list(
             await db.scalars(
-                query.order_by(
+                query.with_only_columns(orm.ProbeFileActivityCase.activity_id).order_by(
                     orm.ProbeFileActivityCase.last_seen.desc(),
                     orm.ProbeFileActivityCase.activity_id,
                 )
-                .offset((page - 1) * page_size)
-                .limit(page_size)
             )
-        ).all()
+        )
+        total = len(ordered_ids)
+        page_ids = ordered_ids[(page - 1) * page_size : page * page_size]
+        found = {
+            row.activity_id: row
+            for row in (
+                await db.scalars(
+                    select(orm.ProbeFileActivityCase).where(
+                        orm.ProbeFileActivityCase.activity_id.in_(page_ids)
+                    )
+                )
+            ).all()
+        } if page_ids else {}
+        rows = [found[item] for item in page_ids if item in found]
         grouped = (
             await db.execute(
                 query.with_only_columns(
@@ -1001,20 +1058,21 @@ async def get_file_activity_evidence(
     scope = _scope(principal)
     devices = scope[1] if scope else None
     async with session_factory() as db:
-        query = select(orm.ProbeFileActivityCase).where(
-            orm.ProbeFileActivityCase.activity_id == activity_id,
-            orm.ProbeFileActivityCase.source_tenant_id == principal.tenant_id,
-        )
-        if devices is not None:
-            query = query.where(orm.ProbeFileActivityCase.device_id.in_(devices))
-        row = await db.scalar(query)
-        if row is None:
-            raise HTTPException(404, "文件活动案件不存在")
-        if publication_version is not None and publication_version != row.publication_version:
-            raise HTTPException(409, "文件活动证据版本已变化")
-        payload = await file_activity_case.evidence_page(
-            db, row, kind, page=page, page_size=page_size
-        )
+        async with db.begin():
+            query = select(orm.ProbeFileActivityCase).where(
+                orm.ProbeFileActivityCase.activity_id == activity_id,
+                orm.ProbeFileActivityCase.source_tenant_id == principal.tenant_id,
+            )
+            if devices is not None:
+                query = query.where(orm.ProbeFileActivityCase.device_id.in_(devices))
+            row = await db.scalar(query)
+            if row is None:
+                raise HTTPException(404, "文件活动案件不存在")
+            if publication_version is not None and publication_version != row.publication_version:
+                raise HTTPException(409, "文件活动证据版本已变化")
+            payload = await file_activity_case.evidence_page(
+                db, row, kind, page=page, page_size=page_size
+            )
     _check_scope(principal, scope)
     return payload
 
