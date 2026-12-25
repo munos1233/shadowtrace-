@@ -12,16 +12,27 @@ from typing import Any
 from sqlalchemy import delete, func, literal, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from app.db import models as orm
-from app.detection.operators.event_sequence import find_ordered_sequence_matches, sequence_subject
+from app.detection.operators.event_sequence import (
+    selected_sequences,
+    sequence_subject,
+    trigger_refs,
+)
 from app.detection.sequences.evidence import current_evidence as _current_evidence
+from app.detection.sequences.privileges import FIELDS, proof
 from app.detection.sequences.releases import (
-    SEQUENCES,
+    ALL_SEQUENCES as SEQUENCES,
+)
+from app.detection.sequences.releases import (
+    BULK_MINIMUM,
+    TRANSFER_RULES,
     SequenceRelease,
-    eligible_step,
+    eligible_rows,
     execution_policy,
 )
+from app.detection.sequences.volume import windows
 from app.ingestion.audit_sources import AUDIT_PRODUCTS
 from app.models.detection_rule import (
     CandidateDetectionProvenance,
@@ -32,9 +43,10 @@ from app.models.detection_rule import (
     RuleOperatorKind,
 )
 from app.models.feature_snapshot import FEATURE_CONTRACT_VERSION
-from app.services import case_risk
+from app.services import case_risk, incident_work
 from app.services import cross_context as context
 from app.services import incident_publication as publication
+from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.detection_rule_resolver import build_candidate_detection
 
@@ -92,7 +104,12 @@ def _current_observations(rows: list[Any]) -> list[Any]:
 
 def _active_audit() -> Any:
     row = orm.BehaviorObservation
-    return select(row).where(row.source_product.in_(AUDIT_PRODUCTS), context.active(row))
+    return select(row).where(
+        row.source_product.in_(AUDIT_PRODUCTS),
+        row.normalized_attributes["audit_issuer"].astext.is_(None)
+        | (row.observed_at <= func.now()),
+        context.active(row),
+    )
 
 
 async def _validate_audit(session: AsyncSession, observations: list[Any]) -> None:
@@ -116,6 +133,7 @@ async def assemble_cross_domain(
                     row_to_behavior_observation(row)
                     for row in await session.scalars(_active_audit())
                 ]
+                await interpret(session, observations)
                 accounts = await _baselines(session, observations)
                 matches = _matches(observations)
                 plan = await _candidates(session, matches)
@@ -413,9 +431,11 @@ def _matches(observations: list[Any]) -> list[dict[str, Any]]:
     for raw in observations:
         observation = _current_evidence(raw)
         subject = _subject(observation)
-        if subject is None:
-            continue
         attrs = observation.normalized_attributes
+        if subject is None:
+            subject = _exception_subject(observation)
+            if subject is None:
+                continue
         # 不混合历史匿名输入与受信审计。受信业务步骤还必须指向同一授权设备。
         partition = sequence_subject(observation)[2:]
         if attrs.get("audit_issuer") and not partition[-1]:
@@ -423,14 +443,10 @@ def _matches(observations: list[Any]) -> list[dict[str, Any]]:
         grouped.setdefault((*subject, partition), []).append(observation)
     found = []
     for (tenant, account, session, partition), rows, episode in _episodes(grouped):
+        first_index = len(found)
         for release in _RELEASES:
-            eligible = [item for item in rows if eligible_step(release, item)]
-            for matched in find_ordered_sequence_matches(
-                eligible,
-                [dict(step) for step in release.sequence_steps],
-                max_step_gap_seconds=release.max_step_gap_seconds,
-                max_window_seconds=release.max_window_seconds,
-            ):
+            eligible = list(eligible_rows(release, rows))
+            for matched, trigger in selected_sequences(eligible, release):
                 if any(_subject(item) != (tenant, account, session) for item in matched):
                     continue
                 found.append(
@@ -443,8 +459,23 @@ def _matches(observations: list[Any]) -> list[dict[str, Any]]:
                         "context": rows,
                         "release": release,
                         "observations": matched,
+                        "trigger": trigger,
                     }
                 )
+        if episode and len(found) > first_index:
+            # 以实际参与命中的首个登录作新案锚点，不能把提前到达的普通登录算成案号的一部分。
+            batch = found[first_index:]
+            login = min(
+                (
+                    obs
+                    for m in batch
+                    for obs in (*m["trigger"], *m["observations"])
+                    if obs.action in ("login", "anomalous_login")
+                ),
+                key=lambda r: (r.observed_at, r.observation_id),
+            )
+            for m in batch:
+                m["episode"] = login.source_ref.source_object_id
     return found
 
 
@@ -461,11 +492,36 @@ def _episodes(grouped: dict[_CaseKey, list[Any]]) -> Iterator[tuple[_CaseKey, li
         if key[-1][0] != "trusted" or key[-1][-2]:
             yield key, rows, ""
             continue
-        start = 0
-        for end in range(1, len(rows) + 1):
-            if end < len(rows) and rows[end].observed_at - rows[end - 1].observed_at <= gap:
+        # 失败尝试不能把两个旧会话连起来。普通登录仍能参与提权链。
+        # 未参与任何规则的普通登录不能桥接长时间隔。提权链的可达登录照常保留。
+        active = []
+        relevant_logins = {
+            o.observation_id
+            for release in TRANSFER_RULES
+            for chain, _ in selected_sequences(list(eligible_rows(release, rows)), release)
+            for o in chain[:1]
+        }
+        privilege_at = None
+        for item in reversed(rows):
+            if item.action == "privilege_change":
+                privilege_at = item.observed_at
+            if item.action == "egress_failed" or _exception_subject(item):
                 continue
-            segment = rows[start:end]
+            if (
+                item.action == "login"
+                and item.observation_id not in relevant_logins
+                and _passive(item)
+                and (privilege_at is None or privilege_at - item.observed_at > gap)
+            ):
+                continue
+            active.append(item)
+        active.reverse()
+        start = 0
+        left = 0
+        for end in range(1, len(active) + 1):
+            if end < len(active) and active[end].observed_at - active[end - 1].observed_at <= gap:
+                continue
+            segment = active[start:end]
             anchor = next(
                 (
                     r.source_ref.source_object_id
@@ -474,9 +530,126 @@ def _episodes(grouped: dict[_CaseKey, list[Any]]) -> Iterator[tuple[_CaseKey, li
                 ),
                 "",
             )
+            right = len(rows)
+            if end < len(active):
+                boundary = (
+                    active[end - 1].observed_at
+                    + (active[end].observed_at - active[end - 1].observed_at) / 2
+                )
+                right = left
+                while right < len(rows) and rows[right].observed_at <= boundary:
+                    right += 1
             if anchor:
-                yield key, segment, anchor
-            start = end
+                yield key, rows[left:right], anchor
+            start, left = end, right
+
+
+async def _counterevidence(db, observations):
+    # 失败原因更正仍是背景。只有同一审计对象曾经报告成功或待核，失败修订才是反证。
+    ids = sorted(
+        {
+            o.observation_id
+            for o in observations
+            if o.action in ("egress_failed", "egress_review", "egress")
+            and o.source_ref.source_revision > 1
+        }
+    )
+    if not ids:
+        return set()
+    current = orm.BehaviorObservation
+    old = aliased(current)
+    prior = (
+        select(1)
+        .where(
+            old.source_tenant_id == current.source_tenant_id,
+            old.detection_scope_id == current.detection_scope_id,
+            old.source_product == current.source_product,
+            old.connector_id == current.connector_id,
+            old.source_kind == current.source_kind,
+            old.source_object_id == current.source_object_id,
+            old.source_revision < current.source_revision,
+            old.action.in_(("egress", "egress_review")),
+            func.coalesce(old.normalized_attributes["result"].astext, "").not_in(
+                ("failure", "denied")
+            ),
+        )
+        .correlate(current)
+        .exists()
+    )
+    corrected = set()
+    for i in range(0, len(ids), 1024):
+        corrected.update(
+            await db.scalars(
+                select(current.observation_id).where(
+                    current.observation_id.in_(ids[i : i + 1024]), prior
+                )
+            )
+        )
+    return corrected
+
+
+def _exception_subject(item):
+    attrs = item.normalized_attributes
+    if (
+        attrs.get("audit_exception")
+        and attrs.get("audit_issuer")
+        and attrs.get("account_id")
+        and attrs.get("session_id")
+        and not attrs.get("withdrawn")
+    ):
+        return item.source_tenant_id, attrs["account_id"], attrs["session_id"]
+    return None
+
+
+def _reading_scope(item):
+    attrs = item.normalized_attributes
+    return (
+        item.action,
+        attrs.get("object_class"),
+        attrs.get("resource_alias"),
+        attrs.get("task_alias"),
+        attrs.get("exception_reason"),
+    )
+
+
+def _passive(item, large_reads=()):
+    attrs = item.normalized_attributes
+    size = attrs.get("upload_bytes")
+    count = attrs.get("object_count", 0)
+    tiny = (
+        item.action == "egress"
+        and attrs.get("destination_trust") == "trusted"
+        and not attrs.get("destination_new")
+        and type(size) is int
+        and 0 < size <= 1024
+        and (count is None or type(count) is int and 0 <= count <= 1)
+    )
+    small_read = (
+        item.action in ("sensitive_access", "bulk_read")
+        and type(attrs.get("quantity")) is int
+        and 0 < attrs["quantity"] < BULK_MINIMUM
+        and _reading_scope(item) in large_reads
+    )
+    return (
+        _exception_subject(item) is not None
+        or item.action == "egress_failed"
+        or (
+            item.action == "egress_review"
+            and (
+                attrs.get("review_reason") in ("minimal_volume", "repeated_part")
+                or attrs.get("result") == "partial"
+                and size == 0
+            )
+        )
+        or tiny
+        or small_read
+        or (
+            item.action == "login"
+            and not attrs.get("binding_key")
+            and attrs.get("ohos_user_id") is None
+            and attrs.get("new_device") is not True
+        )
+    )
 
 
 def _case_key(match: dict[str, Any]) -> _CaseKey:
@@ -528,8 +701,168 @@ def _identity_scope(match: dict[str, Any], observations: list[Any]) -> dict[str,
     }
 
 
+async def _bind_published(session, matches):
+    # 只在旧签发源的同租户、账号、会话、签发域及设备内匹配。不跨分区借用案号。
+    # 使用发布前读取的范围时钟，竞争写入时 reserve 会要求重新计算整个计划。
+    groups = defaultdict(list)
+    inverted = defaultdict(set)
+    for item in matches:
+        part = item["partition"]
+        if part[0] != "trusted" or part[2]:
+            continue
+        key = _case_key(item)
+        groups[key].append(item)
+        for obs in (*item["trigger"], *item["observations"]):
+            inverted[obs.observation_id].add(key)
+            if obs.supersedes_observation_id:
+                inverted[obs.supersedes_observation_id].add(key)
+    sessions = sorted({key[:3] for key in groups})
+    case = orm.CrossDomainIncident
+    edges = []
+    for i in range(0, len(sessions), 512):
+        q = select(
+            case.source_tenant_id,
+            case.account_id,
+            case.session_id,
+            case.identity_scope,
+            case.identity_key,
+            case.observation_ids,
+            case.created_at,
+            case.incident_id,
+            case.timeline,
+        ).where(
+            tuple_(case.source_tenant_id, case.account_id, case.session_id).in_(
+                sessions[i : i + 512]
+            )
+        )
+        for row in await session.execute(q):
+            scope = row.identity_scope
+            # 历史混合版本可能仅冻结了其中一台设备。不能把其他主体的调查信息交给拆出的子案。
+            if (
+                scope.get("session_instance")
+                or scope.get("strength") != "trusted_partition"
+                or row.incident_id != "cdinc-" + row.identity_key[:16]
+                or set(row.observation_ids) != {step.get("source_id") for step in row.timeline}
+                or any(
+                    step.get("evidence", {}).get("device_fingerprint")
+                    != scope.get("trusted_device_fingerprint")
+                    for step in row.timeline
+                    if step.get("relation") == "同一会话"
+                )
+            ):
+                continue
+            overlaps = defaultdict(int)
+            for oid in row.observation_ids:
+                for key in inverted.get(oid, ()):
+                    if (
+                        key[:3] == tuple(row[:3])
+                        and key[3][1] == scope.get("authority")
+                        and key[3][3] == scope.get("trusted_device_fingerprint")
+                    ):
+                        overlaps[key] += 1
+            for key, count in overlaps.items():
+                edges.append(
+                    (
+                        _identity(key) != row.identity_key,
+                        -count,
+                        row.created_at,
+                        row.identity_key,
+                        key,
+                    )
+                )
+    # 合案、拆案时一对一保留重叠最多的主案号，不能对多个独立案件复用同一身份。
+    used = set()
+    assigned = {}
+    for _, _, _, identity, key in sorted(edges):
+        if identity not in used and key not in assigned:
+            used.add(identity)
+            assigned[key] = identity
+    for key, group in groups.items():
+        identity = assigned.get(key, _identity(key))
+        if key not in assigned and identity in used:
+            identity = _identity(
+                (*key[:3], (*key[3], min(o.observation_id for m in group for o in m["trigger"])))
+            )
+        for item in group:
+            item["identity"] = identity
+
+
+async def _save_background(db, row, passive, new):
+    ids = sorted(passive)
+    digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest() if ids else ""
+    if (row.context_hash or "") == digest:
+        return
+    if not new:
+        row.context_version += 1
+    row.context_hash = digest
+    await db.flush()
+    bg = orm.IncidentBackground
+    existing = set(
+        await db.scalars(select(bg.observation_id).where(bg.incident_id == row.incident_id))
+    )
+    removed = sorted(existing - passive)
+    added = sorted(passive - existing)
+    for i in range(0, len(removed), 1024):
+        await db.execute(
+            delete(bg).where(
+                bg.incident_id == row.incident_id, bg.observation_id.in_(removed[i : i + 1024])
+            )
+        )
+    for i in range(0, len(added), 1024):
+        await db.execute(
+            insert(bg),
+            [dict(incident_id=row.incident_id, observation_id=oid) for oid in added[i : i + 1024]],
+        )
+
+
+async def background_page(db, row, page, size, devices):
+    obs, bg = orm.BehaviorObservation, orm.IncidentBackground
+    q = (
+        select(obs)
+        .join(bg, bg.observation_id == obs.observation_id)
+        .where(
+            bg.incident_id == row.incident_id,
+            obs.source_tenant_id == row.source_tenant_id,
+            context.active(obs),
+        )
+    )
+    if devices is not None:
+        q = q.where(
+            obs.normalized_attributes["trusted_device_fingerprint"].astext.in_(
+                [context.fingerprint(d) for d in devices]
+            )
+        )
+    summary = (
+        await db.execute(
+            q.with_only_columns(
+                func.coalesce(obs.action, "audit_exception"),
+                func.count(),
+                func.min(obs.observed_at),
+                func.max(obs.observed_at),
+            ).group_by(obs.action)
+        )
+    ).all()
+    rows = await db.scalars(
+        q.order_by(obs.observed_at.desc(), obs.observation_id).offset((page - 1) * size).limit(size)
+    )
+    return {
+        "version": row.context_version,
+        "page": page,
+        "total": sum(r[1] for r in summary),
+        "summary": [
+            dict(action=a, count=n, first_seen=f.isoformat(), last_seen=end.isoformat())
+            for a, n, f, end in summary
+        ],
+        "items": [
+            _step(_current_evidence(o), "同一会话")
+            for o in await interpret(db, [row_to_behavior_observation(r) for r in rows])
+        ],
+    }
+
+
 async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _Plan:
     # 仅准备候选。延迟提交到案件、基线及失效回收共用的事务边界。
+    await _bind_published(session, matches)
     planned = {}
     for match in matches:
         release: SequenceRelease = match["release"]
@@ -539,12 +872,15 @@ async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _
             {
                 "observation_id": item.observation_id,
                 "source_revision": item.source_ref.source_revision,
+                **windows(item),
+                **proof(item),
                 "execution_policy": execution_policy(release),
                 "time_policy": "strict",
                 "max_window_seconds": release.max_window_seconds,
             }
             for item in match["observations"]
         ]
+        ordered[0]["trigger_refs"] = trigger_refs(match["trigger"])
         provenance = CandidateDetectionProvenance(
             observation_ids=[item.observation_id for item in match["observations"]],
             sequence_id=release.sequence_id,
@@ -565,7 +901,7 @@ async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _
                 "entity_type": "user",
                 "entity_id": match["account"],
                 "session_id": match["session"],
-                "case_key": _identity(_case_key(match)),
+                "case_key": match.get("identity") or _identity(_case_key(match)),
             },
             matched_value=float(len(match["observations"])),
             provenance=provenance,
@@ -620,24 +956,23 @@ async def _cases(
     if probe_delta is None:
         await _write_baselines(session, observations, affected=scopes, sessions=session_keys)
     candidate_ids = {key: item["candidate_detection_id"] for key, item in plan.items()}
-    if plan:
-        await session.execute(
-            insert(orm.CandidateDetection).on_conflict_do_nothing(
-                index_elements=["idempotency_key"]
-            ),
-            list(plan.values()),
-        )
     grouped = defaultdict(list)
     for match in matches:
         grouped[_case_key(match)].append(match)
     created = 0
     updated = 0
     live: set[str] = set()
+    corrections = await _counterevidence(
+        session, (o for group in grouped.values() for o in group[0]["context"])
+    )
     for key, items in grouped.items():
         tenant, account, session_id, _ = key
-        identity = _identity(key)
+        identity = items[0].get("identity") or _identity(key)
         live.add(identity)
-        chosen = _business_steps(items[0]["context"], items, tenant, account, session_id)
+        passive = set()
+        chosen = _business_steps(
+            items[0]["context"], items, tenant, account, session_id, passive, corrections
+        )
         window = context.window(
             tenant,
             account,
@@ -664,12 +999,29 @@ async def _cases(
             .with_for_update()
         )
         # 不把旧时间线拼接到新计算上。按已命中的会话索引补齐全部强证据。
-        steps = [_step(item, "同一会话") for item in chosen]
         endpoint = []
         strong = context.context_query(window, strong=True)
         if strong is not None:
             endpoint = [row_to_behavior_observation(row) for row in await session.scalars(strong)]
-            steps.extend(_step(o, "端侧同会话") for o in endpoint)
+        first = min(o.observed_at for match in items for o in match["trigger"])
+        prior = await case_risk.historical_reads(session, items[0], first)
+        risk_score, risk_level, risk_reasons, baseline_state = case_risk.project(
+            items, prior=prior, bound=bool(endpoint)
+        )
+        # 只补回实际计分的组合引用。枚举过的备选路径不能自行改变调查版本。
+        selected = passive.intersection(baseline_state["scored_observation_ids"])
+        if selected:
+            chosen.extend(
+                _current_evidence(o) for o in items[0]["context"] if o.observation_id in selected
+            )
+            passive.difference_update(selected)
+        steps = [_step(item, "同一会话") for item in chosen]
+        if check := baseline_state.get("privilege_check"):
+            # 同一授权可能先后对应多次读取，主时间线解释实际参与评分的那次。
+            for step in steps:
+                if step["source_id"] == check["grant_ref"]["observation_id"]:
+                    step["evidence"]["privilege_check"] = check
+        steps.extend(_step(o, "端侧同会话") for o in endpoint)
         steps.sort(key=_step_order)
         for index, step in enumerate(steps, start=1):
             step["index"] = index
@@ -681,11 +1033,10 @@ async def _cases(
         title = "，".join(
             dict.fromkeys(step["statement"] for step in steps if step["relation"] == "同一会话")
         )
-        first = min(o.observed_at for match in items for o in match["observations"])
-        prior = await case_risk.historical_reads(session, items[0], first)
-        risk_score, risk_level, risk_reasons, baseline_state = case_risk.project(
-            items, prior=prior, bound=bool(endpoint)
-        )
+        if not set(baseline_state["scored_observation_ids"]) <= {
+            step["source_id"] for step in steps
+        }:
+            raise _StaleSnapshot()
         body = {
             "incident_id": "cdinc-" + identity[:16],
             "source_tenant_id": tenant,
@@ -734,33 +1085,89 @@ async def _cases(
                 .order_by(record.revision.desc())
                 .limit(1)
             )
-            session.add(
-                orm.CrossDomainIncident(
-                    **body,
-                    publication_version=(retired or 0) + 1,
-                    weak_context=preview,
-                )
+            current = orm.CrossDomainIncident(
+                **body,
+                publication_version=(retired or 0) + 1,
+                weak_context=preview,
             )
+            await incident_work.handoff(
+                session, current, observation_ids=[o.observation_id for o in endpoint]
+            )
+            session.add(current)
             created += 1
         else:
+            current = existing
             changed = any(
                 getattr(existing, field) != value
                 for field, value in body.items()
                 if field != "incident_id"
             )
             if changed:
-                revision = existing.publication_version + 1
-                publication.archive(session, existing, revision, "replaced")
-                existing.publication_version = revision
+                # 旧库仅移走已确认的背景引用时，原复核结论仍有效。任何更正或撤回都不能走此分支。
+                old = set(existing.observation_ids)
+                new = set(body["observation_ids"])
+                cleaned = (
+                    bool(old - new)
+                    and (old - new) <= passive
+                    and new <= old
+                    and _same_remaining_steps(existing.timeline, body["timeline"], new)
+                    and _decision_baseline(existing.baseline_state)
+                    == _decision_baseline(body["baseline_state"])
+                    and all(
+                        getattr(existing, k) == body[k]
+                        for k in (
+                            "candidate_ids",
+                            "identity_scope",
+                            "risk_score",
+                            "risk_level",
+                            "risk_reasons",
+                            "sequence_ids",
+                            "sequence_hashes",
+                        )
+                    )
+                )
+                # 仅增加脱敏别名和解释标签时保持原人工结论。旧版证据、分值或候选
+                # 有任何实质变化都必须归档，不能以策略升级掩盖反证。
+                if (
+                    not cleaned
+                    and not _metadata_upgrade(existing, body)
+                    and not _background_only_change(existing, body)
+                ):
+                    revision = existing.publication_version + 1
+                    await publication.archive_cross(session, existing, revision, "replaced")
+                    await incident_work.handoff(
+                        session,
+                        existing,
+                        previous=True,
+                        observation_ids=[o.observation_id for o in endpoint],
+                    )
+                    existing.publication_version = revision
+                    existing.updated_at = datetime.now(UTC)
                 for field, value in body.items():
                     if field != "incident_id":
                         setattr(existing, field, value)
-                existing.updated_at = datetime.now(UTC)
             # 有界预览供旧读取方使用。弱线索变更不触发结论版本或修订归档。
             if existing.weak_context != preview:
                 existing.weak_context = preview
             updated += 1
+        await _save_background(session, current, passive, existing is None)
         await session.flush()
+    # 同一有序引用可能因选证策略升级或首次触发改变而需要刷新来源证明。
+    # 旧版已随归档冻结，失败时与案件写入、回收一并回滚。
+    if plan:
+        candidate = orm.CandidateDetection
+        stmt = insert(candidate)
+        await session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=["idempotency_key"],
+                set_={
+                    "provenance": stmt.excluded.provenance,
+                    "content_hash": stmt.excluded.content_hash,
+                },
+                where=candidate.content_hash != stmt.excluded.content_hash,
+            ),
+            list(plan.values()),
+        )
     await _retire_stale_cases(session, live, versions, session_keys)
     return created, updated
 
@@ -793,7 +1200,7 @@ async def _retire_stale_cases(
                 referenced.update(row.candidate_ids or [])
                 continue
             revision = row.publication_version + 1
-            publication.archive(session, row, revision, "withdrawn")
+            await publication.archive_cross(session, row, revision, "withdrawn")
             await session.delete(row)
         candidates = await session.scalars(
             select(candidate)
@@ -835,12 +1242,26 @@ async def weak_page(
 
 
 def _business_steps(
-    observations: list[Any], matches: list[dict[str, Any]], tenant: str, account: str, session: str
+    observations: list[Any],
+    matches: list[dict[str, Any]],
+    tenant: str,
+    account: str,
+    session: str,
+    passive: set[str] | None = None,
+    corrections: set[str] | None = None,
 ) -> list[Any]:
     chosen: dict[str, Any] = {}
     for match in matches:
-        for observation in match["observations"]:
-            chosen[observation.observation_id] = observation
+        for observation in [*match["observations"], *match["trigger"]]:
+            old = chosen.get(observation.observation_id)
+            if (
+                old is None
+                or windows(observation)
+                and not windows(old)
+                or proof(observation)
+                and not proof(old)
+            ):
+                chosen[observation.observation_id] = observation
     partition = matches[0]["partition"]
     if any(_case_key(item) != _case_key(matches[0]) for item in matches):
         raise ValueError("跨域案件分区不一致")
@@ -849,12 +1270,58 @@ def _business_steps(
         for item in chosen.values()
         if item.action in ("login", "anomalous_login")
     }
+    supporting = {
+        ref["observation_id"]
+        for match in matches
+        for item in match["observations"]
+        for window in windows(item).values()
+        for ref in window["refs"]
+    }
+    # 小量读取只在同一行为、对象类别、资源和任务已有大额主证据时归入背景。
+    large_reads = {
+        _reading_scope(o)
+        for o in chosen.values()
+        if o.action in ("sensitive_access", "bulk_read")
+        and type(o.normalized_attributes.get("quantity")) is int
+        and o.normalized_attributes["quantity"] >= BULK_MINIMUM
+    }
+    matched_tasks = {
+        alias
+        for item in chosen.values()
+        if item.category in ("data_access", "data_exfiltration")
+        and (alias := item.normalized_attributes.get("task_alias"))
+    }
     match_times = [item.observed_at for item in chosen.values()]
     span_start = min(match_times) - timedelta(days=1) if match_times else None
     span_end = max(match_times) + timedelta(days=1) if match_times else None
     for raw in observations:
         observation = _current_evidence(raw)
         subject = _subject(observation)
+        if (
+            observation.observation_id not in chosen
+            and observation.observation_id not in supporting
+            and (
+                observation.observation_id not in corrections
+                if corrections is not None
+                else observation.action != "egress_failed"
+                or observation.source_ref.source_revision == 1
+            )
+            and (
+                _passive(observation, large_reads)
+                or (
+                    matched_tasks
+                    and observation.category in ("data_access", "data_exfiltration")
+                    and (alias := observation.normalized_attributes.get("task_alias"))
+                    and alias not in matched_tasks
+                )
+            )
+            and (subject or _exception_subject(observation)) == (tenant, account, session)
+            and sequence_subject(observation)[2:] == partition
+            and span_start <= observation.observed_at <= span_end
+        ):
+            if passive is not None:
+                passive.add(observation.observation_id)
+            continue
         if (
             subject == (tenant, account, session)
             and sequence_subject(observation)[2:] == partition
@@ -874,6 +1341,69 @@ def _business_steps(
     return list(chosen.values())
 
 
+def _same_remaining_steps(old, new, retained):
+    # 排除背景后重新编号，同毫秒标注需重新计算。禁止顺带吞掉其他步骤的修订。
+    def step(item):
+        evidence = {k: v for k, v in item["evidence"].items() if k != "time_order"}
+        return {**item, "index": 0, "evidence": evidence}
+
+    return [step(x) for x in old if x.get("source_id") in retained] == [step(x) for x in new]
+
+
+def _decision_baseline(baseline):
+    # 只排除解释性统计，计分引用、来源版本、规则和窗口仍参与判定。
+    return {
+        k: v
+        for k, v in (baseline or {}).items()
+        if k not in {"read_samples", "median_read_quantity"}
+    }
+
+
+def _background_only_change(existing, body) -> bool:
+    return _decision_baseline(existing.baseline_state) == _decision_baseline(
+        body["baseline_state"]
+    ) and all(
+        getattr(existing, k) == value
+        for k, value in body.items()
+        if k not in ("incident_id", "baseline_state")
+    )
+
+
+def _metadata_upgrade(existing, body):
+    previous = existing.baseline_state or {}
+    if (
+        previous.get("policy_version") != 2
+        or {**previous, "policy_version": 3} != body["baseline_state"]
+    ):
+        return False
+    if any(
+        getattr(existing, key) != value
+        for key, value in body.items()
+        if key not in ("baseline_state", "timeline")
+    ):
+        return False
+    annotations = {
+        "resource_alias",
+        "destination_alias",
+        "privilege_alias",
+        "destination_confidence",
+        "destination_new",
+        "new_device",
+    }
+    if len(existing.timeline) != len(body["timeline"]):
+        return False
+    for old, current in zip(existing.timeline, body["timeline"], strict=True):
+        details = old.get("evidence", {})
+        if {**current, "evidence": details} != old:
+            return False
+        updated = current.get("evidence", {})
+        if set(updated) - set(details) - annotations or any(
+            updated.get(k) != v for k, v in details.items()
+        ):
+            return False
+    return True
+
+
 def _step_order(item: dict[str, Any]) -> tuple[bool, str, str]:
     return (item["relation"] == "弱上下文", item["observed_at"] or "", item["source_id"])
 
@@ -891,7 +1421,14 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
     if device:
         details["device_fingerprint"] = device
     if relation == "同一会话":
+        if attrs.get("audit_exception"):
+            statement = "已应用签发例外，未参与评分"
+            action = "audit_exception"
         for key in (
+            "audit_exception",
+            "excepted_action",
+            "location_exception",
+            "device_exception",
             "audit_issuer",
             "baseline_samples",
             "object_class",
@@ -901,6 +1438,27 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
             "result",
             "destination_trust",
             "review_reason",
+            "privilege_direction",
+            "privilege_level",
+            "exception_reason",
+            "exception_declared",
+            "destination_new",
+            "destination_confidence",
+            "resource_alias",
+            "destination_alias",
+            "approval_alias",
+            *FIELDS,
+            "privilege_check",
+            "approval_valid_from",
+            "approval_valid_until",
+            "legacy_exception_until",
+            "task_alias",
+            "new_device",
+            "read_window",
+            "upload_window",
+            "volume_kind",
+            "transfer_alias",
+            "part_alias",
         ):
             if key in attrs:
                 details[key] = attrs[key]
@@ -913,6 +1471,7 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
                 "result_unconfirmed": "上传结果未确认，待核",
                 "quantity_unknown": "上传量未知，待核",
                 "minimal_volume": "微量上传，待核",
+                "repeated_part": "上传重试，未计入新增传输量",
             }.get(attrs.get("review_reason"), statement)
     if action == "connect":
         stage = _connection_stage(attrs)

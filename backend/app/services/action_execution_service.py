@@ -82,6 +82,8 @@ async def _has_active_outbox(session: AsyncSession, action_id: str) -> bool:
             or_(
                 orm.DispositionOutbox.delivery_status.in_(tuple(_ACTIVE_OUTBOX_DELIVERY)),
                 orm.DispositionOutbox.probe_dispatch_state.in_(("queued", "in_flight", "unknown")),
+                # 互斥回执终止投递，但不能释放执行任务供重新领取。
+                orm.DispositionOutbox.last_error_code == "conflicting_receipts",
             ),
         )
     )

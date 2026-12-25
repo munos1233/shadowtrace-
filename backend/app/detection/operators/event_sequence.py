@@ -16,12 +16,20 @@ from app.detection.operators.base import (
     unique_user_subject,
 )
 from app.detection.sequences.evidence import current_evidence
+from app.detection.sequences.privileges import FIELDS, proof, resolve_grants
 from app.detection.sequences.releases import (
-    SEQUENCES,
-    SequenceRelease,
-    eligible_step,
-    execution_policy,
+    ALL_SEQUENCES as SEQUENCES,
 )
+from app.detection.sequences.releases import (
+    PRIVILEGE_RULES,
+    TRANSFER_RULES,
+    SequenceRelease,
+    eligible_rows,
+    execution_policy,
+    transfer_trust_matches,
+)
+from app.detection.sequences.selection import select_evidence
+from app.detection.sequences.volume import metered, windows
 from app.models.behavior_observation import BehaviorObservation
 from app.models.detection_rule import DetectionRuleDefinition, RuleOperatorKind
 
@@ -34,6 +42,7 @@ class _StepRef(NamedTuple):
     action: str | None
     category: str | None
     source_revision: int
+    normalized_attributes: dict[str, Any]
 
 
 _Point = TypeVar("_Point", BehaviorObservation, _StepRef)
@@ -212,6 +221,57 @@ def find_ordered_sequence_matches(
             level = 0
 
 
+def selected_sequences(observations, release, window_seconds=None):
+    steps = list(release.sequence_steps)
+    window = release.max_window_seconds if window_seconds is None else window_seconds
+    if release in TRANSFER_RULES:
+        from app.detection.sequences.transfers import transfers
+
+        metered_rows = metered(_dedupe_observations(observations))
+        filtered_rows = [
+            r for r in metered_rows
+            if r.action != "egress" or transfer_trust_matches(release, r)
+        ]
+        yield from transfers(filtered_rows, release, window)
+        return
+    base_rows = _dedupe_observations(observations)
+    if steps[-1]["action"] == "egress":
+        base_rows = metered(base_rows)
+    rows = [o for o in base_rows if any(_matches_step(o, s) for s in steps)]
+    if release in PRIVILEGE_RULES:
+        rows = list(resolve_grants(rows))
+    # 无法跨越的空档切成独立分量。不同分量不争用触发名额。
+    start = 0
+    for end in range(1, len(rows) + 1):
+        if (
+            end < len(rows)
+            and (rows[end].observed_at - rows[end - 1].observed_at).total_seconds()
+            <= release.max_step_gap_seconds
+        ):
+            continue
+        segment = rows[start:end]
+        triggers = find_ordered_sequence_matches(
+            [r for r in segment if not r.normalized_attributes.get("fragment_only")],
+            steps,
+            max_step_gap_seconds=release.max_step_gap_seconds,
+            max_window_seconds=window,
+        )
+        yield from select_evidence(segment, release, window, triggers)
+        start = end
+
+
+def trigger_refs(trigger):
+    return [
+        {
+            "observation_id": o.observation_id,
+            "source_revision": o.source_revision
+            if isinstance(o, _StepRef)
+            else o.source_ref.source_revision,
+        }
+        for o in trigger
+    ]
+
+
 def find_ordered_sequence_match(
     observations: list[BehaviorObservation],
     steps: list[dict[str, object]],
@@ -230,6 +290,7 @@ def find_ordered_sequence_match(
 def weak_host_contexts(
     observations: list[BehaviorObservation],
     steps: list[dict[str, object]],
+    members: list | None = None,
 ) -> list[dict[str, Any]]:
     """Same host without one user is context only, not a completed chain."""
     by_host: dict[str, list[BehaviorObservation]] = {}
@@ -245,6 +306,11 @@ def weak_host_contexts(
         }
         for host in hosts:
             by_host.setdefault(host, []).append(observation)
+            if members is not None:
+                users = {ref.entity_id.strip() for ref in observation.entity_refs
+                         if ref.entity_type == "user" and ref.entity_id and ref.entity_id.strip()}
+                members.append((host, observation.observation_id, observation.observed_at,
+                                next(iter(users)) if len(users) == 1 else None))
     notes: list[dict[str, Any]] = []
     for host, rows in by_host.items():
         if len(rows) < 2:
@@ -281,6 +347,8 @@ def _build_step_match_records(
     for index, (observation, step) in enumerate(zip(matched, steps, strict=True)):
         records.append(
             {
+                **windows(observation),
+                **proof(observation),
                 "step_index": index,
                 "observation_id": observation.observation_id,
                 "source_revision": observation.source_revision
@@ -322,20 +390,26 @@ class EventSequenceOperator:
         steps = [dict(step) for step in release.sequence_steps]
         eligible = [
             observation
-            for observation in map(current_evidence, observations)
-            if should_process_observation(rule, observation) and eligible_step(release, observation)
+            for observation in eligible_rows(release, map(current_evidence, observations))
+            if should_process_observation(rule, observation)
         ]
-        self.weak_contexts = weak_host_contexts(eligible, steps)
+        self.weak_members = []
+        self.weak_contexts = weak_host_contexts(eligible, steps, self.weak_members)
         # 分页仅索引命中步骤的最小引用，跨页不复制正文，不按候选个数截断。
         for observation in eligible:
             subject = unique_user_subject(observation)
             if subject is None:
                 handle_missing_group_key(rule)
                 continue
-            if not any(observation_matches_criteria(observation, step) for step in steps):
+            if release not in TRANSFER_RULES and not any(
+                observation_matches_criteria(observation, step) for step in steps
+            ):
                 continue
             partition = sequence_subject(observation)
-            if partition[2] == "trusted" and not partition[-1]:
+            if partition[2] == "trusted" and (
+                not partition[-1]
+                or observation.normalized_attributes.get("account_id") != subject["entity_id"]
+            ):
                 continue
             key = (tuple(sorted(subject.items())), partition)
             self._index.setdefault(key, []).append(
@@ -345,6 +419,34 @@ class EventSequenceOperator:
                     observation.action,
                     observation.category,
                     observation.source_ref.source_revision,
+                    {
+                        k: observation.normalized_attributes[k]
+                        for k in (
+                            "location_exception",
+                            "destination_new",
+                            "new_device",
+                            "resource_alias",
+                            "audit_issuer",
+                            "task_alias",
+                            "session_instance",
+                            "destination_alias",
+                            "destination_fingerprint",
+                            "transfer_alias",
+                            "part_alias",
+                            "volume_kind",
+                            "fragment_only",
+                            *FIELDS,
+                            "privilege_level",
+                            "privilege_direction",
+                            "quantity",
+                            "object_class",
+                            "destination_trust",
+                            "upload_bytes",
+                            "result",
+                            "object_count",
+                        )
+                        if k in observation.normalized_attributes
+                    },
                 )
             )
         if more_pages:
@@ -360,17 +462,15 @@ class EventSequenceOperator:
             )
         matches: list[OperatorMatch] = []
         for (key_tuple, _partition), group_observations in groups.items():
-            for matched_observations in find_ordered_sequence_matches(
-                group_observations,
-                steps,
-                max_step_gap_seconds=max_step_gap_seconds,
-                max_window_seconds=window_seconds,
+            for matched_observations, trigger in selected_sequences(
+                group_observations, release, window_seconds
             ):
                 matched_value = float(len(matched_observations))
                 if matched_value < rule.threshold:
                     continue
                 ordered_ids = [obs.observation_id for obs in matched_observations]
                 step_records = _build_step_match_records(matched_observations, steps)
+                step_records[0]["trigger_refs"] = trigger_refs(trigger)
                 for record in step_records:
                     record["execution_policy"] = execution_policy(release)
                 matches.append(

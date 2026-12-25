@@ -88,14 +88,41 @@ export function getEventEvidence(eventId: string) {
 
 export function triggerInvestigation(
   eventId: string,
-  options?: { includeResponseExecution?: boolean; generateReport?: boolean },
+  options?: {
+    includeResponseExecution?: boolean;
+    generateReport?: boolean;
+    evidenceVersion?: number;
+    policyVersion?: string;
+  },
 ) {
   return apiClient.post<InvestigateResponse>(
     `/events/${eventId}/investigate`,
     {
       include_response_execution: options?.includeResponseExecution ?? false,
       generate_report: options?.generateReport ?? true,
+      ...(options?.evidenceVersion ? { evidence_version: options.evidenceVersion } : {}),
+      ...(options?.policyVersion ? { policy_version: options.policyVersion } : {}),
     },
+    { skipGlobalErrorToast: true },
+  );
+}
+
+export interface InvestigationCapability {
+  event_id: string;
+  can_analyze: boolean;
+  can_review_evidence: boolean;
+  can_propose_response: boolean;
+  analysis_mode: string;
+  model_state: string;
+  task_mode?: string;
+  disabled_reasons: string[];
+  evidence_version: number;
+  policy_version: string;
+}
+
+export function getInvestigationCapability(eventId: string) {
+  return apiClient.get<InvestigationCapability>(
+    `/events/${eventId}/investigation-capability`,
     { skipGlobalErrorToast: true },
   );
 }

@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     DateTime,
@@ -22,13 +23,15 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
 
 # timezone-aware timestamp used across every table.
 _TS = DateTime(timezone=True)
@@ -81,7 +84,13 @@ class SecurityEvent(Base):
     event_context_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     # optimistic lock; atomically incremented on every controlled mutable update.
     row_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    investigation_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
 
+
+for statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
+    event.listen(
+        SecurityEvent.__table__, "after_create", DDL(statement).execute_if(dialect="postgresql")
+    )
 
 
 class SourceObject(Base):
@@ -831,6 +840,28 @@ class CorrelationEntry(Base):
     session_key: Mapped[str | None] = mapped_column(String(64))
     ready_at: Mapped[datetime | None] = mapped_column(_TS)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    queued_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    rebuild: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+
+
+class CorrelationProgress(Base):
+    __tablename__ = "correlation_progress"
+    source_tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    completed_at: Mapped[datetime | None] = mapped_column(_TS)
+    sampled_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    stats: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"), nullable=False
+    )
+
+
+class ShadowRetry(Base):
+    __tablename__ = "shadow_retry"
+    __table_args__ = (Index("ix_shadow_retry_queue", "queued_at", "observation_id"),)
+    observation_id: Mapped[str] = mapped_column(
+        ForeignKey("behavior_observation.observation_id", ondelete="CASCADE"), primary_key=True
+    )
+    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    queued_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
 class BehaviorObservationProjectionFailure(Base):
@@ -1057,6 +1088,9 @@ class DetectionRuleRuntimeError(Base):
     error_category: Mapped[str] = mapped_column(String, nullable=False)
     error_message: Mapped[str] = mapped_column(String, nullable=False)
     detail: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
+    shadow_cursor_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    retry_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
@@ -1081,11 +1115,26 @@ class SequenceShadowCursor(Base):
     rule_id: Mapped[str] = mapped_column(String, nullable=False)
     rule_version: Mapped[int] = mapped_column(Integer, nullable=False)
     sequence_hash: Mapped[str] = mapped_column(String, nullable=False)
+    weak_windows: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    last_success: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     consumed_ingested_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     consumed_observation_id: Mapped[str | None] = mapped_column(String, nullable=True)
     event_watermark: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     late_watermark: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class SequenceWeakMember(Base):
+    __tablename__ = "sequence_weak_member"
+    __table_args__ = (
+        Index("ix_weak_page", "note_id", "observed_at", "observation_id"),
+        Index("ix_weak_changed", "cursor_id", "observation_id"),
+    )
+    cursor_id: Mapped[str] = mapped_column(String, primary_key=True)
+    note_id: Mapped[str] = mapped_column(String, primary_key=True)
+    observation_id: Mapped[str] = mapped_column(String, primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(_TS)
+    user_key: Mapped[str | None] = mapped_column(String)
 
 
 class SequenceWeakContext(Base):
@@ -1096,6 +1145,9 @@ class SequenceWeakContext(Base):
         UniqueConstraint("idempotency_key", name="uq_sequence_weak_context_key"),
     )
 
+    reference_count: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    first_seen: Mapped[datetime | None] = mapped_column(_TS)
+    last_seen: Mapped[datetime | None] = mapped_column(_TS)
     note_id: Mapped[str] = mapped_column(String, primary_key=True)
     source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
     detection_scope_id: Mapped[str] = mapped_column(String, nullable=False)
@@ -1205,10 +1257,16 @@ class CrossDomainIncident(Base):
 
     __tablename__ = "cross_domain_incident"
     __table_args__ = (
+        Index("ix_ops_cross_domain_incident", "source_tenant_id", "updated_at"),
         UniqueConstraint("identity_key", name="uq_cross_domain_incident_identity"),
         Index("ix_cross_incident_account", "source_tenant_id", "account_id"),
     )
 
+    work_owner: Mapped[str | None] = mapped_column(String)
+    work_due_at: Mapped[datetime | None] = mapped_column(_TS)
+    work_floor: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    context_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    context_hash: Mapped[str] = mapped_column(String, server_default=text("''"))
     publication_version: Mapped[int] = mapped_column(
         BigInteger, server_default=text("1"), nullable=False
     )
@@ -1698,4 +1756,30 @@ class IncidentWorkLog(Base):
     operation: Mapped[str] = mapped_column(String, nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
     reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class IncidentBackground(Base):
+    __tablename__ = "incident_background"
+
+    incident_id: Mapped[str] = mapped_column(
+        ForeignKey("cross_domain_incident.incident_id", ondelete="CASCADE"), primary_key=True
+    )
+    observation_id: Mapped[str] = mapped_column(
+        ForeignKey("behavior_observation.observation_id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+class QueueSnapshot(Base):
+    __tablename__ = "queue_snapshot"
+
+    token: Mapped[str] = mapped_column(String, primary_key=True)
+    actor: Mapped[str] = mapped_column(String, index=True)
+    scope: Mapped[str] = mapped_column(String)
+    expires_at: Mapped[datetime] = mapped_column(_TS, index=True)
+    ordered_ids: Mapped[list[str]] = mapped_column(ARRAY(String))
+    family_counts: Mapped[list[int]] = mapped_column(ARRAY(Integer))
+    signature: Mapped[str] = mapped_column(String)

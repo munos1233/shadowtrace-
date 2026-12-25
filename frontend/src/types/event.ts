@@ -622,6 +622,7 @@ export interface EventContextSnapshot {
 /* ------------------------------------------------------------------ */
 
 export interface EventListItem {
+  assessment_score?: number | null;
   event_id: string;
   event_type: EventType;
   title: string;
@@ -745,6 +746,9 @@ export interface EventCloseRequest {
 }
 
 export interface EventDetailResponse extends SideEffectConvergenceProjection {
+  detection_severity?: Severity | null;
+  assessment_score?: number | null;
+  assessment_confidence?: number | null;
   event: SecurityEvent;
   writeback_required: boolean;
   writeback_readiness: WritebackReadiness;
@@ -760,6 +764,7 @@ export interface EventDetailResponse extends SideEffectConvergenceProjection {
   next_recommended_action?: NextRecommendedAction;
   full_loop_available?: boolean;
   phase_message?: string | null;
+  investigation_capability?: import("../services/eventApi").InvestigationCapability;
 }
 
 /** POST /events/{event_id}/close — aligned with OpenAPI EventCloseResponse. */

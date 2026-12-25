@@ -69,8 +69,9 @@ function packageIdFrom(artifact: DetectionEvaluationArtifact | null): string | u
 function describeLoadFailure(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.details?.reason === "tenant_scope_denied") {
-      return `当前账号租户无权访问制品租户 ${String(err.details.tenant_id ?? "")}。本地演示请改用 bootstrap-token（admin）。`;
+      return `当前账号租户无权访问制品租户 ${String(err.details.tenant_id ?? "")}。`;
     }
+    if (err.status === 403 || isForbiddenError(err)) return "影子制品需要租户治理授权，设备范围访问不开放全局制品。";
     return err.message || "加载失败";
   }
   return "请确认 confined 相对路径位于 data/evaluation 下。";
@@ -487,7 +488,7 @@ export default function DetectionGovernancePage() {
         <Alert
           type="error"
           showIcon
-          message="制品加载失败"
+          message={loadError?.includes("无权") || loadError?.includes("授权") ? "当前账号无权查看影子治理" : "制品加载失败"}
           description={loadError}
           action={
             <Button data-testid="detection-governance-retry" onClick={() => void loadArtifact()}>
@@ -655,7 +656,8 @@ export default function DetectionGovernancePage() {
                 {note.reason === "shared_host_without_unique_user"
                   ? "只有相同设备，缺少唯一用户"
                   : note.reason}
-                ：{(note.observation_ids || []).join("，")}
+                {" · "}共 {note.reference_count ?? note.observation_ids.length} 条引用
+                {note.has_more ? " · 仅展示样本 " : " · "}{(note.observation_ids || []).join("，")}
               </div>
             ))}
           />

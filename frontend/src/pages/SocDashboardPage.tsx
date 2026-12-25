@@ -24,6 +24,8 @@ import HighRiskTicker, {
   type TickerItem,
 } from "../components/dashboard/HighRiskTicker";
 import AgentActivityStrip from "../components/dashboard/AgentActivityStrip";
+import AuditSourcePanel from "../components/fleet/AuditSourcePanel";
+import BehaviorCoveragePanel from "../components/fleet/BehaviorCoveragePanel";
 import "./SocDashboardPage.css";
 
 const REFRESH_MS = 30_000;
@@ -36,6 +38,7 @@ export default function SocDashboardPage() {
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [ticker, setTicker] = useState<TickerItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [denied, setDenied] = useState(false);
   const [statsUnavailable, setStatsUnavailable] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -47,7 +50,12 @@ export default function SocDashboardPage() {
       const res = await getStats();
       setStats(res.data);
       setStatsUnavailable(false);
-    } catch {
+    } catch (error) {
+      if ((error as { status?: number })?.status === 403) {
+        setDenied(true);
+        setStats(null);
+        return;
+      }
       // apiClient already toasts; keep last good snapshot, surface degrade.
       setStatsUnavailable(true);
     } finally {
@@ -89,6 +97,7 @@ export default function SocDashboardPage() {
   }, [loadStats, loadHighRiskSeed]);
 
   useEffect(() => {
+    if (denied) return;
     void refreshAll();
     refreshTimer.current = window.setInterval(() => {
       void refreshAll();
@@ -98,10 +107,11 @@ export default function SocDashboardPage() {
         window.clearInterval(refreshTimer.current);
       }
     };
-  }, [refreshAll]);
+  }, [refreshAll, denied]);
 
   // Socket global room: re-join after detail subscribe may have left it.
   useEffect(() => {
+    if (denied) return;
     socketClient.ensureGlobalRoom();
     const unsub = socketClient.onEvent((evt) => {
       if (evt.type === "event_created") {
@@ -128,7 +138,7 @@ export default function SocDashboardPage() {
     return () => {
       unsub();
     };
-  }, [loadStats]);
+  }, [loadStats, denied]);
 
   const toggleFullscreen = async () => {
     const el = rootRef.current;
@@ -154,11 +164,14 @@ export default function SocDashboardPage() {
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
+  if (denied) return <div>大屏需要全局统计授权，设备范围访问仅开放已授权资产与调查。
+    <Link to="/">返回工作台</Link></div>;
+
   return (
     <div className="soc-dark" ref={rootRef} data-testid="soc-dashboard">
       <div className="soc-header">
         <div>
-          <h1 className="soc-brand">ShadowTrace SOC</h1>
+          <h1 className="soc-brand">ShadowTrace 可信审计</h1>
           <p className="soc-subtitle">
             事件总览 · 动作执行 / 效果验证 / 写回确认 三率分立
             {loading ? " · 刷新中…" : ""}
@@ -193,6 +206,14 @@ export default function SocDashboardPage() {
       ) : null}
 
       <StatCardGrid stats={stats} />
+      <div style={{ marginTop: 16 }}>
+        <Typography.Paragraph style={{ color: "#8c9bb3" }}>
+          今日可见范围：账号、业务操作、上传、模型和影子规则分别判断。
+          没有签发源时不能把跨域 0 案写成零风险。
+        </Typography.Paragraph>
+        <BehaviorCoveragePanel />
+        <AuditSourcePanel />
+      </div>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} lg={10}>

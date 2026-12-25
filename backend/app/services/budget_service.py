@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
@@ -25,7 +26,7 @@ from app.models.workflow import (
     EVENT_COST_BUDGET_USD,
     EVENT_TOKEN_BUDGET,
     GLOBAL_TOKEN_BUDGET,
-    MODEL_PRICE_TABLE,
+    MODEL_PRICE_CATALOG,
     PER_AGENT_TOKEN_CAP,
 )
 
@@ -51,6 +52,15 @@ class BudgetUsage(BaseModel):
     tool_calls: int = Field(default=0, ge=0)
     per_agent: dict[str, dict[str, int | float]] = Field(default_factory=dict)
     system_tokens: int = Field(default=0, ge=0)
+
+
+class LocalModelPrice(BaseModel):
+    """USD per 1,000 tokens, scoped to one budget meter and one model."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+    model: str = Field(min_length=1, max_length=256)
+    prompt_per_1k: float = Field(ge=0)
+    completion_per_1k: float = Field(ge=0)
 
 
 @runtime_checkable
@@ -103,6 +113,46 @@ def _decode_float(raw: Any) -> float:
     return float(raw)
 
 
+def lookup_model_price(model_name: str) -> dict[str, Any]:
+    """Resolve a model or alias. Unknown prices stay unknown instead of becoming zero."""
+
+    name = (model_name or "").strip()
+    entry = MODEL_PRICE_CATALOG.get(name)
+    if entry is None:
+        for candidate in MODEL_PRICE_CATALOG.values():
+            if name in {str(alias) for alias in candidate["aliases"]}:
+                entry = candidate
+                break
+    if entry is None:
+        return {
+            "known": False,
+            "status": "价格未知",
+            "model_name": name,
+            "billing": "unknown",
+            "currency": None,
+            "price_version": None,
+        }
+    return {
+        "known": True,
+        "status": "已登记",
+        "model_name": name,
+        "provider": entry["provider"],
+        "billing": entry["billing"],
+        "currency": entry["currency"],
+        "price_version": entry["price_version"],
+        "prompt_per_1k": float(entry["prompt_per_1k"]),
+        "completion_per_1k": float(entry["completion_per_1k"]),
+    }
+
+
+def paid_models_priced(settings: Settings) -> bool:
+    mode = (settings.llm_mode or "mock").strip().lower()
+    if mode == "mock":
+        return True
+    names = [settings.llm_primary_model, *(settings.llm_fallback_models or "").split(",")]
+    return all(lookup_model_price(name)["known"] for name in names if name.strip())
+
+
 def compute_llm_cost_usd(
     model_name: str,
     prompt_tokens: int,
@@ -110,16 +160,20 @@ def compute_llm_cost_usd(
     *,
     force_zero: bool = False,
 ) -> float:
-    """Convert token counts to USD using MODEL_PRICE_TABLE (per 1k tokens)."""
+    """Convert token counts to USD using the registered catalog (per 1k tokens)."""
 
     if force_zero:
         return 0.0
-    prices = MODEL_PRICE_TABLE.get(model_name)
-    if prices is None:
-        logger.debug("MODEL_PRICE_TABLE missing entry for %s; treating cost as 0", model_name)
-        return 0.0
-    prompt_price, completion_price = prices
-    cost = (prompt_tokens / 1000.0) * prompt_price + (completion_tokens / 1000.0) * completion_price
+    quote = lookup_model_price(model_name)
+    if not quote["known"]:
+        raise ValueError("价格未知")
+    return _quoted_cost_usd(quote, prompt_tokens, completion_tokens)
+
+
+def _quoted_cost_usd(quote: dict[str, Any], prompt_tokens: int, completion_tokens: int) -> float:
+    cost = (prompt_tokens / 1000.0) * float(quote["prompt_per_1k"]) + (
+        completion_tokens / 1000.0
+    ) * float(quote["completion_per_1k"])
     return round(cost, 8)
 
 
@@ -135,7 +189,20 @@ class BudgetService:
         enabled: bool | None = None,
         attempt_redis_recovery: bool = True,
         recovery_interval_seconds: float = DEFAULT_BUDGET_REDIS_RECOVERY_INTERVAL_SECONDS,
+        local_price: LocalModelPrice | None = None,
+        event_ttl_seconds: int | None = None,
+        require_redis_reservation: bool = False,
     ) -> None:
+        self._local_price = local_price
+        self._event_ttl_seconds = event_ttl_seconds
+        self._require_redis_reservation = require_redis_reservation
+        self._lock = asyncio.Lock()
+        self._reservations: dict[str, dict[str, Any]] = {}
+        self._settled_attempts: set[str] = set()
+        self._pending_reconcile: dict[str, dict[str, Any]] = {}
+        self._unknown_cost_calls = 0
+        self._tenant_tokens = 0
+        self._device_tokens: dict[str, int] = {}
         self._redis = redis
         self._usage_writer = usage_writer
         self._settings = settings or get_settings()
@@ -150,6 +217,12 @@ class BudgetService:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    def _quote(self, model_name: str) -> dict[str, Any]:
+        quote = lookup_model_price(model_name)
+        if not quote["known"] and self._local_price and self._local_price.model == model_name:
+            return {"known": True, "currency": "USD", **self._local_price.model_dump()}
+        return quote
 
     def allocate_event_budget(self, severity: Severity | str) -> int:
         """Scale EVENT_TOKEN_BUDGET by severity for adaptive investigation."""
@@ -166,26 +239,153 @@ class BudgetService:
         model_name: str,
         prompt_tokens: int,
         completion_tokens: int,
+        attempt_id: str | None = None,
     ) -> BudgetSnapshot:
+        if attempt_id and attempt_id in self._settled_attempts:
+            usage = await self.get_usage(event_id)
+            return self._snapshot(event_id, agent_name, usage, scope=BudgetScope.EVENT)
         prompt_tokens = max(0, int(prompt_tokens))
         completion_tokens = max(0, int(completion_tokens))
         total_tokens = prompt_tokens + completion_tokens
         force_zero = self._settings.llm_mode.strip().lower() == "mock"
-        cost = compute_llm_cost_usd(
-            model_name,
-            prompt_tokens,
-            completion_tokens,
-            force_zero=force_zero,
-        )
+        # A provider can return a versioned model ID for the reserved deployment alias.
+        if self._local_price and attempt_id and attempt_id in self._reservations:
+            model_name = self._reservations[attempt_id]["model_name"]
+        quote = self._quote(model_name)
+        if force_zero:
+            cost = 0.0
+        elif quote["known"]:
+            cost = _quoted_cost_usd(quote, prompt_tokens, completion_tokens)
+        else:
+            cost = 0.0
+            self._unknown_cost_calls += 1
+        reserved = self._reservations.pop(attempt_id, None) if attempt_id else None
+        if reserved:
+            await self._release_reserved(event_id, int(reserved["tokens"]))
         await self._apply_llm_charge(
             event_id=event_id,
             agent_name=agent_name,
             tokens=total_tokens,
             cost_usd=cost,
         )
+        if attempt_id:
+            self._settled_attempts.add(attempt_id)
+            self._pending_reconcile.pop(attempt_id, None)
+        self._tenant_tokens += total_tokens
+        device_key = (reserved or {}).get("device_id") or event_id
+        self._device_tokens[device_key] = self._device_tokens.get(device_key, 0) + total_tokens
         usage = await self.get_usage(event_id)
         await self._mirror_usage(event_id, usage)
         return self._snapshot(event_id, agent_name, usage, scope=BudgetScope.EVENT)
+
+    async def reserve_llm(
+        self,
+        event_id: str,
+        agent_name: str,
+        model_name: str,
+        prompt_tokens: int,
+        max_completion_tokens: int,
+        attempt_id: str,
+        *,
+        purpose: str = "auto",
+        tenant_id: str | None = None,
+        device_id: str | None = None,
+    ) -> dict[str, Any]:
+        estimate = max(0, int(prompt_tokens)) + max(0, int(max_completion_tokens))
+        quote = self._quote(model_name)
+        mode = self._settings.llm_mode.strip().lower()
+        if purpose == "auto" and mode != "mock" and not quote["known"]:
+            raise BudgetExceededError(
+                "价格未知，已暂停付费自动派发",
+                error_code="price_unknown",
+                details={"model_name": model_name, "status": "价格未知"},
+            )
+        store_down = self._redis is not None and self._redis_degraded
+        if purpose == "auto" and mode != "mock" and store_down:
+            raise BudgetExceededError(
+                "预算存储失联，已暂停自动付费调用",
+                error_code="budget_store_unavailable",
+                details={"status": "预算存储失联"},
+            )
+        async with self._lock:
+            if attempt_id in self._reservations or attempt_id in self._settled_attempts:
+                return {"attempt_id": attempt_id, "reused": True, "tokens": estimate}
+            if self._require_redis_reservation:
+                # A successful check() can be followed by a failed reservation read.
+                persisted = await self._read_redis_usage(event_id)
+                if persisted is None:
+                    raise BudgetExceededError(
+                        "预算存储失联，已暂停自动付费调用",
+                        error_code="budget_store_unavailable",
+                        details={"status": "预算存储失联"},
+                    )
+                usage = persisted
+            else:
+                usage = await self.get_usage(event_id)
+            reserved = sum(int(item["tokens"]) for item in self._reservations.values()
+                           if item["event_id"] == event_id)
+            event_budget = int(self._settings.event_token_budget or EVENT_TOKEN_BUDGET)
+            agent_cap = int(self._settings.per_agent_token_cap or PER_AGENT_TOKEN_CAP)
+            global_budget = int(self._settings.global_token_budget or GLOBAL_TOKEN_BUDGET)
+            tenant_budget = int(getattr(self._settings, "tenant_daily_token_budget", 5_000_000))
+            device_budget = int(getattr(self._settings, "device_burst_token_budget", 200_000))
+            manual_hold = int(getattr(self._settings, "manual_review_reserve_tokens", 20_000))
+            agent_tokens = int(usage.per_agent.get(agent_name, {}).get("tokens", 0))
+            auto_limit = event_budget - manual_hold if purpose == "auto" else event_budget
+            if self._local_price and self._local_price.model == model_name:
+                expected = _quoted_cost_usd(quote, prompt_tokens, max_completion_tokens)
+                if usage.event_cost_usd + expected > self._settings.event_cost_budget_usd:
+                    raise BudgetExceededError("event cost budget exceeded")
+            if usage.event_tokens + reserved + estimate > auto_limit:
+                raise BudgetExceededError(
+                    "event token budget exceeded",
+                    error_code="budget_exceeded",
+                    details={"scope": "event", "current": usage.event_tokens + reserved,
+                             "limit": event_budget, "metric": "tokens"},
+                )
+            if agent_tokens + estimate > agent_cap:
+                raise BudgetExceededError(
+                    "per-agent token budget exceeded",
+                    error_code="budget_exceeded",
+                    details={"scope": "agent", "current": agent_tokens, "limit": agent_cap},
+                )
+            if usage.system_tokens + reserved + estimate > global_budget:
+                raise BudgetExceededError(
+                    "system token budget exceeded",
+                    error_code="budget_exceeded",
+                    details={"scope": "system", "current": usage.system_tokens + reserved,
+                             "limit": global_budget},
+                )
+            if self._tenant_tokens + estimate > tenant_budget:
+                raise BudgetExceededError(
+                    "tenant daily token budget exceeded",
+                    error_code="budget_exceeded",
+                    details={"scope": "tenant", "tenant_id": tenant_id, "limit": tenant_budget},
+                )
+            device_key = device_id or event_id
+            if self._device_tokens.get(device_key, 0) + estimate > device_budget:
+                raise BudgetExceededError(
+                    "device burst token budget exceeded",
+                    error_code="budget_exceeded",
+                    details={"scope": "device", "device_id": device_key, "limit": device_budget},
+                )
+            self._reservations[attempt_id] = {
+                "event_id": event_id,
+                "agent_name": agent_name,
+                "tokens": estimate,
+                "model_name": model_name,
+                "device_id": device_key,
+            }
+            return {"attempt_id": attempt_id, "reused": False, "tokens": estimate, "price": quote}
+
+    async def mark_pending_reconcile(self, attempt_id: str, reason: str) -> None:
+        reserved = self._reservations.get(attempt_id)
+        if reserved is None:
+            return
+        self._pending_reconcile[attempt_id] = {**reserved, "reason": reason, "status": "待对账"}
+
+    async def _release_reserved(self, event_id: str, tokens: int) -> None:
+        del event_id, tokens
 
     async def charge_tool(
         self,
@@ -258,7 +458,12 @@ class BudgetService:
 
         agent_tokens = int(usage.per_agent.get(agent_name, {}).get("tokens", 0))
 
-        if usage.event_tokens > event_token_budget:
+        reserved = sum(
+            int(item["tokens"])
+            for item in self._reservations.values()
+            if item["event_id"] == event_id
+        )
+        if usage.event_tokens + reserved >= event_token_budget:
             raise BudgetExceededError(
                 "event token budget exceeded",
                 error_code="budget_exceeded",
@@ -271,7 +476,7 @@ class BudgetService:
                     "metric": "tokens",
                 },
             )
-        if usage.event_cost_usd > event_cost_budget:
+        if usage.event_cost_usd >= event_cost_budget:
             raise BudgetExceededError(
                 "event cost budget exceeded",
                 error_code="budget_exceeded",
@@ -284,7 +489,7 @@ class BudgetService:
                     "metric": "cost_usd",
                 },
             )
-        if agent_tokens > per_agent_cap:
+        if agent_tokens >= per_agent_cap:
             raise BudgetExceededError(
                 "per-agent token budget exceeded",
                 error_code="budget_exceeded",
@@ -297,7 +502,7 @@ class BudgetService:
                     "metric": "tokens",
                 },
             )
-        if usage.system_tokens > global_budget:
+        if usage.system_tokens + reserved >= global_budget:
             raise BudgetExceededError(
                 "system token budget exceeded",
                 error_code="budget_exceeded",
@@ -332,6 +537,9 @@ class BudgetService:
             if cost_usd:
                 pipe.hincrbyfloat(event_key, _FIELD_COST_USD, cost_usd)
             pipe.hincrby(event_key, _agent_tokens_field(agent_name), tokens)
+            # Short-lived task counters need no permanent event hash. System usage stays intact.
+            if self._event_ttl_seconds:
+                pipe.expire(event_key, self._event_ttl_seconds)
             await pipe.execute()
         except Exception:  # noqa: BLE001
             self._mark_redis_degraded("charge_llm", event_id)
@@ -526,6 +734,7 @@ class WorkingMemoryBudgetUsageWriter:
 
 __all__ = [
     "BudgetService",
+    "LocalModelPrice",
     "BudgetUsage",
     "BudgetUsageWriter",
     "WorkingMemoryBudgetUsageWriter",

@@ -12,6 +12,7 @@ import { useCeleryInvestigationTasks } from "../../src/hooks/useCeleryInvestigat
 describe("useCeleryInvestigationTasks", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
 

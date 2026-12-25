@@ -12,6 +12,7 @@ import {
 import { NON_TRIGGERABLE_STATUSES } from "./constants";
 import SeverityTag from "./SeverityTag";
 import StatusBadge from "./StatusBadge";
+import { markBoardRefreshed } from "../RealtimeStatus";
 
 interface MemberProps {
   params: BoardParams;
@@ -162,7 +163,10 @@ export default function AlertGroupList({
     setFailed(false);
     listAlertGroups(category, query, signal)
       .then(({ data }) => {
-        if (!signal.aborted) setResult({ data, query });
+        if (!signal.aborted) {
+          setResult({ data, query });
+          markBoardRefreshed();
+        }
       })
       .catch(() => {
         if (!signal.aborted) {
@@ -201,15 +205,22 @@ export default function AlertGroupList({
                 <Col xs={24} lg={10}>
                   <Space wrap size={4}>
                     <SeverityTag severity={group.severity} />
+                    <Typography.Text strong>{group.device_id}</Typography.Text>
                     <Typography.Text strong>{group.event_name}</Typography.Text>
                     {group.rule_id && <Tag color="geekblue" style={{ whiteSpace: "normal" }}>{group.rule_id}</Tag>}
                   </Space>
-                  <div>{group.event_type} · {group.subject || "主体未知"}</div>
+                  <div>{group.event_type} · {group.subject || "主体未知"} · 设备 {group.device_id}</div>
                   <Typography.Text type="secondary">
                     来源：{group.source_product || "未知"} · {group.tenant_id} / {group.device_id}
+                    {group.representative_event_id ? ` · 事件 ${group.representative_event_id}` : ""}
                   </Typography.Text>
                 </Col>
                 <Col xs={24} sm={13} lg={8}>
+                  {category === "alerts" && group.open_count != null && <div>
+                    未关闭 {group.open_count} · 已识别启动 {group.boot_count ?? 0} 次 · 进程代次 {group.process_instance_count ?? 0}
+                    {group.representative_event_id && <Button type="link" size="small"
+                      onClick={() => actions.onDetail(group.representative_event_id!)}>最高风险事件</Button>}
+                  </div>}
                   <div>首次：{stamp(group.first_seen)}</div>
                   <div>最近：{stamp(group.last_seen)}</div>
                 </Col>

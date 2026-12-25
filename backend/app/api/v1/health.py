@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from redis.asyncio import Redis
 
+from app.core.auth import ROLE_ADMIN, Principal, require_roles
 from app.core.celery_health import build_celery_health
-from app.core.auth import ROLE_ADMIN, require_roles
 from app.core.config import Settings, get_settings
 from app.db.session_provider import peek_session_provider, ping_postgres_url
 from app.models.knowledge_release import KNOWLEDGE_QUERY_PLAN_SCHEMA_VERSION
@@ -145,6 +145,42 @@ async def ready(settings: Annotated[Settings, Depends(get_settings)], response: 
           and await check_redis(settings.redis_url) == "ok")
     response.status_code = 200 if ok else 503
     return {"status": "ok" if ok else "unavailable"}
+
+
+@router.get("/ops/correlation")
+async def correlation(
+    response: Response, principal: Annotated[Principal, require_roles(ROLE_ADMIN)]
+) -> dict:
+    """按需读取关联积压，不等待模型或其他健康探测。"""
+    from app.db.session import get_session_factory
+    from app.services.correlation_health import snapshot
+
+    response.headers["Cache-Control"] = "private, no-store"
+    if not principal.tenant_id:
+        raise HTTPException(403, "组织未授权")
+    async with get_session_factory()() as db:
+        return await snapshot(db, principal.tenant_id)
+
+
+@router.get("/ops/correlation/weak/{note_id}")
+async def weak_references(
+    note_id: str,
+    response: Response,
+    principal: Annotated[Principal, require_roles(ROLE_ADMIN)],
+    after: Annotated[str | None, Query(max_length=256)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict:
+    from app.db.session import get_session_factory
+    from app.services.shadow_governance import weak_page
+
+    response.headers["Cache-Control"] = "private, no-store"
+    if not principal.tenant_id:
+        raise HTTPException(403, "组织未授权")
+    async with get_session_factory()() as db:
+        page = await weak_page(db, principal.tenant_id, note_id, after, limit)
+    if page is None:
+        raise HTTPException(404, "窗口或引用已失效")
+    return page
 
 
 @router.get("/ops/health", dependencies=[require_roles(ROLE_ADMIN)])

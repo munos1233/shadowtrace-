@@ -1,6 +1,7 @@
 import IncidentWorkPanel, { EventReferences, WorkStatus } from "../components/IncidentWorkPanel";
 import MappingContext from "../components/event/MappingContext";
-import { useEffect, useState } from "react";
+import { formatWhen } from "../utils/formatWhen";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Alert, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -71,6 +72,8 @@ export default function IncidentListPage() {
   const [total, setTotal] = useState(0);
   const [pendingTotal, setPendingTotal] = useState(0);
   const [crossTotal, setCrossTotal] = useState(0);
+  const snapshot = useRef<string | undefined>(undefined);
+  const [changed, setChanged] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -82,10 +85,18 @@ export default function IncidentListPage() {
     setTotal(0);
     setPendingTotal(0);
     setCrossTotal(0);
-    listIncidents(undefined, page, 20, eventId ? { ...filters, event_id: eventId } : filters)
+    if (page === 1) snapshot.current = undefined;
+    const params = {
+      ...filters,
+      ...(eventId ? { event_id: eventId } : {}),
+      ...(snapshot.current ? { queue_snapshot: snapshot.current } : {}),
+    };
+    listIncidents(undefined, page, 20, params)
       .then((response) => {
         if (!controller.signal.aborted) {
           setFailed(false);
+          snapshot.current = response.data.queue_snapshot ?? undefined;
+          setChanged(Boolean(response.data.queue_changed));
           setOrder(response.data.queue_order ?? []);
           setIncidents(response.data.incidents);
           setPending(response.data.pending);
@@ -138,7 +149,7 @@ export default function IncidentListPage() {
       {row.missing_steps.length > 0 && <div>缺少 {row.missing_steps.join("、")}</div>}
     </> },
     { title: "调查进度", render: (_, row) => <WorkStatus task={row.work} /> },
-    { title: "最近证据", dataIndex: "last_seen", render: (value?: string) => value ? new Date(value).toLocaleString() : "—" },
+    { title: "最近证据", dataIndex: "last_seen", render: (value?: string) => formatWhen(value) },
   ];
   const options = (values: Record<string, string>) => Object.entries(values).map(([value, label]) => ({ value, label }));
   return (
@@ -170,6 +181,7 @@ export default function IncidentListPage() {
       </Form>
       {failed && <Alert type="error" showIcon message="案件列表加载失败"
         action={<Button onClick={() => setAttempt((value) => value + 1)}>重新加载</Button>} />}
+      {changed && <Alert type="warning" showIcon message="调查队列内容已变化，当前页仍按打开时的顺序显示" />}
       <Table<Row> rowKey="incident_id" columns={columns} dataSource={queue}
         scroll={{ x: 1040 }}
         pagination={{ current: page, pageSize: 20, showSizeChanger: false,

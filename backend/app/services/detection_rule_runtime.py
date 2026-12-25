@@ -33,6 +33,7 @@ from app.models.feature_snapshot import (
     FeatureSnapshot,
     FeatureWindowKind,
 )
+from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.cross_context import active, sequence_scope
 from app.services.detection_rule_resolver import (
@@ -128,7 +129,8 @@ class DetectionRuleRuntimeService:
                 "observation scan cost limit exceeded",
                 details={"max_scan": max_scan, "found": len(rows)},
             )
-        return [row_to_behavior_observation(row) for row in rows]
+        observations = [row_to_behavior_observation(row) for row in rows]
+        return await interpret(session, observations) if sequence else observations
 
     async def _load_snapshots(
         self,
@@ -642,22 +644,46 @@ class DetectionRuleRuntimeService:
             items=[row_to_candidate_detection(row) for row in rows],
         )
 
-    async def list_weak_contexts(self, source_tenant_id: str) -> list[dict[str, object]]:
+    async def list_weak_contexts(
+        self, source_tenant_id: str, *, package_id=None, detection_scope_id=None
+    ) -> list[dict[str, object]]:
         async with self._session_factory() as session:
+            note = orm.SequenceWeakContext
+            filters = [note.source_tenant_id == source_tenant_id]
+            if detection_scope_id:
+                filters.append(note.detection_scope_id == detection_scope_id)
+            if package_id:
+                package = await session.get(orm.DetectionRulePackage, package_id)
+                if not package or package.source_tenant_id != source_tenant_id:
+                    return []
+                from sqlalchemy import tuple_
+                keys = [
+                    (r["detection_scope_id"], r["rule_id"], r["rule_version"],
+                     r["match_criteria"]["sequence_hash"])
+                    for r in package.rules if r.get("operator") == "event_sequence"
+                ]
+                filters.append(tuple_(note.detection_scope_id, note.rule_id, note.rule_version,
+                                      note.sequence_hash).in_(keys))
             rows = list(
                 await session.scalars(
                     select(orm.SequenceWeakContext)
                     .where(
-                        orm.SequenceWeakContext.source_tenant_id == source_tenant_id,
+                        *filters,
                         current_evidence(orm.SequenceWeakContext.observation_ids),
                     )
-                    .order_by(orm.SequenceWeakContext.created_at.desc())
+                    .order_by(note.last_seen.desc(), note.note_id)
                     .limit(50)
                 )
             )
         return [
             {
                 "note_id": row.note_id,
+                "reference_count": row.reference_count,
+                "first_seen": row.first_seen,
+                "last_seen": row.last_seen,
+                "has_more": row.reference_count > len(row.observation_ids),
+                "rule_version": row.rule_version,
+                "scope": row.detection_scope_id,
                 "reason": row.reason,
                 "subject_strength": row.subject_strength,
                 "observation_ids": list(row.observation_ids or []),

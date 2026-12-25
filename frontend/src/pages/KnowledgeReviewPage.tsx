@@ -100,7 +100,7 @@ export default function KnowledgeReviewPage() {
   const [kbFilterInput, setKbFilterInput] = useState("");
   const [kbFilter, setKbFilter] = useState<string>();
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
+  const [loadError, setLoadError] = useState<"forbidden" | "failed" | null>(null);
   const [actionReviewId, setActionReviewId] = useState<string | null>(null);
   const [rejectTarget, setRejectTarget] = useState<MemoryReviewItem | null>(null);
   const [rejectReason, setRejectReason] = useState("");
@@ -116,9 +116,11 @@ export default function KnowledgeReviewPage() {
       });
       setItems(response.data.items);
       setTotal(response.data.total);
-      setLoadError(false);
-    } catch {
-      setLoadError(true);
+      setLoadError(null);
+    } catch (err) {
+      setItems([]);
+      setTotal(0);
+      setLoadError(err instanceof ApiError && err.status === 403 ? "forbidden" : "failed");
     } finally {
       setLoading(false);
     }
@@ -384,7 +386,10 @@ export default function KnowledgeReviewPage() {
         </Space>
       </Card>
 
-      {loadError && (
+      {loadError === "forbidden" && (
+        <Alert type="warning" showIcon message="当前账号无权查看知识审核" description="这不是空列表，也不是连接失败。" />
+      )}
+      {loadError === "failed" && (
         <Alert
           type="error"
           showIcon
@@ -398,7 +403,7 @@ export default function KnowledgeReviewPage() {
         />
       )}
 
-      <Card>
+      {!loadError && <Card>
         <Table
           rowKey="review_id"
           columns={columns}
@@ -432,7 +437,7 @@ export default function KnowledgeReviewPage() {
             {hasClosedLoopTypes ? "（含须结案后入队的误报规则 / 历史案例）" : ""}
           </Typography.Text>
         )}
-      </Card>
+      </Card>}
 
       <Modal
         title="拒绝知识候选"

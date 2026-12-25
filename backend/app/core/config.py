@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     llm_primary_model: str = Field(default="mock-model", alias="LLM_PRIMARY_MODEL")
     llm_fallback_models: str = Field(default="", alias="LLM_FALLBACK_MODELS")
     llm_timeout_seconds: int = Field(default=90, alias="LLM_TIMEOUT_SECONDS")
+    tenant_daily_token_budget: int = Field(default=5_000_000, alias="TENANT_DAILY_TOKEN_BUDGET")
+    device_burst_token_budget: int = Field(default=200_000, alias="DEVICE_BURST_TOKEN_BUDGET")
+    manual_review_reserve_tokens: int = Field(default=20_000, alias="MANUAL_REVIEW_RESERVE_TOKENS")
     structured_prompt_fast_fail: bool = Field(
         default=False,
         alias="STRUCTURED_PROMPT_FAST_FAIL",

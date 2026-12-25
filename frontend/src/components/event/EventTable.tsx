@@ -8,6 +8,7 @@
   On 409 (investigation in progress) a warning toast is shown.
 */
 
+import { assessed } from "../../utils/assessment";
 import { useMemo } from "react";
 import { Table, Button, Tag, Tooltip, Typography, Space } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -198,8 +199,11 @@ export default function EventTable({
         key: "risk_score",
         width: 90,
         align: "right" as const,
-        sorter: (a, b) => a.risk_score - b.risk_score,
-        render: (score: number) => {
+        sorter: (a, b) => (assessed(a.assessment_score, a.risk_score) ?? -1)
+          - (assessed(b.assessment_score, b.risk_score) ?? -1),
+        render: (_, record) => {
+          const score = assessed(record.assessment_score, record.risk_score);
+          if (score === undefined) return <Typography.Text type="secondary">未评估</Typography.Text>;
           const color =
             score >= 80 ? "#ff4d4f" : score >= 50 ? "#fa8c16" : "#52c41a";
           return (

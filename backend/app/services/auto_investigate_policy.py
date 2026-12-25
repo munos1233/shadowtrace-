@@ -56,6 +56,10 @@ class AutoInvestigatePolicyService:
     ) -> AutoInvestigateDecision:
         if not self.enabled:
             return AutoInvestigateDecision(False, "disabled")
+        from app.services.budget_service import paid_models_priced
+
+        if not paid_models_priced(self._settings):
+            return AutoInvestigateDecision(False, "price_unknown")
         if not is_mock_source_mode(self._settings.source_mode):
             return AutoInvestigateDecision(False, "source_mode_not_mock_xdr")
         if link_role == _PROVISIONAL_LINK_ROLE:

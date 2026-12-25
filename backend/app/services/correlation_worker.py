@@ -7,10 +7,11 @@ import logging
 import threading
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from typing import Any
 
 from sqlalchemy import String, delete, func, literal_column, select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy.dialects.postgresql import array, insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnClause
@@ -20,6 +21,7 @@ from app.ingestion.audit_sources import AUDIT_PRODUCTS, process_key
 from app.services import case_risk, cross_context
 from app.services import cross_domain_case as cross
 from app.services import incident_publication as publication
+from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
 from app.services.sequence_shadow_follow import advance_shadow
 
@@ -234,6 +236,7 @@ async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]
         )
         rows = await db.stream_scalars(query.execution_options(yield_per=256))
         inputs = [row_to_behavior_observation(row) async for row in rows]
+        await interpret(db, inputs)
         matches = cross._matches(inputs)
         plan = await cross._candidates(db, matches)
         await cross._cases(
@@ -278,7 +281,9 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
             return 0
         batch = (
             await db.execute(
-                select(Entry.observation_id, Entry.attempts)
+                select(
+                    Entry.observation_id, Entry.attempts, Entry.source_tenant_id, Entry.queued_at
+                )
                 .where(Entry.ready_at <= func.now())
                 .order_by(Entry.ready_at, Entry.observation_id)
                 .limit(BATCH)
@@ -287,12 +292,44 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
         ).all()
         if not batch and not tick:
             return 0
-        # 影子序列与案件共享事务锁，先产候选，再挂案件引用。失败保留游标、按周期补算。
+        retry = orm.ShadowRetry
+        retries = (
+            await db.execute(
+                select(retry.observation_id, retry.source_tenant_id)
+                .order_by(retry.queued_at, retry.observation_id)
+                .limit(BATCH)
+            )
+        ).all()
+        pending = {row.observation_id: row.source_tenant_id for row in [*retries, *batch]}
+        progress = {}
+        shadow_start = perf_counter()
+        shadow_failed = False
         try:
             async with db.begin_nested():
-                await advance_shadow(db, factory, datetime.now(UTC))
+                await advance_shadow(
+                    db, factory, datetime.now(UTC), tuple(pending), progress=progress
+                )
+                if retries:
+                    await db.execute(delete(retry).where(retry.observation_id.in_(pending)))
         except Exception:
-            logger.exception("影子序列推进失败，保留游标")
+            logger.exception("影子序列推进失败，保留游标和本批晚到引用")
+            shadow_failed = True
+            if batch:
+                await db.execute(
+                    insert(retry)
+                    .values(
+                        [
+                            dict(
+                                observation_id=item.observation_id,
+                                source_tenant_id=item.source_tenant_id,
+                            )
+                            for item in batch
+                        ]
+                    )
+                    .on_conflict_do_nothing()
+                )
+        online_start = perf_counter()
+        failed = set()
 
         # 出错时二分隔离，保留失败项和退避时间，不让单条坏数据阻塞后续批次。
         async def consume(items: Any) -> None:
@@ -313,6 +350,7 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                     await consume(items[middle:])
                     return
                 item = items[0]
+                failed.add(item.observation_id)
                 delay = min(300, 2 ** min(9, item.attempts))
                 logger.exception("关联组装失败，%d 秒后重试，观察 %s", delay, item.observation_id)
                 await db.execute(
@@ -326,6 +364,40 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
 
         if batch:
             await consume(batch)
+        online_ms = round((perf_counter() - online_start) * 1000, 2)
+        now = datetime.now(UTC)
+        for tenant in set(pending.values()) | set(progress):
+            done = [
+                row
+                for row in batch
+                if row.source_tenant_id == tenant and row.observation_id not in failed
+            ]
+            count = sum(row.source_tenant_id == tenant for row in batch)
+            current = await db.get(orm.CorrelationProgress, tenant)
+            if current is None:
+                current = orm.CorrelationProgress(source_tenant_id=tenant)
+                db.add(current)
+            current.sampled_at = now
+            stats = dict(current.stats or {})
+            detail = progress.get(tenant, {})
+            inputs = detail.get("processed", 0) + detail.get("replayed", 0)
+            stats.update(
+                shadow_failed=shadow_failed,
+                shadow_ms=round((online_start - shadow_start) * 1000, 2),
+                shadow=progress.get(tenant, {}),
+                shadow_run_at=now.isoformat(),
+                shadow_run_status="failed" if shadow_failed or detail.get("errors") else
+                    "succeeded" if inputs else "empty",
+                shadow_input_count=inputs,
+            )
+            if count:
+                stats.update(online_ms=online_ms, processed=len(done), failed=count - len(done))
+            if done:
+                current.completed_at = now
+                stats["max_queue_to_completion_ms"] = max(
+                    0, round((now - min(r.queued_at for r in done)).total_seconds() * 1000)
+                )
+            current.stats = stats
         return len(batch)
 
 

@@ -8,14 +8,14 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
 from app.api.v1.deps import _get_session_factory
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
 from app.db import models as orm
-from app.services import cross_context, cross_domain_case
+from app.services import cross_context, cross_domain_case, investigation_queue
 from app.services import incident_work as work
 from app.services.incident_model_review import case_version
 from app.services.incident_publication import current_evidence
@@ -56,6 +56,8 @@ class IncidentDetail(IncidentSummary):
 
 
 class IncidentListResponse(BaseModel):
+    queue_snapshot: str | None = None
+    queue_changed: bool = False
     queue_order: list[str] = Field(default_factory=list)
     incidents: list[IncidentSummary]
     pending: list[dict[str, Any]]
@@ -178,6 +180,9 @@ async def list_incidents(
     until: AwareDatetime | None = None,
     priority: bool = False,
     event_id: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+    queue_snapshot: Annotated[
+        str | None, Query(min_length=32, max_length=32, pattern="^[A-Za-z0-9_-]+$")
+    ] = None,
 ) -> IncidentListResponse:
     scope = _scope(principal)
     if tenant_id is not None and tenant_id != principal.tenant_id:
@@ -256,12 +261,16 @@ async def list_incidents(
         cross = orm.CrossDomainIncident
         plans = {cross: filtered(cross)}
         queue = []
+        token, changed = None, False
+        totals = {}
         if priority:
-            # 仅合并已授权的轻量引用，统一分页后才读取两类案件的展示字段。
             def keys(table):
                 query, status, late = plans[table]
                 return query.with_only_columns(
                     table.incident_id,
+                    table.publication_version.label("version"),
+                    status.label("state"),
+                    query.selected_columns.work_revision.label("revision"),
                     table.last_seen,
                     (status == "resolved").label("closed"),
                     (status == "escalated").label("escalated"),
@@ -270,35 +279,37 @@ async def list_incidents(
                     maintain_column_froms=True,
                 )
 
-            combined = keys(cross).subquery()
-            c = combined.c
-            queue = list(
-                await session.scalars(
-                    select(c.incident_id)
-                    .order_by(
-                        c.closed,
-                        c.escalated.desc(),
-                        c.late.desc(),
-                        c.score.desc(),
-                        c.last_seen.desc(),
-                        c.incident_id,
-                    )
-                    .offset(start)
-                    .limit(page_size)
-                )
+            combined = keys(cross).add_columns(literal("cross").label("family")).subquery()
+            queue, counts, token, changed = await investigation_queue.page_of(
+                session,
+                combined,
+                principal=principal,
+                devices=devices,
+                filters=[
+                    device, account, rule, asset, investigator, state, risk, overdue,
+                    since, until, event_id,
+                ],
+                page=page,
+                size=page_size,
+                token=queue_snapshot,
             )
+            totals = {"cross": counts[1]}
 
         async def fetch(table):
             query = plans[table][0]
-            count = await session.scalar(
-                select(func.count()).select_from(
-                    query.with_only_columns(
-                        table.incident_id, maintain_column_froms=True
-                    ).subquery()
+            count = (
+                totals["cross"]
+                if priority
+                else await session.scalar(
+                    select(func.count()).select_from(
+                        query.with_only_columns(
+                            table.incident_id, maintain_column_froms=True
+                        ).subquery()
+                    )
                 )
             )
             if priority:
-                query = query.where(table.incident_id.in_(queue))
+                query = query.where(table.incident_id.in_(queue or [""]))
             else:
                 query = (
                     query.order_by(table.last_seen.desc(), table.incident_id)
@@ -313,6 +324,8 @@ async def list_incidents(
         cross_domain_total, cross_rows = await fetch(cross)
     _check_scope(principal, scope)
     return IncidentListResponse(
+        queue_snapshot=token,
+        queue_changed=changed,
         queue_order=queue,
         incidents=[],
         cross_domain=[
@@ -362,6 +375,37 @@ async def update_work(
         return await work.transition(db, principal, incident_id, decision)
 
 
+@router.get("/incidents/behavior-coverage")
+async def get_behavior_coverage(
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+    device: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+) -> dict[str, Any]:
+    """按当前组织汇总账号、业务、上传、模型和影子规则状态。"""
+    from app.services.behavior_coverage import snapshot
+
+    async with session_factory() as session:
+        return await snapshot(
+            session,
+            tenant_id=principal.tenant_id,
+            device_id=device,
+        )
+
+
+@router.get("/incidents/audit-health")
+async def get_audit_health(
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+    device: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+) -> dict[str, Any]:
+    from app.ingestion.trusted_audit import source_health
+
+    async with session_factory() as session:
+        return await source_health(
+            session, None, device_id=device, tenant_id=principal.tenant_id
+        )
+
+
 @router.get("/cross-domain-incidents/{incident_id}/coverage")
 async def get_case_coverage(
     incident_id: str,
@@ -402,6 +446,8 @@ async def get_cross_domain_incident(
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
     weak_after: Annotated[str | None, Query(max_length=1024)] = None,
     weak_limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    background_page: Annotated[int, Query(ge=1, le=2**31 - 1)] = 1,
+    context_version: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
 ) -> dict[str, Any]:
     scope = _scope(principal)
     tenant = principal.tenant_id
@@ -425,6 +471,13 @@ async def get_cross_domain_incident(
         if result is None:
             raise HTTPException(404, "案件不存在")
         row, task = result
+        if (
+            background_page > 1 or context_version is not None
+        ) and context_version != row.context_version:
+            raise HTTPException(409, "背景记录已更新，请重新读取")
+        background = await cross_domain_case.background_page(
+            session, row, background_page, 10, devices
+        )
         after = None
         if weak_after is not None:
             try:
@@ -486,6 +539,7 @@ async def get_cross_domain_incident(
         "timeline": list(row.timeline or []),
         "work": task,
         "security_event_ids": sorted(linked),
+        "background": background,
         "weak_context": context,
         "weak_context_count": len(context),
         "weak_context_next": cursor,
@@ -532,6 +586,43 @@ async def get_incident(
         security_event_ids=[],
         candidate_ids=list(row.candidate_ids or []),
     )
+
+
+@router.get("/incidents/{incident_id}/work-history")
+async def get_work_history(
+    incident_id: str,
+    version: Annotated[int, Query(ge=1, le=2**63 - 1)],
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+    before: Annotated[int | None, Query(ge=1, le=2**31 - 1)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> dict[str, Any]:
+    tenant = principal.tenant_id
+    table = orm.CrossDomainIncident
+    current = select(table.incident_id).where(
+        table.source_tenant_id == tenant,
+        table.incident_id == incident_id,
+        table.publication_version == version,
+        current_evidence(table.observation_ids),
+    )
+    retired = select(orm.IncidentRevision.incident_id).where(
+        orm.IncidentRevision.source_tenant_id == tenant,
+        orm.IncidentRevision.incident_id == incident_id,
+        orm.IncidentRevision.revision == version,
+    )
+    async with session_factory() as db:
+        if not await db.scalar(current) and not await db.scalar(retired):
+            raise HTTPException(404, "案件版本不可访问")
+        from types import SimpleNamespace
+
+        row = SimpleNamespace(
+            incident_id=incident_id, publication_version=version, source_tenant_id=tenant
+        )
+        rows = await work.history(db, row, before, limit + 1)
+    return {
+        "history": rows[:limit],
+        "before": rows[limit - 1]["revision"] if len(rows) > limit else None,
+    }
 
 
 @router.get("/incidents/{incident_id}/revisions")
