@@ -1513,7 +1513,7 @@ async def _delivery_approval(db, certificates, engine, sync, approver):
     from app.api.v1 import actions, schemas
     from app.core.errors import ShadowTraceError
 
-    root = Path(__file__).resolve().parents[4]
+    root = Path(os.environ.get("EDR_PROBE_REPO", Path(__file__).resolve().parents[4]))
     requester = Principal(subject="export-reviewer", tenant_id="ohos", roles=["analyst"])
     runner = await asyncio.create_subprocess_exec(
         "bash",

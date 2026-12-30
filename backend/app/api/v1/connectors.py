@@ -262,7 +262,7 @@ async def probe_operations(device_id: str, principal: ReadPrincipal, event_id: s
                 raise HTTPException(404, "Probe event not found")
     operations = []
     for op, reason in sorted(catalog["operations"].items()):
-        hint = {}
+        hint: dict[str, Any] = {}
         if not may_approve or (op == "COLLECT_EVIDENCE" and not policy.can(principal, "evidence", device_id)):
             reason = reason or "probe_approval_required"
         elif not reason and event is not None:

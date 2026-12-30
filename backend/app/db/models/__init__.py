@@ -18,6 +18,7 @@ from app.db.models.actions import (
     ProbeEvidenceDownloadAudit,
     ProbeUplinkReceipt,
 )
+from app.db.models.autonomy import AutonomyWork, FleetAudit, FleetState
 from app.db.models.base import _TS, Base
 from app.db.models.events import (
     DataQualityError,
@@ -122,6 +123,9 @@ __all__ = [
     "AuditAccountBaseline",
     "AuditBaselineNote",
     "AuditSessionBaseline",
+    "AutonomyWork",
+    "FleetAudit",
+    "FleetState",
     "Base",
     "BehaviorObservation",
     "BehaviorObservationProjectionFailure",

@@ -28,6 +28,7 @@ from app.models.enums import ExecutionSubstate
 from app.models.execution import ActionExecutionJob, ExecutionSummary
 from app.models.report import InvestigationReport
 from app.models.security_event import EventSummary
+from app.models.side_effect_convergence import SideEffectConvergenceSummary
 from app.models.source import SourceObjectState
 
 
@@ -63,6 +64,7 @@ class EventContext(BaseModel):
 
     # --- action effect family ---
     execution_summary: ExecutionSummary | None = None
+    side_effect_convergence: SideEffectConvergenceSummary | None = None
     execution_jobs: list[ActionExecutionJob] = Field(default_factory=list)
     verification_result: dict[str, Any] | None = None
     rollback_results: list[dict[str, Any]] = Field(default_factory=list)

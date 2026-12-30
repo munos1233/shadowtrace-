@@ -20,7 +20,7 @@ from app.core.errors import (
     WritebackConflictError,
     WritebackUnsupportedError,
 )
-from app.core.event_bus import EventBus
+from app.core.event_bus import EventBus, writeback_payload
 from app.core.guardrails import OutboundDispositionGuard
 from app.core.metrics import observe_writeback_queue_age
 from app.db import models as orm
@@ -151,7 +151,7 @@ class OutboxWorker:
     async def _claim_batch(self, *, limit: int) -> list[str]:
         now = datetime.now(UTC)
         claimed: list[str] = []
-        paused_updates: list[tuple[str, str]] = []
+        paused_updates: list[tuple[str, str, str]] = []
         async with self._service._session_factory() as session:
             async with session.begin():
                 rows = (
@@ -223,7 +223,7 @@ class OutboxWorker:
                             action,
                             WritebackStatus.UNKNOWN.value,
                         )
-                        paused_updates.append((row.event_id, row.writeback_id))
+                        paused_updates.append((row.event_id, row.disposition_id, row.writeback_id))
                         continue
                     validate_outbox_delivery_transition(
                         current,
@@ -236,13 +236,13 @@ class OutboxWorker:
                     if row.created_at is not None:
                         observe_writeback_queue_age((now - row.created_at).total_seconds())
                     claimed.append(row.outbox_id)
-        for event_id, writeback_id in paused_updates:
+        for event_id, disposition_id, writeback_id in paused_updates:
             await self._service._sync_writeback_summary(event_id)
             await self._service._maybe_resume(event_id)
             if self._service._bus is not None:
                 await self._service._bus.publish_event(
                     event_id,
                     "writeback_updated",
-                    {"writeback_id": writeback_id, "status": WritebackStatus.UNKNOWN.value},
+                    writeback_payload(disposition_id, writeback_id, WritebackStatus.UNKNOWN),
                 )
         return claimed

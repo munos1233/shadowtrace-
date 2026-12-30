@@ -1116,6 +1116,37 @@ def build_source_alert(translated: TranslatedProbeEvent) -> SourceAlert:
             normalized["bundle_name"] = bundle
     if event.entities.files and event.entities.files[0].path:
         normalized["path"] = event.entities.files[0].path
+    permission = attrs.get("permission_name")
+    if isinstance(permission, str) and permission in (
+        "ohos.permission.CAMERA", "ohos.permission.MICROPHONE"
+    ):
+        normalized["sensor"] = permission.rsplit(".", 1)[1]
+    path = normalized.get("path")
+    if isinstance(path, str) and path.startswith("/") and not set(path.split("/")[1:]) & {
+        "", ".", ".."
+    }:
+        parent = path.rpartition("/")[0]
+        if parent:
+            normalized["watch_directory"] = parent
+        # 只认探针协议允许的 inbox 对象，不能将一般业务路径转成隔离命令。
+        payload = translated.raw_payload.get("payload")
+        if isinstance(payload, dict) and "stagingId" in payload:
+            from app.adapters.ohos_probe.command import (
+                ProbeCommandValidationError,
+                validate_and_normalize_operation,
+            )
+
+            staged = {
+                "path": path,
+                "stagingId": payload["stagingId"],
+                "sha256": payload.get("sha256"),
+            }
+            try:
+                checked = validate_and_normalize_operation("QUARANTINE_FILE", staged)
+            except ProbeCommandValidationError:
+                pass
+            else:
+                normalized["staged_object"] = checked["params"]
     if source_ip:
         normalized["dst_ip"] = source_ip
     if event.entities.domains and event.entities.domains[0].fqdn:

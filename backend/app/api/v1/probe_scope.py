@@ -46,6 +46,11 @@ async def enforce_probe_scope(request: Request) -> None:
             origin or request.headers.get("cookie")
         ) and origin not in get_settings().configured_socketio_cors_origins():
             raise HTTPException(403, "请求来源未授权")
+    if path in ("/fleet/circuit-breaker", "/fleet/circuit-breaker/reset"):
+        if (grants.ops and grants.read == policy.devices and
+                principal.has_any_role([ROLE_ADMIN])):
+            return
+        raise HTTPException(403, "需要全车队运维授权")
     if method == "GET" and path in ("/events", "/connectors", "/approvals/pending", "/access"):
         return
     if method == "GET" and path in (

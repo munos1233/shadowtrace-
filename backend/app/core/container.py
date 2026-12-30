@@ -254,6 +254,11 @@ class RuntimeContainer:
     # High-level convenience accessors (used directly or via deps proxy)
     # ------------------------------------------------------------------ #
 
+    def get_context_compressor(self) -> Any:
+        from app.core.context_compressor import ContextCompressor
+
+        return self.get_process_service("context_compressor", ContextCompressor)
+
     def get_redis(self) -> RedisClient:
         return self.get_loop_service(
             "redis_client",

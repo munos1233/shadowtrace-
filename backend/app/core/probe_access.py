@@ -219,7 +219,23 @@ async def probe_dispatch_allowed(
         )),
         source.normalized["source_event_name"].astext == "PROC_EXEC",
     ))).first()
-    if latest and (
+    recovery = False
+    if approval_id:
+        record = await db.get(orm.ApprovalRecordORM, approval_id)
+        detail = (record.detail or {}).get("autonomy") if record else None
+        if detail:
+            from app.services.probe_autonomy import still_allowed
+
+            action = await db.get(orm.Action, action_id)
+            if not action or not await still_allowed(db, action, detail):
+                return False
+            if action.action_category == "rollback":
+                from app.services.probe_compensation import can_deliver
+
+                recovery = await can_deliver(db, action, device_id)
+                if not recovery:
+                    return False
+    if latest and not recovery and (
         evidence_port.projection_denial(latest[0])
         or evidence_port.withdrawn(evidence_port.current_frame(latest[0]) or latest[1])
     ):

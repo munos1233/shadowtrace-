@@ -47,6 +47,7 @@ FIELD_OWNERSHIP: dict[str, str] = {
     "execution_substate": "WorkflowRuntimeService",
     "manual_hold": "ManualResolutionService",
     "execution_summary": "ActionExecutionService",
+    "side_effect_convergence": "StateMachineService",
     "execution_jobs": "ActionExecutionService",
     "verification_result": "VerifyAgent",
     "rollback_results": "RollbackService",

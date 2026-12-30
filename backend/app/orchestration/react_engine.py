@@ -349,6 +349,7 @@ class ReActEngine:
         trace_sink: ReActTraceSink | None = None,
         confidence_threshold: float = CONFIDENCE_THRESHOLD,
         tool_call_budget: int = DEFAULT_TOOL_CALL_BUDGET,
+        context_compressor: Any | None = None,
         agent_name: str = "react_engine",
     ) -> None:
         if tool_call_budget < 0:
@@ -358,6 +359,9 @@ class ReActEngine:
         self._trace_sink = trace_sink
         self._confidence_threshold = confidence_threshold
         self._tool_call_budget = tool_call_budget
+        from app.core.container import get_runtime_container
+
+        self._compressor = context_compressor or get_runtime_container().get_context_compressor()
         self._agent_name = agent_name
 
     async def _guard_converged_result(
@@ -696,7 +700,7 @@ class ReActEngine:
             LLMMessage(role="user", content=observation),
         ]
         response = await self._llm.chat(
-            messages,
+            self._compressor.prepare(messages, self._agent_name),
             event_id=event_id,
             agent_name=self._agent_name,
             prompt_key=REACT_THINK_PROMPT_KEY,
@@ -752,7 +756,7 @@ class ReActEngine:
             ),
         ]
         response = await self._llm.chat(
-            messages,
+            self._compressor.prepare(messages, self._agent_name),
             event_id=event_id,
             agent_name=self._agent_name,
             prompt_key=REACT_REFLECT_PROMPT_KEY,
@@ -773,6 +777,26 @@ class ReActEngine:
     # ------------------------------------------------------------------ #
 
     def _build_observation(self, goal: str, context: dict[str, Any], previous_summary: str) -> str:
+        import json
+
+        from app.core.config import get_settings
+        from app.core.context_compressor import record_compression
+        from app.core.llm.base import estimate_tokens
+
+        limit = min(get_settings().context_input_tokens, get_settings().per_agent_token_cap)
+        budget = limit - estimate_tokens(goal + previous_summary) - min(512, limit // 3)
+        # 不因启用压缩而把原始帧、凭据或其他内部工作记忆送给模型。
+        keys = (
+            "event_id", "observation", "evidence_summary", "gaps", "event",
+            "disposition_only_intent", "execution_substate", "evidence_list", "evidence_output",
+        )
+        prompt = {key: context[key] for key in keys if key in context}
+        raw = json.dumps(prompt, ensure_ascii=False, default=str)
+        if estimate_tokens(raw) > budget or any(k in prompt for k in keys[4:]):
+            payload = self._compressor.fit_context(prompt, budget)
+            body = json.dumps(payload, ensure_ascii=False, default=str)
+            record_compression(self._agent_name, estimate_tokens(raw), estimate_tokens(body))
+            return f"Goal: {goal}\nPrevious: {previous_summary}\nContext:\n{body}"
         parts = [f"Goal: {goal}"]
         for key in ("event_id", "observation", "evidence_summary", "gaps"):
             value = context.get(key)

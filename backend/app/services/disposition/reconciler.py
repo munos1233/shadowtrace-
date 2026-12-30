@@ -14,7 +14,7 @@ from app.adapters.disposition.base import BaseDispositionAdapter
 from app.adapters.disposition.error_classification import is_deterministic_adapter_rejection_code
 from app.adapters.registry import DispositionAdapterRegistry
 from app.core.errors import EventNotFoundError, ValidationError, WritebackConflictError
-from app.core.event_bus import EventBus
+from app.core.event_bus import EventBus, writeback_payload
 from app.core.guardrails import OutboundDispositionGuard
 from app.core.metrics import record_writeback, record_writeback_retry
 from app.core.telemetry import disposition_span
@@ -532,7 +532,7 @@ class DispositionReconcilerMixin:
                         outbox.next_retry_at = None
                 action = await session.get(orm.Action, outbox.action_id, with_for_update=True)
                 _mirror_writeback_status_to_action(action, status.value)
-                event_id = outbox.event_id
+                event_id, disposition_id = outbox.event_id, outbox.disposition_id
                 adapter_label = self._adapter_label(outbox)
         record_writeback(status=status.value, adapter=adapter_label)
         await self._sync_writeback_summary(event_id)
@@ -541,7 +541,7 @@ class DispositionReconcilerMixin:
             await self._bus.publish_event(
                 event_id,
                 "writeback_updated",
-                {"writeback_id": writeback_id, "status": status.value},
+                writeback_payload(disposition_id, writeback_id, status),
             )
 
     async def resolve_writeback(
@@ -590,7 +590,7 @@ class DispositionReconcilerMixin:
                 current_status = WritebackStatus(
                     outbox.latest_writeback_status or WritebackStatus.UNKNOWN.value
                 )
-                event_id = outbox.event_id
+                event_id, disposition_id = outbox.event_id, outbox.disposition_id
                 adapter_label = self._adapter_label(outbox)
                 # Idempotency guard (ISSUE-064): If the outbox already
                 # reached the target terminal status (e.g. CONFIRMED from
@@ -698,7 +698,7 @@ class DispositionReconcilerMixin:
                 await self._bus.publish_event(
                     event_id,
                     "writeback_updated",
-                    {"writeback_id": writeback_id, "status": target.value},
+                    writeback_payload(disposition_id, writeback_id, target),
                 )
             return target
         record_writeback(status=target.value, adapter=adapter_label)
@@ -715,7 +715,7 @@ class DispositionReconcilerMixin:
             await self._bus.publish_event(
                 event_id,
                 "writeback_updated",
-                {"writeback_id": writeback_id, "status": target.value},
+                writeback_payload(disposition_id, writeback_id, target),
             )
         return target
 
@@ -925,10 +925,9 @@ class DispositionReconcilerMixin:
                     await self._bus.publish_event(
                         claim.event_id,
                         "writeback_updated",
-                        {
-                            "writeback_id": claim.writeback_id,
-                            "status": WritebackStatus.UNKNOWN.value,
-                        },
+                        writeback_payload(
+                            claim.disposition_id, claim.writeback_id, WritebackStatus.UNKNOWN
+                        ),
                     )
                 continue
             if event_id is not None:
@@ -938,7 +937,7 @@ class DispositionReconcilerMixin:
                     await self._bus.publish_event(
                         event_id,
                         "writeback_updated",
-                        {"writeback_id": claim.writeback_id, "status": status.value},
+                        writeback_payload(claim.disposition_id, claim.writeback_id, status),
                     )
             if applied:
                 reconciled += 1

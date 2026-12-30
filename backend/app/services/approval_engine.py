@@ -184,7 +184,7 @@ def _persist_idempotency_detail(
     record.detail = detail
 
 
-def _probe_requires_operator(action: Action) -> bool:
+def _is_probe_operation(action: Action) -> bool:
     source = action.disposition_source_ref
     return (
         action.execution_owner is ExecutionOwner.XDR_MANAGED
@@ -212,7 +212,7 @@ def evaluate_hard_gates(
         and action.tool_name != TERMINAL_DISPOSITION_TOOL
     ):
         if action.tool_name not in manifest.allowed_operations and (
-            action.tool_name == "UPDATE_IOC_RULES" or not _probe_requires_operator(action)
+            action.tool_name == "UPDATE_IOC_RULES" or not _is_probe_operation(action)
         ):
             return ApprovalDecision(
                 decision=ApprovalDecisionKind.AUTO_REJECT,
@@ -258,7 +258,7 @@ def evaluate_hard_gates(
             reason=f"writeback readiness={readiness.value} requires human review",
         )
 
-    if action.action_level in AUTO_APPROVABLE_ACTION_LEVELS and not _probe_requires_operator(action):
+    if action.action_level in AUTO_APPROVABLE_ACTION_LEVELS and not _is_probe_operation(action):
         if not manifest.supports_idempotency or not manifest.supports_lookup_by_idempotency:
             return ApprovalDecision(
                 decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
@@ -443,7 +443,26 @@ class ApprovalEngine:
         gate = evaluate_hard_gates(action, manifest=self._manifest)
         if gate is not None:
             decision = gate
-        elif _probe_requires_operator(action):
+        elif action.disposition_source_ref and (
+            action.disposition_source_ref.source_product in PROBE_PRODUCTS
+        ):
+            if _is_probe_operation(action) and get_settings().probe_autonomy_enabled:
+                async with self._session_factory() as session, session.begin():
+                    event = await session.get(
+                        orm.SecurityEvent, action.event_id, with_for_update=True
+                    )
+                    row = await session.get(orm.Action, action.action_id, with_for_update=True)
+                    if (not row or not event or row.status != "pending"
+                            or probe_action_digest(row) != probe_action_digest(action)):
+                        raise ApprovalDecisionConflictError("自动审批对象已变化")
+                    decision = await self.stage_autonomy(
+                        session, row, event, {"engine":"workflow"}, cycle=approval_cycle
+                    )
+                if decision.decision is ApprovalDecisionKind.REQUIRE_APPROVAL:
+                    await self._ensure_event_waiting_approval(action.event_id)
+                    await self._publish_approval_required(action, approval_cycle)
+                await self._apply_evaluation(action, decision, advance_plan=advance_plan)
+                return decision
             decision = ApprovalDecision(
                 decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
                 rule_applied="probe_manual_only",
@@ -585,6 +604,60 @@ class ApprovalEngine:
             await self._maybe_advance_plan(event_id, await self._latest_revision(event_id))
         return touched_events
 
+    async def stage_autonomy(
+        self, session: AsyncSession, row: orm.Action, event: orm.SecurityEvent,
+        assessment: dict[str, Any], *, cycle: int = 1,
+        preview: dict[str, Any] | None = None, source_id: str | None = None,
+    ) -> ApprovalDecision:
+        from app.services.probe_autonomy import authorize, bind, record_decision
+
+        action = _action_from_orm(row)
+        gate = evaluate_hard_gates(action, manifest=self._manifest)
+        reason, detail = await authorize(session, event, row, assessment, gate is None)
+        decision = gate or ApprovalDecision(
+            decision=(ApprovalDecisionKind.REQUIRE_APPROVAL if reason
+                      else ApprovalDecisionKind.AUTO_APPROVE),
+            rule_applied=reason or "probe_" + detail["tier"],
+            reason=reason or "已核对策略、证据、目标、窗口和车队配额",
+        )
+        record = await self._upsert_record(session, action, decision, cycle)
+        if preview:
+            scope = (record.detail or {}).get("reviewed_scope", {})
+            if any(scope.get(k) != preview.get(k)
+                   for k in ("target_state_version", "revocation_version")):
+                raise ApprovalDecisionConflictError("自动审批对象或授权已变化")
+            record.detail = {
+                **(record.detail or {}),
+                "manual_draft": preview,
+                "source_record_id": source_id,
+            }
+        approved = decision.decision is ApprovalDecisionKind.AUTO_APPROVE
+        if approved:
+            principal = bind(record, row, detail, get_settings().probe_autonomy_subject)
+            if detail.get("fact") and row.tool_name == "ADD_APP_RUNNING_CONTROL_RULE":
+                from app.services.auto_investigate_policy import _normalized_snapshot
+
+                record.detail = {
+                    **(record.detail or {}),
+                    "approved_application_evidence": _normalized_snapshot(event)[
+                        "probe_policy_evidence"
+                    ],
+                }
+        await record_decision(session, row, record, detail)
+        if approved:
+            row.auto_execute = True
+            row.updated_at = datetime.now(UTC)
+            await session.flush()
+            await self._set_action_status(session, action, ActionStatus.APPROVED,
+                                          has_approval_evidence=True)
+            if preview:
+                await self._enqueue_manual_draft(session, row, record, principal, record.decided_at)
+        else:
+            target = (ActionStatus.REJECTED if decision.decision is ApprovalDecisionKind.AUTO_REJECT
+                      else ActionStatus.WAITING_APPROVAL)
+            await self._set_action_status(session, action, target)
+        return decision
+
     async def stage_manual_draft(self, session, row, preview, source_id):
         # 动作与审批记录使用创建方的同一事务，避免半成品。
         action = _action_from_orm(row)
@@ -594,7 +667,11 @@ class ApprovalEngine:
         if any(record.detail.get("reviewed_scope", {}).get(k) != preview.get(k)
                for k in ("target_state_version", "revocation_version")):
             raise ApprovalDecisionConflictError("送审期间对象或授权发生变化")
-        record.detail = {**record.detail, "manual_draft": preview, "source_record_id": source_id}
+        record.detail = {
+            **(record.detail or {}),
+            "manual_draft": preview,
+            "source_record_id": source_id,
+        }
         await self._set_action_status(session, action, ActionStatus.WAITING_APPROVAL)
         await session.flush()
         return _action_from_orm(row)
@@ -606,7 +683,12 @@ class ApprovalEngine:
         except Exception:
             logging.getLogger(__name__).exception("人工处置审批通知失败 %s", action.action_id)
 
-    async def _enqueue_manual_draft(self, session, row, record, principal, now):
+    async def _enqueue_manual_draft(
+        self, session: AsyncSession, row: orm.Action, record: ApprovalRecordORM,
+        principal: Any, now: datetime | None,
+    ) -> None:
+        if now is None or not record.detail:
+            raise ApprovalDecisionConflictError("缺少审批时间或凭据")
         from app.adapters.factory import disposition_provider_name
         from app.api.v1.deps import get_disposition_sync
         from app.core.probe_access import probe_dispatch_allowed
@@ -620,7 +702,8 @@ class ApprovalEngine:
         event = await session.get(orm.SecurityEvent, row.event_id, with_for_update=True)
         if (locator is None or source is None or event is None
                 or source_id != event.current_primary_source_record_id
-                or event.closed_at is not None or row.superseded_by_revision is not None
+                or (event.closed_at is not None and row.action_category != "rollback")
+                or row.superseded_by_revision is not None
                 or any(getattr(locator, k) != getattr(source, k) for k in (
                     "source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id"))
                 or not await probe_dispatch_allowed(session, row.event_id, row.action_id,

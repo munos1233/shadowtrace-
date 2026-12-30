@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import (
     BigInteger,
+    ColumnElement,
     String,
     Text,
     and_,
@@ -340,7 +341,8 @@ def _parameter_bucket(field, seen):
     ms = case((at.op("~")("^[1-9][0-9]{12}$"), cast(at, BigInteger)))
     event_ms = extract("epoch", seen) * 1000
     valid = and_(
-        field("source_event_name") == get_parameter_view_port().parameter_event_name, (event_ms - ms).between(0, 2000)
+        field("source_event_name") == get_parameter_view_port().parameter_event_name,
+        (event_ms - ms).between(0, 2000),
     )
     return cast(func.floor(case((valid, ms), else_=event_ms) / (1000 * BUCKET_SECONDS)), BigInteger)
 
@@ -586,11 +588,15 @@ async def _page(db: AsyncSession, stmt: Any, filters: BoardFilters) -> tuple[lis
 
 
 def _source_field(key: str) -> Any:
-    return _project_field(SourceObject.normalized, key, func.nullif(SourceObject.normalized[key].astext, ""))
+    return _project_field(
+        SourceObject.normalized, key, func.nullif(SourceObject.normalized[key].astext, "")
+    )
 
 
 def _source_seen() -> Any:
-    return func.coalesce(SourceObject.source_updated_at, SourceObject.ingested_at, SourceObject.created_at)
+    return func.coalesce(
+        SourceObject.source_updated_at, SourceObject.ingested_at, SourceObject.created_at
+    )
 
 
 def _telemetry_event_name() -> Any:
@@ -725,8 +731,27 @@ def _window_lateral(filters: BoardFilters):
 
 
 def _telemetry_select(
-    table, conditions, first, last, occurrences, *, include_unstamped: bool = False
+    table,
+    conditions,
+    first,
+    last,
+    occurrences,
+    *,
+    include_unstamped: bool = False,
+    member_detail: bool = False,
 ):
+    # 只有按桶钻取成员才读取规范化参数。聚合和计数继续走看板列，避免全表解析 JSON。
+    parameters = (
+        _parameter_columns(_source_field)
+        if member_detail
+        else (
+            SourceObject.board_parameter_key.label("parameter_key"),
+            null().label("parameter_batch"),
+            null().label("parameter_sequence"),
+            null().label("parameter_transition"),
+            null().label("parameter_risk"),
+        )
+    )
     if not include_unstamped:
         return select(
             SourceObject.source_tenant_id.label("tenant_id"),
@@ -745,11 +770,7 @@ def _telemetry_select(
             func.coalesce(SourceObject.board_clock_segment, "").label("clock_segment"),
             func.coalesce(SourceObject.board_rule_revision, "").label("rule_revision"),
             func.coalesce(SourceObject.board_gap_reason, "").label("gap_reason"),
-            SourceObject.board_parameter_key.label("parameter_key"),
-            null().label("parameter_batch"),
-            null().label("parameter_sequence"),
-            null().label("parameter_transition"),
-            null().label("parameter_risk"),
+            *parameters,
             null().label("command_role"),
             null().label("command_generation"),
             null().label("explicit_option"),
@@ -801,11 +822,7 @@ def _telemetry_select(
         func.coalesce(SourceObject.board_clock_segment, "").label("clock_segment"),
         func.coalesce(SourceObject.board_rule_revision, "").label("rule_revision"),
         func.coalesce(SourceObject.board_gap_reason, "").label("gap_reason"),
-        SourceObject.board_parameter_key.label("parameter_key"),
-        null().label("parameter_batch"),
-        null().label("parameter_sequence"),
-        null().label("parameter_transition"),
-        null().label("parameter_risk"),
+        *parameters,
         null().label("command_role"),
         null().label("command_generation"),
         null().label("explicit_option"),
@@ -922,11 +939,12 @@ def _telemetry_rows(
     )
     if filters.start_time is None and filters.end_time is None:
         return _telemetry_select(
-            base_table, conditions, seen, end, occurrences, include_unstamped=include_unstamped
+            base_table, conditions, seen, end, occurrences, include_unstamped=include_unstamped,
+            member_detail=bucket_ordinal is not None,
         ).subquery()
 
     valid = SourceObject.board_window_valid.is_(True)
-    contained = [valid]
+    contained: list[ColumnElement[bool]] = [valid]
     if filters.start_time is not None:
         contained.append(seen >= filters.start_time)
         conditions.append(end >= filters.start_time)
@@ -943,6 +961,7 @@ def _telemetry_rows(
         end,
         occurrences,
         include_unstamped=include_unstamped,
+        member_detail=bucket_ordinal is not None,
     )
     expanded_rows = _telemetry_select(
         base_table.join(window, true()),
@@ -951,6 +970,7 @@ def _telemetry_rows(
         func.coalesce(window.c.last_at, seen),
         func.coalesce(window.c.total, occurrences),
         include_unstamped=include_unstamped,
+        member_detail=bucket_ordinal is not None,
     )
     return union_all(contained_rows, expanded_rows).subquery()
 
@@ -1176,7 +1196,7 @@ async def _telemetry_live_buckets_paged(
         int(cursor[0].timestamp()) // BUCKET_SECONDS if cursor is not None else None
     )
     for key in sorted(live_buckets):
-        # 游标只取 last_seen <= cur_last 的组；board_seen_at >= bucket * BUCKET_SECONDS > cur_last 的桶不可能命中。
+        # 只取 last_seen <= cur_last 的组。起点在游标之后的桶不可能命中。
         if cursor_bucket is not None and key[2] > cursor_bucket:
             continue
         by_ordinal.setdefault(key[2], []).append(key)
@@ -1207,7 +1227,7 @@ async def _telemetry_live_buckets_paged(
             if ordinals[idx] >= cutoff_bucket:
                 chunk_size = min(chunk_size * 2, 16)
                 continue
-            # 剩余桶序号均严格小于 cutoff_bucket，仅用索引探查可能跨边界 (board_last_at >= cutoff_last) 的脏桶。
+            # 剩余桶均早于 cutoff_bucket，只用索引探查可能跨边界的脏桶。
             remaining_map = {
                 k: k
                 for bkt in ordinals[idx:]
@@ -1319,8 +1339,9 @@ async def _find_live_telemetry_buckets(
                         .distinct()
                     )
                 ).all()
-                for row in s_rows:
-                    live.add((str(row[0]), str(row[1]), int(row[2])))
+                for tenant_id, connector_id, board_bucket in s_rows:
+                    if board_bucket is not None:
+                        live.add((tenant_id, connector_id, board_bucket))
         # 跨边界的滚动聚合窗与参数 2 秒批次偏移通过轻量桶摘要表精确检出，全部走精确重算。
         straddle_clauses: list[Any] = []
         if filters.start_time is not None:
@@ -1684,7 +1705,11 @@ async def count_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) ->
             return 0
         if not await _has_rollup_tables(db) or await _has_unstamped_sources(db, scope):
             page = await list_telemetry_groups_live(
-                db, scope, filters.model_copy(update={"page": 1, "page_size": 1, "cursor": None, "include_total": True})
+                db,
+                scope,
+                filters.model_copy(
+                    update={"page": 1, "page_size": 1, "cursor": None, "include_total": True}
+                ),
             )
             return int(page.total or 0)
         live_buckets, start_bucket, start_aligned, end_bucket = await _find_live_telemetry_buckets(
@@ -1894,7 +1919,7 @@ async def _attach_security_event_ids(
 
 def _raw_contained_condition(filters: BoardFilters) -> Any:
     valid = SourceObject.board_window_valid.is_(True)
-    inside_parts = [valid]
+    inside_parts: list[ColumnElement[bool]] = [valid]
     if filters.start_time is not None:
         inside_parts.append(SourceObject.board_seen_at >= filters.start_time)
     if filters.end_time is not None:
@@ -2123,7 +2148,9 @@ async def list_raw_sources_live(
         )
         .select_from(table)
         .where(*conditions)
-        .order_by(last.desc(), SourceObject.source_object_id.asc(), SourceObject.source_record_id.asc())
+        .order_by(
+            last.desc(), SourceObject.source_object_id.asc(), SourceObject.source_record_id.asc()
+        )
     )
     if cursor is not None:
         cur_last, cur_oid, cur_rid, _snap = cursor
@@ -2140,9 +2167,17 @@ async def list_raw_sources_live(
         )
         rows = list((await db.execute(page_stmt.limit(filters.page_size + 1))).all())
         has_more = len(rows) > filters.page_size
-        items = [RawSourceRecord.model_validate(r, from_attributes=True) for r in rows[: filters.page_size]]
+        items = [
+            RawSourceRecord.model_validate(r, from_attributes=True)
+            for r in rows[: filters.page_size]
+        ]
         total = (
-            int(await db.scalar(select(func.count()).select_from(base_stmt.order_by(None).subquery())) or 0)
+            int(
+                await db.scalar(
+                    select(func.count()).select_from(base_stmt.order_by(None).subquery())
+                )
+                or 0
+            )
             if include_total
             else None
         )
@@ -2163,7 +2198,9 @@ async def list_raw_sources_live(
     return RawSourcePage(
         page=filters.page,
         page_size=filters.page_size,
-        total=total if include_total or (cursor is None and filters.page == 1 and not has_more) else None,
+        total=total
+        if include_total or (cursor is None and filters.page == 1 and not has_more)
+        else None,
         has_more=has_more,
         next_cursor=next_cursor,
         snapshot_at=snapshot_at,

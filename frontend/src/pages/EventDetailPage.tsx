@@ -21,6 +21,7 @@ import {
 import { ArrowLeftOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import type { ColumnsType } from "antd/es/table";
+import { RollbackPanel } from "../components/event/RollbackPanel";
 import { resolveWritebackReceiptDisplay } from "../utils/actionWritebackDisplay";
 import { triageContextFromSnapshot } from "../utils/evidenceContext";
 import { formatWhen } from "../utils/formatWhen";
@@ -1038,6 +1039,10 @@ export default function EventDetailPage() {
             eventId={event.event.event_id}
             deviceId={event.event.creation_source_ref?.connector_id}
           />
+          {probeDevice && (
+            <RollbackPanel key={eventId} eventId={eventId} actions={actions}
+              disabled={approvalDisabled} onChange={() => void refresh("actions")} />
+          )}
           <ActionsPanel
             actions={actions}
             onApprove={(actionId) => openApprovalModal(actionId, "approve")}

@@ -362,7 +362,7 @@ class RiskAgent(BaseAgent[RiskAgentInput, RiskAssessment]):
             source_snapshot=source_snapshot,
         )
         response = await self.llm_client.chat(
-            messages,
+            self.context_compressor.prepare(messages, self.agent_name),
             event_id=input.event_id,
             agent_name=self.agent_name,
             prompt_key="risk_score",

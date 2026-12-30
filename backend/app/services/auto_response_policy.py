@@ -69,6 +69,23 @@ class AutoResponsePolicyService:
             return frozenset()
         return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
 
+    def evaluate_probe(self, event: orm.SecurityEvent, *, link_role: str) -> AutoResponseDecision:
+        if (not self._settings.probe_autonomy_enabled or self._settings.block_live_action_execution
+                or not self._settings.allow_xdr_writeback):
+            return AutoResponseDecision(False, "probe_manual_only")
+        if link_role != PRIMARY_LINK_ROLE or event.status == "closed" or event.closed_at:
+            return AutoResponseDecision(False, "not_active_primary")
+        if event.final_verdict not in {"none", "confirmed_threat"} or event.degraded_flags:
+            return AutoResponseDecision(False, "unresolved_or_reversed")
+        if str(event.severity).lower() not in {"high", "critical"} or (
+            self.min_severity() is Severity.CRITICAL and event.severity != "critical"
+        ):
+            return AutoResponseDecision(False, "below_min_severity")
+        types = self.event_type_allowlist()
+        if types and event.event_type.lower() not in types:
+            return AutoResponseDecision(False, "event_type_not_allowed")
+        return AutoResponseDecision(True, "probe_operation_gate")
+
     def evaluate(
         self,
         event: orm.SecurityEvent,
@@ -76,10 +93,10 @@ class AutoResponsePolicyService:
         link_role: str,
         source_product: str | None = None,
     ) -> AutoResponseDecision:
+        if is_ohos_probe_event(event, source_product=source_product):
+            return self.evaluate_probe(event, link_role=link_role)
         if not self.enabled:
             return AutoResponseDecision(False, "disabled")
-        if is_ohos_probe_event(event, source_product=source_product):
-            return AutoResponseDecision(False, "probe_requires_human_approval")
         if not full_loop_available(self._settings.orchestration_mode):
             return AutoResponseDecision(False, "orchestration_analysis_only")
         if not is_mock_source_mode(self._settings.source_mode):

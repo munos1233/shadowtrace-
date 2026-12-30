@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
 from sqlalchemy import and_, func, select, true, tuple_
 
+from app.api.v1 import autonomy
 from app.api.v1 import schemas as s
-from app.api.v1.deps import ActionExecutionDep, ApprovalEngineDep, _get_session_factory
+from app.api.v1.deps import (
+    ActionExecutionDep,
+    ApprovalEngineDep,
+    RollbackServiceDep,
+    _get_session_factory,
+)
 from app.core.auth import (
     ROLE_ADMIN,
     ROLE_ANALYST,
@@ -22,6 +28,7 @@ from app.core.auth import (
 from app.core.errors import InternalError, ShadowTraceError, ValidationError
 from app.db import models as orm
 from app.models.enums import ActionStatus
+from app.models.rollback_result import RollbackResult
 from app.services.action_mapper import action_from_orm
 from app.services.approval_engine import ApprovalOutcome, approval_status_label
 
@@ -298,3 +305,24 @@ async def create_action_draft(
         preview=s.ActionDraftPreview(**result["preview"]),
         idempotent=result["idempotent"],
     )
+
+
+@router.post("/actions/{action_id}/rollback")
+async def rollback_action(
+    action_id: str, body: autonomy.Reason, principal: autonomy.Operator, service: RollbackServiceDep
+) -> RollbackResult:
+    await autonomy.scope(principal, action_id=action_id)
+    result: RollbackResult = await service.rollback_action(
+        action_id, principal.subject, body.reason, probe=True
+    )
+    return result
+
+
+@router.get("/fleet/circuit-breaker")
+async def circuit_state(principal: autonomy.Admin) -> dict[str, Any]:
+    return await autonomy.breaker(principal)
+
+
+@router.post("/fleet/circuit-breaker/reset")
+async def circuit_reset(body: autonomy.Reason, principal: autonomy.Admin) -> dict[str, Any]:
+    return await autonomy.breaker(principal, body)

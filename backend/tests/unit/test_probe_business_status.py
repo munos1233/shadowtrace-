@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import select
+from sqlalchemy import func, select
 from test_ohos_probe_dispatch import DEVICE, _approved, _service, _snapshot
 from test_ohos_probe_dispatch import dispatch_db as _dispatch_db
 from test_ohos_probe_operation_catalog import _device
@@ -38,7 +38,7 @@ dispatch_db = _dispatch_db
 incident_db = _incident_db
 pytestmark = pytest.mark.asyncio
 BOARD = (
-    Path(__file__).resolve().parents[4]
+    Path(os.environ.get("EDR_PROBE_REPO", Path(__file__).resolve().parents[4]))
     / "docs/release/RK3568_BUSINESS_LIVE_EVIDENCE_2026-12-17.json"
 )
 
@@ -202,6 +202,21 @@ async def test_delivery_migration(incident_db):
     await delivery.completed(incident_db, 0)
     async with db() as session:
         assert await session.get(m.ProbeDeliveryHealth, delivery.CONSUMER)
+
+
+async def test_delivery_clock(dispatch_db):
+    settings = get_settings().model_copy(update={"task_mode": TaskMode.CELERY})
+    async with dispatch_db() as db:
+        before = await db.scalar(select(func.clock_timestamp()))
+        missing, observed = await delivery._pulse_and_time(db)
+        assert missing is None and before <= observed
+        await delivery.completed(dispatch_db, 1)
+        pulse, now = await delivery._pulse_and_time(db)
+        after = await db.scalar(select(func.clock_timestamp()))
+        assert observed <= pulse.completed_at <= now <= after
+        assert delivery._reason(pulse, None, settings, now) is None
+        pulse.completed_at = now + timedelta(seconds=1)
+        assert delivery._reason(pulse, None, settings, now) == "consumer_stale"
 
 
 async def test_consumer(dispatch_db, monkeypatch):

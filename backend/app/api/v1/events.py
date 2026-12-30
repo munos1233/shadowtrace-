@@ -17,8 +17,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.v1 import autonomy
 from app.api.v1 import schemas as s
 from app.api.v1.deps import (
+    RollbackServiceDep,
     _get_context_store,
     _get_session_factory,
     get_disposition_source_service,
@@ -73,6 +75,7 @@ from app.models.graph_resume_intent import (
     RESOLUTION_SOURCE_ANALYST_VERDICT,
     SUBJECT_KIND_EVENT,
 )
+from app.models.rollback_result import RollbackResult
 from app.models.workflow import TransitionContext
 from app.services import event_alert_groups as board
 from app.services.classification_source import derive_classification_source
@@ -985,11 +988,10 @@ async def get_event(
     context_incidents, context_limited = [], False
     probe_grade = None
     if event.creation_source_ref and event.creation_source_ref.source_product in ("ohos_edr_probe", "ohos_probe"):
-        from app.api.v1.connectors import _probe_receipt_views
-        from app.services.probe_grade import grade_for_event
-
         from app.api.v1 import incidents
+        from app.api.v1.connectors import _probe_receipt_views
         from app.services import probe_delivery_health, probe_mapping_context
+        from app.services.probe_grade import grade_for_event
 
         ref = event.creation_source_ref
         scope = incidents._scope(principal)
@@ -2737,3 +2739,44 @@ async def recheck_disposition_readiness(
         blocked_reason=result.blocked_reason,
         event_version=result.event_version,
     )
+
+
+@router.post("/events/{event_id}/rollback")
+async def rollback_event(
+    event_id: str, body: autonomy.Reason, principal: autonomy.Operator, service: RollbackServiceDep
+) -> list[RollbackResult]:
+    await autonomy.scope(principal, event_id=event_id)
+    results: list[RollbackResult] = await service.rollback_event(
+        event_id, principal.subject, body.reason, probe=True
+    )
+    return results
+
+
+@router.get("/events/{event_id}/rollbacks")
+async def event_rollbacks(event_id: str, principal: ReadPrincipal) -> dict[str, Any]:
+    from app.db.models.autonomy import AutonomyWork
+
+    await autonomy.scope(principal, event_id=event_id, write=False)
+    async with _get_session_factory()() as db:
+        rows = await db.scalars(
+            select(orm.Action).where(
+                orm.Action.event_id == event_id, orm.Action.action_category == "rollback"
+            ).order_by(orm.Action.created_at.desc())
+        )
+        entries = [
+            {"action_id": r.action_id, "source_action_id": r.source_action_id,
+             "operation": r.tool_name, "status": r.status,
+             "readback": r.effect_verification_status, "automatic": r.auto_execute}
+            for r in rows
+        ]
+        tickets = await db.scalars(
+            select(AutonomyWork).where(
+                AutonomyWork.event_id == event_id,
+                (AutonomyWork.state == "manual") | (AutonomyWork.kind == "manual")
+            )
+        )
+        return {"items": entries, "manual": [
+            {"action_id": ticket.data.get("action"), "priority": "high",
+             "reason": ticket.data.get("reason") or ticket.kind}
+            for ticket in tickets
+        ]}

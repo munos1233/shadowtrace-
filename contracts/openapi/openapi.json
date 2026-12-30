@@ -2459,6 +2459,106 @@
         }
       }
     },
+    "/api/v1/events/{event_id}/rollback": {
+      "post": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Rollback Event",
+        "operationId": "rollback_event_api_v1_events__event_id__rollback_post",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reason"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RollbackResult"
+                  },
+                  "title": "Response Rollback Event Api V1 Events  Event Id  Rollback Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/{event_id}/rollbacks": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Event Rollbacks",
+        "operationId": "event_rollbacks_api_v1_events__event_id__rollbacks_get",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Event Rollbacks Api V1 Events  Event Id  Rollbacks Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/incidents": {
       "get": {
         "summary": "List Incidents",
@@ -4451,6 +4551,124 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ActionDraftResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/actions/{action_id}/rollback": {
+      "post": {
+        "tags": [
+          "actions"
+        ],
+        "summary": "Rollback Action",
+        "operationId": "rollback_action_api_v1_actions__action_id__rollback_post",
+        "parameters": [
+          {
+            "name": "action_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Action Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reason"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollbackResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/fleet/circuit-breaker": {
+      "get": {
+        "tags": [
+          "actions"
+        ],
+        "summary": "Circuit State",
+        "operationId": "circuit_state_api_v1_fleet_circuit_breaker_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Circuit State Api V1 Fleet Circuit Breaker Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/fleet/circuit-breaker/reset": {
+      "post": {
+        "tags": [
+          "actions"
+        ],
+        "summary": "Circuit Reset",
+        "operationId": "circuit_reset_api_v1_fleet_circuit_breaker_reset_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reason"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Circuit Reset Api V1 Fleet Circuit Breaker Reset Post"
                 }
               }
             }
@@ -9033,6 +9251,41 @@
           "conflict"
         ],
         "title": "CommandHistory"
+      },
+      "CompensationWritebackItem": {
+        "properties": {
+          "writeback_id": {
+            "type": "string",
+            "title": "Writeback Id"
+          },
+          "disposition_id": {
+            "type": "string",
+            "title": "Disposition Id"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WritebackStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "intent_kind": {
+            "type": "string",
+            "title": "Intent Kind",
+            "default": "COMPENSATION_RECORD"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "writeback_id",
+          "disposition_id"
+        ],
+        "title": "CompensationWritebackItem",
+        "description": "One compensation writeback record linked to this rollback."
       },
       "ConfirmModelReview": {
         "properties": {
@@ -14966,6 +15219,22 @@
         ],
         "title": "ReadinessRecheckResponse"
       },
+      "Reason": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Reason"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "Reason"
+      },
       "RecheckDispositionReadinessRequest": {
         "properties": {
           "expected_event_version": {
@@ -15331,6 +15600,128 @@
           "mode"
         ],
         "title": "ReviewRequest"
+      },
+      "RollbackResult": {
+        "properties": {
+          "action_id": {
+            "type": "string",
+            "title": "Action Id"
+          },
+          "rollback_action_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback Action Id"
+          },
+          "rollback_tool": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback Tool"
+          },
+          "rollback_effect_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "verified",
+                  "failed",
+                  "unverifiable",
+                  "not_supported",
+                  "skipped"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback Effect Status"
+          },
+          "compensation_writeback_required": {
+            "type": "boolean",
+            "title": "Compensation Writeback Required",
+            "default": false
+          },
+          "compensation_writeback_readiness": {
+            "$ref": "#/components/schemas/WritebackReadiness",
+            "default": "not_required"
+          },
+          "compensation_writebacks": {
+            "items": {
+              "$ref": "#/components/schemas/CompensationWritebackItem"
+            },
+            "type": "array",
+            "title": "Compensation Writebacks"
+          },
+          "compensation_writeback_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WritebackStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rolled_back": {
+            "type": "boolean",
+            "title": "Rolled Back",
+            "default": false
+          },
+          "warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warning"
+          },
+          "audit_log_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Log Id"
+          },
+          "compensation_writeback_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compensation Writeback Id",
+            "description": "Compatibility: populated only when exactly one compensation writeback exists.",
+            "readOnly": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "action_id",
+          "compensation_writeback_id"
+        ],
+        "title": "RollbackResult",
+        "description": "Result of a single ``rollback_action`` operation.\n\nNaming and cardinality rules follow intro §4.5 / ISSUE-061:\n- ``compensation_writebacks`` is a list; empty when no sync is required.\n- ``compensation_writeback_id`` is a compatibility field populated ONLY\n  when exactly one compensation writeback exists; otherwise null.\n- ``compensation_writeback_status`` is an aggregate WritebackStatus or null."
       },
       "ScoringMode": {
         "type": "string",

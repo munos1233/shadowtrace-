@@ -1,7 +1,5 @@
 """审批写入、消费者运行、网关领取和执行回执是不同的事实。"""
 
-from datetime import UTC, datetime
-
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
@@ -67,6 +65,16 @@ def _reason(pulse, age, settings, now):
     return None
 
 
+async def _pulse_and_time(db):
+    # 完成时间以 PostgreSQL 时钟写入。用同一时钟读回，避免跨主机偏差误判。
+    row = (
+        await db.execute(select(Pulse, func.clock_timestamp()).where(Pulse.consumer == CONSUMER))
+    ).one_or_none()
+    if row is None:
+        return None, await db.scalar(select(func.clock_timestamp()))
+    return row[0], row[1]
+
+
 async def health(db, settings, policy):
     query = pending_query()
     if policy:
@@ -74,8 +82,7 @@ async def health(db, settings, policy):
             Source.source_tenant_id == policy.tenant_id, Source.connector_id.in_(policy.devices)
         )
     first = (await db.execute(query.limit(1))).first()
-    pulse = await db.get(Pulse, CONSUMER)
-    now = datetime.now(UTC)
+    pulse, now = await _pulse_and_time(db)
     age = _age(first.created_at, now) if first else None
     reason = _reason(pulse, age, settings, now)
     return {
@@ -102,8 +109,7 @@ async def waiting(db, settings, event_id, device, tenant):
     ).all()
     if not rows:
         return []
-    pulse = await db.get(Pulse, CONSUMER)
-    now = datetime.now(UTC)
+    pulse, now = await _pulse_and_time(db)
     return [
         {
             "action_id": row.action_id,

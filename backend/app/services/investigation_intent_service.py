@@ -588,7 +588,11 @@ class InvestigationIntentService:
         if event is None or not is_ohos_probe_event(event, source_product=None):
             return True
         if row.include_response_execution:
-            reason = "probe_requires_human_approval"
+            from app.services.auto_response_policy import AutoResponsePolicyService
+
+            role = await _resolve_response_link_role(session, event_id=event.event_id)
+            gate = AutoResponsePolicyService().evaluate_probe(event, link_role=role)
+            reason = None if gate.eligible else gate.reason
         elif int(row.revision or 1) > 1 and event.status in _EVENT_INVESTIGATION_RESUMABLE:
             return True
         else:

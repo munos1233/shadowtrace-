@@ -723,6 +723,9 @@ async def _withdraw(
             if table is orm.ProbeIncident:
                 if row.recheck_pending and any(oid in deferred for oid in row.observation_ids):
                     continue
+                from app.services.autonomy_work import withdraw_case
+
+                await withdraw_case(session, row)
                 publication.archive(session, row, row.publication_version + 1, "withdrawn")
             else:
                 kept = [
@@ -919,6 +922,10 @@ async def _apply_cases(
             reason = "withdrawn"
         elif any(oid in unknown for oid in row.observation_ids):
             reason = "object_unknown"
+        if reason == "withdrawn":
+            from app.services.autonomy_work import withdraw_case
+
+            await withdraw_case(session, row)
         publication.archive(session, row, row.publication_version + 1, reason)
         await session.delete(row)
     await session.flush()

@@ -672,7 +672,7 @@ class TriageAgent(BaseAgent[TriageAgentInput, TriageResult]):
                 structured_context=structured_context,
             )
             response: LLMResponse = await self.llm_client.chat(
-                messages,
+                self.context_compressor.prepare(messages, self.agent_name),
                 event_id=event_id,
                 agent_name=self.agent_name,
                 prompt_key="triage_extract",

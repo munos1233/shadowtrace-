@@ -1322,7 +1322,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             final_verdict=final_verdict,
         )
         response = await self.llm_client.chat(
-            messages,
+            self.context_compressor.prepare(messages, self.agent_name),
             event_id=input.event_id,
             agent_name=self.agent_name,
             prompt_key="response_plan",

@@ -4,22 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.ohos_probe.operation_catalog import mapping
 from app.core.probe_access import policy_version
 from app.db import models as orm
 
+if TYPE_CHECKING:
+    from app.adapters.ohos_probe.server import DeviceSessionRecord
 
-def _hash(value):
+
+def _hash(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
 
 
-def _family(op):
+def _family(op: str) -> str | None:
     if op == "UPDATE_WATCH_DIRS":
         return "watch"
     if op in {"ISOLATE_HOST", "RELEASE_HOST_ISOLATION"}:
@@ -33,25 +38,32 @@ def _family(op):
     return None
 
 
-async def _epochs(db, did):
+async def _epochs(db: AsyncSession, did: str) -> orm.ProbeObservation:
     table = orm.ProbeObservation
     kind = "ACTION_EPOCH"
     await db.execute(
         insert(table).values(device_id=did, kind=kind, state={}).on_conflict_do_nothing()
     )
-    return await db.get(table, (did, kind), with_for_update=True, populate_existing=True)
+    row = await db.get(table, (did, kind), with_for_update=True, populate_existing=True)
+    if row is None:
+        raise RuntimeError("missing action epoch")
+    return row
 
 
-async def advance_target(db, did, op):
+async def advance_target(db: AsyncSession, did: str, op: str) -> int | None:
     # 同设备跨案件串行化。即使动作超时或反向操作把状态改回原样，旧申请也不能复用。
     family = _family(op)
     if family:
         epochs = await _epochs(db, did)
-        epochs.state = {**epochs.state, family: epochs.state.get(family, 0) + 1}
-        return epochs.state[family]
+        generation: int = epochs.state.get(family, 0) + 1
+        epochs.state = {**epochs.state, family: generation}
+        return generation
+    return None
 
 
-async def target_version(db, did, device, op, params):
+async def target_version(
+    db: AsyncSession, did: str, device: DeviceSessionRecord | None, op: str, params: dict[str, Any]
+) -> str:
     if not device or device.device_id != did or not device.boot_id:
         return ""
     disposition = mapping(device.disposition_json)
@@ -61,7 +73,7 @@ async def target_version(db, did, device, op, params):
     family = _family(op)
     if op == "COLLECT_EVIDENCE" and params.get("kind") == "file":
         family = "staged"
-    state = [did, device.boot_id, op, params]
+    state: list[Any] = [did, device.boot_id, op, params]
     if family:
         state.append((await _epochs(db, did)).state.get(family, 0))
     if family == "watch":
@@ -90,8 +102,10 @@ async def target_version(db, did, device, op, params):
             sorted(
                 (key, row.get("state"))
                 for key, row in mapping(latest.get("staged")).items()
-                if isinstance(row, dict) and (
-                    row.get("stagingId") == params["stagingId"] if "stagingId" in params
+                if isinstance(row, dict)
+                and (
+                    row.get("stagingId") == params["stagingId"]
+                    if "stagingId" in params
                     else row.get("quarantineId") == params.get("quarantineId")
                 )
             )
@@ -105,7 +119,13 @@ async def target_version(db, did, device, op, params):
     return _hash(state)
 
 
-async def reviewed_scope(db, did, op, params, device=None):
+async def reviewed_scope(
+    db: AsyncSession,
+    did: str,
+    op: str,
+    params: dict[str, Any],
+    device: DeviceSessionRecord | None = None,
+) -> dict[str, str]:
     if device is None:
         from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
 
@@ -116,9 +136,9 @@ async def reviewed_scope(db, did, op, params, device=None):
     }
 
 
-async def latest_approval(db, action):
+async def latest_approval(db: AsyncSession, action: orm.Action) -> orm.ApprovalRecordORM | None:
     table = orm.ApprovalRecordORM
-    return await db.scalar(
+    record: orm.ApprovalRecordORM | None = await db.scalar(
         select(table)
         .where(
             table.action_id == action.action_id,
@@ -128,9 +148,10 @@ async def latest_approval(db, action):
         .order_by(table.approval_cycle.desc())
         .limit(1)
     )
+    return record
 
 
-def pin(record):
+def pin(record: orm.ApprovalRecordORM | None) -> dict[str, Any]:
     if not record or not record.decided_at:
         return {}
     detail = record.detail or {}

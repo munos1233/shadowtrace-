@@ -9,6 +9,7 @@ from typing import Any
 
 from app.core.redis_client import RedisClient
 from app.core.sanitization import sanitize_data
+from app.models.enums import WritebackStatus
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,13 @@ SOCKET_MESSAGE_TYPES: frozenset[str] = frozenset(
 )
 
 _REDACTED = "[REDACTED]"
+
+
+def writeback_payload(
+    disposition_id: str, writeback_id: str, status: WritebackStatus
+) -> dict[str, str]:
+    """数据库使用枚举值，Socket.IO 使用枚举名。只发布契约规定的三个字段。"""
+    return {"disposition_id": disposition_id, "writeback_id": writeback_id, "status": status.name}
 
 
 def events_channel(event_id: str) -> str:

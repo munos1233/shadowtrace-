@@ -634,6 +634,24 @@ class Settings(BaseSettings):
         ge=10,
     )
 
+    context_input_tokens: int = Field(default=16000, ge=128, alias="CONTEXT_INPUT_TOKENS")
+    probe_autonomy_enabled: bool = False
+    probe_autonomy_subject: str = "probe-autonomy"
+    probe_autonomy_version: str = "v1"
+    probe_autonomy_operations: str = ""
+    probe_autonomy_hard_rules: str = ""
+    probe_autonomy_watch_roots: str = ""
+    probe_autonomy_exempt_devices: str = ""
+    probe_autonomy_restore: bool = False
+    probe_autonomy_min_confidence: float = Field(default=0.95, ge=0.9, le=1)
+    probe_autonomy_utc_hours: str = ""
+    fleet_device_limit: int = Field(default=3, ge=1, le=100)
+    fleet_device_threshold: int = Field(default=5, ge=1)
+    fleet_fraction: float = Field(default=0.05, gt=0, le=1)
+    fleet_failure_fraction: float = Field(default=0.25, gt=0, le=1)
+    fleet_min_outcomes: int = Field(default=4, ge=1)
+    fleet_failure_streak: int = Field(default=3, ge=1)
+
     auto_response_enabled: bool = Field(default=False, alias="AUTO_RESPONSE_ENABLED")
     auto_response_min_severity: str = Field(
         default="high",

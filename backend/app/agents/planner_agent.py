@@ -542,7 +542,7 @@ class PlannerAgent(BaseAgent[PlannerAgentInput, ExecutionPlan]):
         ]
 
         response = await self.llm_client.chat(  # type: ignore[union-attr]
-            messages,
+            self.context_compressor.prepare(messages, self.agent_name),
             event_id=event_id,
             agent_name=self.agent_name,
             prompt_key="plan_generate",
@@ -589,7 +589,7 @@ class PlannerAgent(BaseAgent[PlannerAgentInput, ExecutionPlan]):
         ]
 
         response = await self.llm_client.chat(  # type: ignore[union-attr]
-            messages,
+            self.context_compressor.prepare(messages, self.agent_name),
             event_id=event_id,
             agent_name=self.agent_name,
             prompt_key="plan_revise",

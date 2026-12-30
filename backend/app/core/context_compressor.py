@@ -155,7 +155,10 @@ class ContextCompressor:
             payload = dict(event_context)
 
         if max_tokens <= 0:
-            return {"compressed": True}
+            return {
+                "compressed": True,
+                **{k: payload[k] for k in _PROTECTED_CONTEXT_KEYS if k in payload},
+            }
 
         result: dict[str, Any] = {"compressed": False}
         for key in _PROTECTED_CONTEXT_KEYS:
@@ -173,6 +176,8 @@ class ContextCompressor:
             evidence_blob = list(evidence_output.get("evidence_list") or [])
         elif isinstance(payload.get("evidence_list"), list):
             evidence_blob = list(payload["evidence_list"])
+        elif isinstance(payload.get("evidence"), list):
+            evidence_blob = list(payload["evidence"])
 
         history = payload.get("state_history")
         if isinstance(history, list) and history:
@@ -192,6 +197,10 @@ class ContextCompressor:
         remaining = max_tokens - _budget_used()
         if evidence_blob and remaining > 0:
             summary = self.summarize_evidence(evidence_blob, max(16, remaining // 2))
+            if not summary:
+                summary = _truncate_text_to_tokens(
+                    json.dumps(evidence_blob, default=str, ensure_ascii=False), remaining // 2
+                )
             if summary:
                 result["evidence_summary"] = summary
                 result["compressed"] = True
@@ -224,32 +233,104 @@ class ContextCompressor:
             if remaining <= 0:
                 result["compressed"] = True
                 break
-            truncated = _truncate_text_to_tokens(text, remaining)
+            truncated = _truncate_text_to_tokens(text, remaining - estimate_tokens(key) - 8)
             if truncated != text:
                 result["compressed"] = True
             if truncated:
                 result[key] = truncated
 
-        encoded = json.dumps(result, ensure_ascii=False, default=str, sort_keys=True)
-        if estimate_tokens(encoded) > max_tokens:
-            result = {
-                "compressed": True,
-                "event": result.get("event"),
-                "evidence_summary": _truncate_text_to_tokens(
-                    str(result.get("evidence_summary") or ""),
-                    max(0, max_tokens // 2),
-                ),
-            }
-            encoded = json.dumps(result, ensure_ascii=False, default=str, sort_keys=True)
-            if estimate_tokens(encoded) > max_tokens:
-                result = {
-                    "compressed": True,
-                    "event": _truncate_text_to_tokens(
-                        json.dumps(result.get("event"), ensure_ascii=False, default=str),
-                        max_tokens,
-                    ),
-                }
+        # 保护字段自身超预算时显式拒绝发送，不截断身份或执行状态。
+        for key in [*_RAW_CONTEXT_KEYS, "state_history", *reversed(result)]:
+            if _budget_used() <= max_tokens:
+                break
+            if key not in _PROTECTED_CONTEXT_KEYS and key != "compressed":
+                result.pop(key, None)
+                result["compressed"] = True
         return result
+
+    def fit_context(self, data: Mapping[str, Any], limit: int) -> dict[str, Any]:
+        def cost(obj: Mapping[str, Any]) -> int:
+            return estimate_tokens(json.dumps(obj, ensure_ascii=False, default=str))
+
+        if cost(data) <= limit:
+            return dict(data)
+        compressed = self.compress_context(data, limit)
+        if cost(compressed) > limit:
+            raise ValueError("protected context exceeds input token budget")
+        return compressed
+
+    def prepare(self, messages: list[LLMMessage], agent: str) -> list[LLMMessage]:
+        from app.core.config import get_settings
+
+        budget = min(get_settings().context_input_tokens, get_settings().per_agent_token_cap)
+        before = _total_message_tokens(messages)
+        if before <= budget:
+            return messages
+        fitted = list(messages)
+        # 先为每条消息的受保护内容预留空间，避免第一条消息挤掉后续证据或指令。
+        available = budget
+        contexts: dict[int, tuple[str, dict[str, Any], str]] = {}
+        for idx, msg in enumerate(messages):
+            if msg.role == "system":
+                available -= _message_tokens(msg)
+                continue
+            marker = "Context:\n"
+            start = msg.content.find("{", max(0, msg.content.rfind(marker)))
+            try:
+                data, end = (
+                    json.JSONDecoder().raw_decode(msg.content, start) if start >= 0 else (None, 0)
+                )
+            except ValueError:
+                data = None
+            minimum = ""
+            if isinstance(data, dict):
+                prefix, suffix = msg.content[:start], msg.content[end:]
+                contexts[idx] = (prefix, data, suffix)
+                protected = self.compress_context(data, 0)
+                minimum = prefix + json.dumps(protected, ensure_ascii=False, default=str) + suffix
+                if _message_tokens(msg) <= estimate_tokens(minimum):
+                    minimum = msg.content
+            available -= estimate_tokens(minimum)
+            fitted[idx] = msg.model_copy(update={"content": minimum})
+        if available < 0:
+            raise ValueError("system and protected context exceed input token budget")
+        order = sorted(
+            (i for i, m in enumerate(messages) if m.role != "system"),
+            key=lambda i: _message_tokens(messages[i]),
+        )
+        for pos, idx in enumerate(order):
+            msg = messages[idx]
+            original = _message_tokens(fitted[idx])
+            limit = original + available // (len(order) - pos)
+            if _message_tokens(msg) <= limit:
+                content = msg.content
+            elif idx in contexts:
+                prefix, data, suffix = contexts[idx]
+                payload = self.compress_context(data, limit - estimate_tokens(prefix + suffix) - 1)
+                content = prefix + json.dumps(payload, ensure_ascii=False, default=str) + suffix
+                if estimate_tokens(content) > limit:
+                    content = fitted[idx].content
+            else:
+                content = _truncate_text_to_tokens(msg.content, limit)
+            fitted[idx] = msg.model_copy(update={"content": content})
+            available -= _message_tokens(fitted[idx]) - original
+        after = _total_message_tokens(fitted)
+        if after > budget:
+            raise ValueError("system prompt exceeds input token budget")
+        record_compression(agent, before, after)
+        return fitted
+
+
+def record_compression(agent: str, before: int, after: int) -> None:
+    from opentelemetry import metrics, trace
+
+    if after >= before:
+        return
+    values = {"before": before, "after": after, "saved": before - after}
+    trace.get_current_span().add_event("context.compression", values)
+    counter = metrics.get_meter(__name__).create_counter("context.tokens")
+    for phase, count in values.items():
+        counter.add(count, {"agent": agent, "phase": phase})
 
 
 class PromptBudgeter:

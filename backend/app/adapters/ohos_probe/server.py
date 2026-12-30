@@ -1966,6 +1966,7 @@ class OhosProbeTCPServer:
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._timeout_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
+        self._autonomy_task: asyncio.Task[None] | None = None
         self._dispatch_wakeup: asyncio.Event | None = None
         self._dispatch_poll_interval_s: float = 1.0
         self.on_signature_sweep: Callable[[str | None], Awaitable[str | None]] | None = None
@@ -2037,6 +2038,10 @@ class OhosProbeTCPServer:
         self._timeout_task = asyncio.create_task(self._timeout_loop())
         if self.on_dispatch_tick is not None:
             self._dispatch_task = asyncio.create_task(self._dispatch_loop())
+            from app.core.config import get_settings
+
+            if get_settings().probe_autonomy_enabled:
+                self._autonomy_task = asyncio.create_task(self._autonomy_loop())
         logger.info("OhosProbeTCPServer listening on %s:%d mode=%s", self.host, self.bound_port, self.tls_config.mode)
 
     async def stop(self) -> None:
@@ -2044,7 +2049,8 @@ class OhosProbeTCPServer:
             return
         self._server.close()
         tasks = [
-            t for t in (self._dispatch_task, self._timeout_task, *self._client_tasks)
+            t for t in (self._dispatch_task, self._autonomy_task, self._timeout_task,
+                        *self._client_tasks)
             if t is not None
         ]
         for task in tasks:
@@ -2099,6 +2105,17 @@ class OhosProbeTCPServer:
         """Wake the PG outbox dispatch loop immediately (e.g. from Redis pub/sub)."""
         if self._dispatch_wakeup is not None:
             self._dispatch_wakeup.set()
+
+    async def _autonomy_loop(self) -> None:
+        from app.db.session import get_session_factory
+        from app.services.autonomy_work import drain
+
+        while True:
+            try:
+                await drain(get_session_factory())
+            except Exception:
+                logger.exception("自治任务暂不可用，保留持久任务")
+            await asyncio.sleep(1)
 
     async def _dispatch_loop(self) -> None:
         self._dispatch_wakeup = asyncio.Event()

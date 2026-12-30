@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -595,7 +595,7 @@ async def _response(db, row, principal, scope, command):
     )
 
 
-def binding(response):
+def binding(response: dict[str, Any]) -> dict[str, Any]:
     return {
         key: response.get(key)
         for key in (

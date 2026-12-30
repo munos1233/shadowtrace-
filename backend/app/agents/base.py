@@ -70,7 +70,13 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
         trace_service: Any | None = None,
         audit_service: Any | None = None,
         event_bus: Any | None = None,
+        context_compressor: Any | None = None,
     ) -> None:
+        from app.core.container import get_runtime_container
+
+        self.context_compressor = (
+            context_compressor or get_runtime_container().get_context_compressor()
+        )
         self.llm_client = llm_client
         self.tool_executor = tool_executor
         self.context_store = None

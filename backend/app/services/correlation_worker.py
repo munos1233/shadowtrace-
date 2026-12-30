@@ -468,6 +468,12 @@ async def _apply(db: AsyncSession, ids: list[str]) -> None:
     # 文件活动案件与强执行案件同一事务提交。缺少可信 PID 时保留对象调查，
     # 不把文件案件升级成进程处置资格。
     await file_activity_case.sync(db, rows)
+    from app.core.config import get_settings
+
+    if get_settings().probe_autonomy_enabled:
+        from app.services.autonomy_work import reverse_facts
+
+        await reverse_facts(db, rows)
     # 与案件同事务完成。只确认本批 ID，处理期间到达的其他观察仍然就绪。
     await db.execute(delete(Entry).where(Entry.observation_id.in_(ids), Entry.device_key.is_(None)))
     await db.execute(

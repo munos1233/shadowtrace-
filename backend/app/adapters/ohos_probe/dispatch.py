@@ -8,7 +8,7 @@ import logging
 import os
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
@@ -41,6 +41,7 @@ from app.adapters.ohos_probe.receipt_validation import assess_receipt
 from app.adapters.ohos_probe.server import CommandReceiptRecord, OhosProbeSessionManager
 from app.core.config import get_settings, is_mock_tool_mode
 from app.core.errors import ValidationError
+from app.core.event_bus import writeback_payload
 from app.core.probe_access import probe_access_policy, probe_action_digest, probe_dispatch_allowed
 from app.db import models as orm
 from app.models.disposition import DispositionCommand, DispositionReceipt
@@ -100,13 +101,18 @@ async def archive_probe_receipt(
     return await session.scalar(statement) is not None
 
 
+class ReceiptCatalog(Protocol):
+    def missing_reclaims(self) -> list[tuple[str, str]]: ...
+    def register_receipt(self, receipt: dict[str, Any], committed_ms: int) -> None: ...
+
+
 class ProbeCommandDispatcher:
     def __init__(self, sync: DispositionSyncService):
         self._sync = sync
         self._factory = sync._session_factory
         self._device_cursor = 0
         self._recovery_started = datetime.now(UTC)
-        self._recovery_cursor = None
+        self._recovery_cursor: tuple[datetime, str, str] | None = None
         self._catalog_ready = False
         self._repair_after = 0.0
         self._repair_queue: list[tuple[str, str]] = []
@@ -175,7 +181,7 @@ class ProbeCommandDispatcher:
                     if type(expires) is int
                     else "probe_approval_revoked",
                 )
-                identity = row.event_id, row.writeback_id
+                identity = row.event_id, row.disposition_id, row.writeback_id
             await self._notify(*identity, WritebackStatus.FAILED)
 
         connected = manager.writable_device_ids()
@@ -237,7 +243,7 @@ class ProbeCommandDispatcher:
                 row.probe_command_id,
                 row.event_id,
             )
-            writeback_id = row.writeback_id
+            disposition_id, writeback_id = row.disposition_id, row.writeback_id
             if not device_id or not command_id:
                 return
             writer = manager.writable_connection(device_id)
@@ -293,6 +299,15 @@ class ProbeCommandDispatcher:
                 reason = "probe_approval_revoked"
             elif strict:
                 event = await session.get(orm.SecurityEvent, event_id)
+                auth_info = (approval.detail or {}).get("autonomy") or {}
+                if event and auth_info and action.action_category == "rollback":
+                    from app.services.probe_compensation import recovery_view
+
+                    event = await recovery_view(session, event, action)
+                if event and auth_info.get("fact"):
+                    from app.services.probe_autonomy import effective_event
+
+                    event = await effective_event(session, event, auth_info["fact"])
                 reason = probe_dispatch_rejection(
                     event, action, row, manager.get_session(device_id)
                 )
@@ -300,7 +315,7 @@ class ProbeCommandDispatcher:
                     not event
                     or event.closed_at
                     or event.current_primary_source_record_id != row.source_record_id
-                    or row.source_record_id != approval.detail.get("source_record_id")
+                    or row.source_record_id != (approval.detail or {}).get("source_record_id")
                 ):
                     reason = "probe_source_changed"
             # P0-05：批准后排队时效。读取审批冻结的业务到期时间，覆盖完整排队周期。
@@ -324,7 +339,7 @@ class ProbeCommandDispatcher:
                 return
             # P0-05：目标状态版本变化（设备重启致 boot_id 变更等）需重新审批，
             # 接线目标变化守卫——冻结版本非空且与当前设备态不一致即终止。
-            if reason is None:
+            if reason is None and action is not None:
                 from app.adapters.ohos_probe.dispatch_timing import target_state_rejection
 
                 target_reason = target_state_rejection(
@@ -343,8 +358,10 @@ class ProbeCommandDispatcher:
                         if action.tool_name == "UPDATE_IOC_RULES"
                         else target_reason
                     )
-            if reason:
-                await self._project(session, row, action, WritebackStatus.FAILED, reason)
+            if reason or action is None or approval is None or not isinstance(freeze, dict):
+                await self._project(
+                    session, row, action, WritebackStatus.FAILED, reason or "probe_approval_revoked"
+                )
                 rejected = True
             else:
                 stored = row.probe_command_body or {}
@@ -352,7 +369,11 @@ class ProbeCommandDispatcher:
                 previous = None
                 try:
                     if ioc is not None:
-                        reported = manager.get_session(device_id).ioc_version
+                        device = manager.get_session(device_id)
+                        if device is None:
+                            # 连接已退出，保留队列和原审批时限，不基于缺失版本领取命令。
+                            return
+                        reported = device.ioc_version
                         if (
                             not approval
                             or not isinstance(freeze, dict)
@@ -384,6 +405,8 @@ class ProbeCommandDispatcher:
                         body["previousIocUpdate"] = previous
                     body["approval"] = stored["approval"]
                     epoch = await advance_target(session, device_id, action.tool_name)
+                    body["targetEpoch"] = epoch
+                    body["claimBootId"] = getattr(manager.get_session(device_id), "boot_id", "")
                     if action.tool_name in ("ISOLATE_HOST", "RELEASE_HOST_ISOLATION"):
                         # 仅作网关复核依据，下面重新组帧时不会下发。
                         body["networkEpoch"] = epoch
@@ -394,14 +417,15 @@ class ProbeCommandDispatcher:
                     if action.status == ActionStatus.APPROVED.value:
                         action.status = ActionStatus.EXECUTING.value
         if rejected:
-            await self._notify(event_id, writeback_id, WritebackStatus.FAILED)
+            await self._notify(event_id, disposition_id, writeback_id, WritebackStatus.FAILED)
             return
         # 领取点是审批发包边界。进程中断或写失败保留该记录，等待迟到回执或超时。
         from app.core.probe_access import policy_version
 
         # 提交等待期间连接或授权变化时停止写入，已领取命令保留未知语义。
         if (
-            manager.writable_connection(device_id) is not writer
+            not isinstance(freeze, dict)
+            or manager.writable_connection(device_id) is not writer
             or policy_version() != freeze["revocation_version"]
             or int(datetime.now(UTC).timestamp() * 1000) > freeze["business_expires_at_ms"]
         ):
@@ -418,7 +442,7 @@ class ProbeCommandDispatcher:
         except (ConnectionError, OSError, RuntimeError, TimeoutError):
             logger.warning("探针命令发送结果未知 command=%s", command_id, exc_info=True)
 
-    async def _timeout(self, outbox_id: str, cutoff: datetime) -> tuple[str, str] | None:
+    async def _timeout(self, outbox_id: str, cutoff: datetime) -> tuple[str, str, str] | None:
         async with self._factory() as session, session.begin():
             row = await self._locked_outbox(session, outbox_id)
             if (
@@ -434,9 +458,9 @@ class ProbeCommandDispatcher:
             await self._project(
                 session, row, action, WritebackStatus.UNKNOWN, "probe_receipt_timeout"
             )
-            return row.event_id, row.writeback_id
+            return row.event_id, row.disposition_id, row.writeback_id
 
-    async def recover_catalog(self, ledger):
+    async def recover_catalog(self, ledger: ReceiptCatalog) -> None:
         """近期回执只顺序扫描一次。独立轮转旧目录缺档，不受启动时间和游标限制。"""
         if not self._repair_queue and time.monotonic() >= self._repair_after:
             self._repair_queue = list(dict.fromkeys(ledger.missing_reclaims()))
@@ -467,7 +491,9 @@ class ProbeCommandDispatcher:
             self._recovery_cursor = (row.committed_at, row.device_id, row.delivery_id)
         self._catalog_ready = len(rows) < _MAX_BATCH
 
-    async def _recover_collection(self, ledger, device_id, command_id):
+    async def _recover_collection(
+        self, ledger: ReceiptCatalog, device_id: str, command_id: str
+    ) -> None:
         try:
             await self.register_collection(ledger, device_id, command_id)
         except EvidenceTransferError as exc:
@@ -475,7 +501,9 @@ class ProbeCommandDispatcher:
                 raise
             logger.warning("旧制品与可信档案不一致，保留待查项", exc_info=True)
 
-    async def register_collection(self, ledger, device_id, command_id):
+    async def register_collection(
+        self, ledger: ReceiptCatalog, device_id: str, command_id: str
+    ) -> None:
         # 回执先提交。落盘失败不 ACK，原投递键重试也从首次可信记录恢复，禁止延长窗口。
         table = orm.ProbeUplinkReceipt
         async with self._factory() as db:
@@ -546,7 +574,9 @@ class ProbeCommandDispatcher:
                         "command_id": command_id,
                     }
                 variant = delivery_variant(existing.receipt, record.to_dict(), delivery_id)
-                if not variant or await session.get(orm.ProbeUplinkReceipt, (device_id, variant)):
+                if not variant or await session.get(
+                    orm.ProbeUplinkReceipt, (device_id, variant)
+                ) is not None:
                     return {"status": "duplicate", "command_id": command_id}
                 delivery_id = variant
             if (
@@ -586,12 +616,13 @@ class ProbeCommandDispatcher:
                 action = await self._sync._lock_action_after_execution_job(session, row.action_id)
                 status = assessment
                 await self._project(session, row, action, status, reason, record)
-            event_id, writeback_id = row.event_id, row.writeback_id
+            event_id, disposition_id = row.event_id, row.disposition_id
+            writeback_id = row.writeback_id
         if status is not None:
             advance = status is WritebackStatus.CONFIRMED and all(
                 step.get("op") not in _RECORD_ONLY for step in results
             )
-            await self._notify(event_id, writeback_id, status, advance=advance)
+            await self._notify(event_id, disposition_id, writeback_id, status, advance=advance)
         return {
             # accepted 只表示已归档，可以回入库 ACK。冲突不能变成执行失败。
             "status": "accepted" if reason == CONFLICT else "verified" if verified else "failed",
@@ -607,7 +638,9 @@ class ProbeCommandDispatcher:
             ),
         }
 
-    async def correct_conflict(self, session, row, *, apply=True):
+    async def correct_conflict(
+        self, session: AsyncSession, row: orm.DispositionOutbox, *, apply: bool = True
+    ) -> bool:
         """调用方持有事件、命令行锁。自动裁决可撤信，人工结果只补调查依据。"""
         if row.last_error_code == CONFLICT:
             return False
@@ -674,6 +707,10 @@ class ProbeCommandDispatcher:
             row.next_retry_at = None
             await retract_projection(session, row, action)
             await recheck_work(session, row, conflict=True, apply=True)
+            if action and (action.auto_execute or action.action_category == "rollback"):
+                from app.services.autonomy_work import receipt_work
+
+                await receipt_work(session, row, action, None, CONFLICT)
             return
         if action is None or action.status not in (
             ActionStatus.EXECUTING.value,
@@ -717,8 +754,14 @@ class ProbeCommandDispatcher:
                     outbox=row,
                 )
 
+        if action.auto_execute or action.action_category == "rollback":
+            from app.services.autonomy_work import receipt_work
+
+            await receipt_work(session, row, action, record, reason)
+
     async def _notify(
-        self, event_id: str, writeback_id: str, status: WritebackStatus, *, advance: bool = False
+        self, event_id: str, disposition_id: str, writeback_id: str, status: WritebackStatus,
+        *, advance: bool = False
     ) -> None:
         # 入库事务已经提交。摘要/消息总线异常不阻碍端侧收到 ACK。
         async def publish() -> None:
@@ -729,7 +772,7 @@ class ProbeCommandDispatcher:
                 await self._sync._bus.publish_event(
                     event_id,
                     "writeback_updated",
-                    {"writeback_id": writeback_id, "status": status.value},
+                    writeback_payload(disposition_id, writeback_id, status),
                 )
 
         try:

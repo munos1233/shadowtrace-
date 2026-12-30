@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import String, literal_column, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.adapters.ohos_probe import ioc_state
@@ -12,7 +13,7 @@ from app.db import models as orm
 from app.models.enums import ActionStatus, ExecutionJobStatus, WritebackStatus
 
 
-async def invalidate_ioc(db, box):
+async def invalidate_ioc(db: AsyncSession, box: orm.DispositionOutbox) -> None:
     # 旧命令不能影响之后已确认的基线。保留原始版本供取证，漂移状态禁止增量。
     baseline = await ioc_state.locked_state(db, box.probe_device_id)
     state = baseline.state
@@ -23,7 +24,9 @@ async def invalidate_ioc(db, box):
         baseline.state = {**state, "unknown": True, "drift": CONFLICT}
 
 
-async def retract_projection(db, box, action):
+async def retract_projection(
+    db: AsyncSession, box: orm.DispositionOutbox, action: orm.Action | None
+) -> None:
     """只纠正属于本命令的自动结论，不开放通用状态机的终态回退。"""
     if (
         action is None
@@ -78,7 +81,9 @@ async def retract_projection(db, box, action):
         )
 
 
-async def recheck_work(db, box, *, conflict: bool, apply: bool) -> int:
+async def recheck_work(
+    db: AsyncSession, box: orm.DispositionOutbox, *, conflict: bool, apply: bool
+) -> int:
     """追加调查修订。保留原结论与负责人，只处理确实引用本命令办结的当前记录。"""
     log = orm.IncidentWorkLog
     tenant = (box.command_payload.get("source_locator") or {}).get("source_tenant_id")

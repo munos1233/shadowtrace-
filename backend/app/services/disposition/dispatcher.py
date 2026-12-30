@@ -15,7 +15,7 @@ from app.adapters.disposition.base import BaseDispositionAdapter
 from app.adapters.registry import DispositionAdapterRegistry
 from app.core.config import get_settings
 from app.core.errors import AdapterNotFoundError, ValidationError
-from app.core.event_bus import EventBus
+from app.core.event_bus import EventBus, writeback_payload
 from app.core.guardrails import OutboundDispositionGuard
 from app.core.metrics import record_writeback, record_writeback_dead_letter, record_writeback_retry
 from app.core.telemetry import disposition_span
@@ -500,13 +500,13 @@ class OutboxDispatcherMixin:
                 "disposition_submitted",
                 {
                     "disposition_id": command.disposition_id,
-                    "intent_kind": command.intent_kind.value,
+                    "intent_kind": command.intent_kind.name,
                 },
             )
             await self._bus.publish_event(
                 event_id,
                 "writeback_updated",
-                {"writeback_id": writeback_id, "status": receipt.status.value},
+                writeback_payload(command.disposition_id, writeback_id, receipt.status),
             )
 
     def _resolve_adapter(self, outbox: orm.DispositionOutbox) -> BaseDispositionAdapter:
@@ -861,7 +861,7 @@ class OutboxDispatcherMixin:
                     adapter_label=adapter_label,
                 )
                 event_id = outbox.event_id
-                writeback_id = outbox.writeback_id
+                disposition_id, writeback_id = outbox.disposition_id, outbox.writeback_id
 
         if event_id is None or writeback_id is None:
             return
@@ -871,7 +871,7 @@ class OutboxDispatcherMixin:
             await self._bus.publish_event(
                 event_id,
                 "writeback_updated",
-                {"writeback_id": writeback_id, "status": WritebackStatus.FAILED.value},
+                writeback_payload(disposition_id, writeback_id, WritebackStatus.FAILED),
             )
 
     async def _mark_delivery_conflict(
@@ -940,7 +940,7 @@ class OutboxDispatcherMixin:
                         outbox=outbox,
                     )
                 event_id = outbox.event_id
-                writeback_id = outbox.writeback_id
+                disposition_id, writeback_id = outbox.disposition_id, outbox.writeback_id
                 adapter_label = self._adapter_label(outbox)
 
         if event_id is None or writeback_id is None:
@@ -952,7 +952,7 @@ class OutboxDispatcherMixin:
             await self._bus.publish_event(
                 event_id,
                 "writeback_updated",
-                {"writeback_id": writeback_id, "status": WritebackStatus.CONFLICT.value},
+                writeback_payload(disposition_id, writeback_id, WritebackStatus.CONFLICT),
             )
 
     async def _mark_delivery_paused_unknown(
@@ -996,7 +996,7 @@ class OutboxDispatcherMixin:
                 action = await session.get(orm.Action, outbox.action_id, with_for_update=True)
                 _mirror_writeback_status_to_action(action, WritebackStatus.UNKNOWN.value)
                 event_id = outbox.event_id
-                writeback_id = outbox.writeback_id
+                disposition_id, writeback_id = outbox.disposition_id, outbox.writeback_id
                 adapter_label = self._adapter_label(outbox)
 
         if event_id is None or writeback_id is None:
@@ -1008,7 +1008,7 @@ class OutboxDispatcherMixin:
             await self._bus.publish_event(
                 event_id,
                 "writeback_updated",
-                {"writeback_id": writeback_id, "status": WritebackStatus.UNKNOWN.value},
+                writeback_payload(disposition_id, writeback_id, WritebackStatus.UNKNOWN),
             )
 
     async def _mark_delivery_waiting_retry(

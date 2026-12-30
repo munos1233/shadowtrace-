@@ -490,12 +490,18 @@ class StateMachineService:
                     source_product,
                     disposition_registry=self._disposition_registry,
                 )
+                autonomous_close = False
+                if target is EventStatus.CLOSED and op.startswith("probe-policy:"):
+                    from app.services.autonomy_work import validate_closure
+
+                    await validate_closure(session, row, op, reason)
+                    autonomous_close = True
                 effective_close_strategy: CloseStrategy = (
                     "local_verified_close"
                     if (
                         target is EventStatus.CLOSED
                         and adapter_strategy == "local_verified_close"
-                        and op.startswith("principal:")
+                        and (op.startswith("principal:") or autonomous_close)
                     )
                     else DEFAULT_CLOSE_STRATEGY
                 )

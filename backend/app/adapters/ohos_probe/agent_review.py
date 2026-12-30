@@ -30,6 +30,16 @@ _PROMPT = (
 )
 
 
+def bounded_request(result: dict[str, Any]) -> str | None:
+    """仅接收复核缺口枚举。设备、路径和参数均不取自模型输出。"""
+    from app.adapters.ohos_probe.operation_catalog import READONLY, REVERSIBILITY
+
+    op = {"processes": "COLLECT_EVIDENCE", "isolation": "GET_HOST_ISOLATION"}.get(
+        result.get("request", "")
+    )
+    return op if op and REVERSIBILITY.get(op) == READONLY else None
+
+
 class Summary(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     category: str

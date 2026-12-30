@@ -61,10 +61,10 @@ def check_revisions(root: Path, files: Iterable[str] | None = None) -> str:
     )
     graph = {}
     for path in sorted(paths):
-        key, parents = _revision(path)
+        key, direct_parents = _revision(path)
         if key in graph:
             raise ValueError(f"迁移编号重复 {key}")
-        graph[key] = parents
+        graph[key] = direct_parents
     parents = {parent for refs in graph.values() for parent in refs}
     if parents - graph.keys():
         raise ValueError(f"迁移缺少父节点 {sorted(parents - graph.keys())}")

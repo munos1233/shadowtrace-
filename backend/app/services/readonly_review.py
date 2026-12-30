@@ -1,4 +1,4 @@
-"""高风险但归因不足事件的只读复核。不进入强证据自动调查，不产生处置。"""
+"""高风险但归因不足事件的只读复核。模型只建议受限补证，实际下发由独立策略和审批门决定。"""
 
 from __future__ import annotations
 
@@ -164,7 +164,19 @@ def evaluate_readonly(
         return ReadonlyDecision(
             False, "skipped", "strong_path", object_key, fingerprint, snapshot
         )
-    if reason in _WEAK or severity in {"low", "medium"}:
+    proactive = (
+        getattr(get_settings(), "probe_autonomy_enabled", False)
+        and severity in {"high", "critical"}
+        and reason
+        in {
+            "weak_attribution",
+            "insufficient_evidence",
+            "aggregate_without_attribution",
+            "ioc_without_verified_identity",
+            "rule_without_verified_identity",
+        }
+    )
+    if (reason in _WEAK and not proactive) or severity in {"low", "medium"}:
         return ReadonlyDecision(
             False, "clue", reason or "context", object_key, fingerprint, snapshot
         )
@@ -175,7 +187,7 @@ def evaluate_readonly(
         or str(normalized.get("source_layer") or "") == "RANSOMWARE_RULE"
         or not rule
     )
-    if severity != "critical" or not combined:
+    if not proactive and (severity != "critical" or not combined):
         return ReadonlyDecision(
             False, "clue", reason or "insufficient_evidence", object_key, fingerprint, snapshot
         )
@@ -267,7 +279,12 @@ async def source_readiness(session: AsyncSession, event: Any) -> SourceReadiness
     ids = _representative_ids(source)
     if source is None or not ids:
         flag = snapshot_ready(_normalized_snapshot(event))
-        ready = flag is True
+        ready = flag is True or (
+            getattr(get_settings(), "probe_autonomy_enabled", False)
+            and flag is None
+            and source is not None
+            and not _withdrawn(source)
+        )
         return SourceReadiness(0, 0, 0, ready)
     unique_ids = list(dict.fromkeys(ids))
     dup_conflicts = len(ids) - len(unique_ids)
@@ -471,7 +488,21 @@ async def plan_readonly_review(
     anchor_event, object_key, member_ids, _readiness, decision = await _resolve_plan_context(
         session, event, now=now
     )
+    if decision.status == "waiting_evidence" and getattr(
+        get_settings(), "probe_autonomy_enabled", False
+    ):
+        from app.services.autonomy_work import plan
+
+        await plan(
+            session, anchor_event, {"engine": "rule", "gaps": ["representative_sources_pending"]}
+        )
     if decision.status in {"skipped", "clue"}:
+        if decision.reason == "strong_path" and getattr(
+            get_settings(), "probe_autonomy_enabled", False
+        ):
+            from app.services.autonomy_work import plan
+
+            await plan(session, event)
         return None
     tenant, device = _device(anchor_event)
     fallback_key = f"{device}:{getattr(event, 'event_id', '')}"
@@ -640,7 +671,9 @@ async def publish_readonly_result(
             row.claim_owner = None
             row.claim_expires_at = None
         return None
-    if str(event.severity or "").lower() != "critical":
+    if str(event.severity or "").lower() != "critical" and not (
+        getattr(get_settings(), "probe_autonomy_enabled", False) and event.severity == "high"
+    ):
         row.status = "superseded"
         row.reason = "event_ineligible"
         row.claim_owner = None
@@ -677,6 +710,10 @@ async def publish_readonly_result(
         },
     }
     row.status = "adopted" if assessment.get("valid") is True else "rejected"
+    if row.status == "adopted" and getattr(get_settings(), "probe_autonomy_enabled", False):
+        from app.services.autonomy_work import plan
+
+        await plan(session, event, assessment)
     row.attempt_count = int(row.attempt_count or 0) + 1
     row.claim_owner = None
     row.claim_expires_at = None
@@ -750,6 +787,8 @@ async def _model_assessment(
         result = await assess(event.event_id, current, None, client)
     finally:
         await client.aclose()
+    from app.adapters.contracts import get_endpoint_disposition_port
+
     conclusion = str(result.get("conclusion") or "insufficient")
     return {
         "valid": readiness.ready and readiness.conflict == 0,
@@ -760,6 +799,7 @@ async def _model_assessment(
         "alternatives": [str(result.get("alternative") or "backup_or_upgrade")],
         "event_status": event.status,
         "engine": "model",
+        "request": get_endpoint_disposition_port().review_request(result),
         "model": result.get("model"),
         "explanation": result.get("explanation"),
         "next_check": result.get("next_check"),
@@ -1193,6 +1233,10 @@ async def _prepare_late_evidence(
     for event in events:
         if not is_ohos_probe_event(event, source_product=None):
             continue
+        if getattr(get_settings(), "probe_autonomy_enabled", False):
+            from app.services.autonomy_work import source_updated
+
+            await source_updated(session, event, source)
         row = await plan_readonly_review(session, event, now=now)
         if row is not None:
             planned += 1

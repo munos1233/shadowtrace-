@@ -1169,6 +1169,115 @@
       "title": "InvestigationReport",
       "type": "object"
     },
+    "OutboxDeliveryStatus": {
+      "description": "Local delivery queue state; never impersonates external fact.",
+      "enum": [
+        "ready",
+        "leased",
+        "waiting_retry",
+        "delivered",
+        "paused",
+        "dead_letter"
+      ],
+      "title": "OutboxDeliveryStatus",
+      "type": "string"
+    },
+    "OutstandingSideEffectView": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/SideEffectScope"
+        },
+        "action_status": {
+          "$ref": "#/$defs/ActionStatus"
+        },
+        "execution_phase": {
+          "$ref": "#/$defs/ActionExecutionPhase"
+        },
+        "writeback_applicable": {
+          "title": "Writeback Applicable",
+          "type": "boolean"
+        },
+        "convergence_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SideEffectConvergencePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "job_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutionJobStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "outbox_delivery_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutboxDeliveryStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "outbox_writeback_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WritebackStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "plan_revision": {
+          "title": "Plan Revision",
+          "type": "integer"
+        },
+        "superseded": {
+          "default": false,
+          "title": "Superseded",
+          "type": "boolean"
+        },
+        "blocking_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SideEffectConvergenceReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "action_id",
+        "scope",
+        "action_status",
+        "execution_phase",
+        "writeback_applicable",
+        "plan_revision"
+      ],
+      "title": "OutstandingSideEffectView",
+      "type": "object"
+    },
     "RecordCompensationParams": {
       "additionalProperties": false,
       "description": "Params for COMPENSATION_RECORD (rollback compensation sync).",
@@ -1310,6 +1419,86 @@
         "critical"
       ],
       "title": "Severity",
+      "type": "string"
+    },
+    "SideEffectConvergencePolicy": {
+      "description": "Structured convergence contract per side-effect kind (ISSUE-312).",
+      "enum": [
+        "terminal_writeback",
+        "independent_entity_effect",
+        "execution_job_only"
+      ],
+      "title": "SideEffectConvergencePolicy",
+      "type": "string"
+    },
+    "SideEffectConvergenceReason": {
+      "description": "Outstanding side-effect blocking reasons exposed on API / state machine.",
+      "enum": [
+        "in_flight_job",
+        "executing_action",
+        "effect_unverified",
+        "terminal_writeback_unconfirmed",
+        "outbox_not_confirmed",
+        "outbox_undelivered"
+      ],
+      "title": "SideEffectConvergenceReason",
+      "type": "string"
+    },
+    "SideEffectConvergenceSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "title": "Event Id",
+          "type": "string"
+        },
+        "current_plan_revision": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Current Plan Revision"
+        },
+        "gate_applicable_outstanding_count": {
+          "default": 0,
+          "title": "Gate Applicable Outstanding Count",
+          "type": "integer"
+        },
+        "background_outstanding_count": {
+          "default": 0,
+          "title": "Background Outstanding Count",
+          "type": "integer"
+        },
+        "outstanding_actions": {
+          "items": {
+            "$ref": "#/$defs/OutstandingSideEffectView"
+          },
+          "title": "Outstanding Actions",
+          "type": "array"
+        },
+        "background_side_effects_pending": {
+          "default": false,
+          "title": "Background Side Effects Pending",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "event_id"
+      ],
+      "title": "SideEffectConvergenceSummary",
+      "type": "object"
+    },
+    "SideEffectScope": {
+      "description": "Whether an outstanding side effect participates in the CLOSED gate.",
+      "enum": [
+        "gate_applicable",
+        "background_detached"
+      ],
+      "title": "SideEffectScope",
       "type": "string"
     },
     "SourceDisposition": {
@@ -2040,6 +2229,17 @@
       "anyOf": [
         {
           "$ref": "#/$defs/ExecutionSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "side_effect_convergence": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SideEffectConvergenceSummary"
         },
         {
           "type": "null"

@@ -103,6 +103,33 @@ class OhosEndpointDispositionPort:
 
         return dispatch_policy.probe_dispatch_rejection(*args, **kwargs)
 
+    def review_request(self, result: dict[str, Any]) -> str | None:
+        from app.adapters.ohos_probe.agent_review import bounded_request
+
+        return bounded_request(result)
+
+    async def recovery_current(self, db: Any, device: Any, box: Any, op: str) -> bool:
+        from app.adapters.ohos_probe import approval_scope, receipt_consensus
+
+        data = box.probe_command_body or {}
+        consensus = await cast(Any, receipt_consensus).command_consensus(
+            db, box.probe_device_id, box.probe_command_id, box.event_id
+        )
+        family = cast(Any, approval_scope)._family(op)
+        if (
+            not family
+            or not consensus
+            or consensus.conflict
+            or not consensus.receipt.get("verified")
+        ):
+            return False
+        epochs = await cast(Any, approval_scope)._epochs(db, device.device_id)
+        return bool(
+            data.get("claimBootId") == device.boot_id
+            and data.get("targetEpoch") is not None
+            and data["targetEpoch"] == epochs.state.get(family)
+        )
+
     def get_session_manager(self) -> Any:
         from app.adapters.ohos_probe import server
 

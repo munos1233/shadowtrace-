@@ -45,6 +45,9 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     """)
     )
     for columns, table in (
+        ("tenant, generation, reason, changed_at", "fleet_state"),
+        ("key, tenant, generation, kind, device, actor, detail, stamp", "fleet_audit"),
+        ("key, event_id, kind, state, data, due", "autonomy_work"),
         (
             "activity_id, device_id, writer, assessment, state, source_object_count",
             "probe_file_activity_case",
@@ -104,6 +107,9 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     ):
         connection.execute(text(f"SELECT {columns} FROM {table} LIMIT 0"))
     for table, name in (
+        ("fleet_audit", "ix_fleet_window"),
+        ("autonomy_work", "ix_autonomy_ready"),
+        ("autonomy_work", "ix_autonomy_event"),
         ("probe_file_activity_case", "ix_probe_file_activity_scope"),
         ("probe_file_activity_case", "ix_probe_file_activity_directory"),
         ("detection_rule_runtime_error", "ix_shadow_gap_due"),

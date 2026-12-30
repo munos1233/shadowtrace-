@@ -271,7 +271,7 @@
         "writeback_id": { "type": "string", "pattern": "^wbk-[0-9a-f]{8}$" },
         "status": {
           "type": "string",
-          "enum": ["PENDING", "ACCEPTED", "CONFIRMED", "FAILED", "CONFLICT", "UNKNOWN"]
+          "enum": ["PENDING", "SENDING", "ACCEPTED", "CONFIRMED", "PARTIAL", "FAILED", "CONFLICT", "UNKNOWN"]
         },
         "provider_code": { "type": "string" },
         "created_at": { "type": "string", "format": "date-time" },

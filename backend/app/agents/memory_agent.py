@@ -360,7 +360,7 @@ class MemoryAgent(BaseAgent[MemoryAgentInput, MemoryOutput]):
         if self.llm_client is not None:
             try:
                 response = await self.llm_client.chat(
-                    [
+                    self.context_compressor.prepare([
                         LLMMessage(
                             role="system",
                             content=(
@@ -380,7 +380,7 @@ class MemoryAgent(BaseAgent[MemoryAgentInput, MemoryOutput]):
                                 sort_keys=True,
                             ),
                         ),
-                    ],
+                    ], self.agent_name),
                     event_id=event_id,
                     agent_name=self.agent_name,
                     prompt_key="memory_fp_rule",

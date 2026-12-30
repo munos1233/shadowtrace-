@@ -1,7 +1,12 @@
 """审批链路的 IOC 基线。设备行与 outbox、回执共用事务，旧会话文件仅供直连。"""
 
+from __future__ import annotations
+
+from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.ohos_probe.command import (
     IOC_UPDATE_CATEGORY_KEYS,
@@ -17,7 +22,7 @@ IOC_KIND = "IOC_BASELINE"
 BUILTIN_VERSION = "builtin-2026.11"
 
 
-def builtin_categories() -> dict:
+def builtin_categories() -> dict[str, Any]:
     """对应此版本探针 ExportRulesJson 的八个可管理类目，不包含行为链。"""
     return {
         **{key: empty_ioc_category(key) for key in IOC_UPDATE_CATEGORY_KEYS},
@@ -40,7 +45,9 @@ def builtin_categories() -> dict:
     }
 
 
-def merge_baseline(prior, delta, *, builtin):
+def merge_baseline(
+    prior: dict[str, Any], delta: dict[str, Any], *, builtin: bool
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     # 只补此次要修改且尚未写过的类目。旧记录无出厂来源证明时不能猜成空集。
     touched = IOC_UPDATE_CATEGORY_KEYS.intersection(delta)
     if delta.get("scope") is not None:
@@ -64,15 +71,20 @@ def merge_baseline(prior, delta, *, builtin):
     return merge_ioc_document(prior, delta), ioc_rollback_document(prior, delta)
 
 
-async def locked_state(db, device: str):
+async def locked_state(db: AsyncSession, device: str | None) -> orm.ProbeObservation:
+    if not device:
+        raise ProbeCommandValidationError("ioc_missing_device")
     table = orm.ProbeObservation
     await db.execute(
         insert(table).values(device_id=device, kind=IOC_KIND, state={}).on_conflict_do_nothing()
     )
-    return await db.get(table, (device, IOC_KIND), with_for_update=True, populate_existing=True)
+    row = await db.get(table, (device, IOC_KIND), with_for_update=True, populate_existing=True)
+    if row is None:
+        raise RuntimeError("missing locked IOC baseline")
+    return row
 
 
-def anchor(state: dict) -> dict:
+def anchor(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "revision": state.get("revision", 0),
         "version": (state.get("confirmed") or {}).get("version", ""),
@@ -82,11 +94,11 @@ def anchor(state: dict) -> dict:
     }
 
 
-async def freeze_baseline(db, device: str) -> dict:
+async def freeze_baseline(db: AsyncSession, device: str) -> dict[str, Any]:
     return anchor((await locked_state(db, device)).state)
 
 
-async def observe_version(db, device: str, version: str) -> None:
+async def observe_version(db: AsyncSession, device: str, version: str) -> None:
     # 心跳只报告偏离，绝不提升为已确认文档。旧读回重现也需要重新核实。
     if not version:
         return
@@ -106,7 +118,13 @@ async def observe_version(db, device: str, version: str) -> None:
     row.state = {**state, "drift": version[:128], "revision": known["revision"] + 1}
 
 
-async def prepare(db, outbox, delta, freeze, reported):
+async def prepare(
+    db: AsyncSession,
+    outbox: orm.DispositionOutbox,
+    delta: dict[str, Any],
+    freeze: dict[str, Any],
+    reported: str,
+) -> tuple[orm.ProbeObservation, dict[str, Any], dict[str, Any] | None]:
     device = outbox.probe_device_id
     row = await locked_state(db, device)
     state = row.state
@@ -153,11 +171,15 @@ async def prepare(db, outbox, delta, freeze, reported):
     if current["pending"] or current["drift"] or reported != current["version"]:
         previous = None
     if previous:
+        if not outbox.probe_command_id:
+            raise ProbeCommandValidationError("ioc_missing_command")
         previous["version"] = "rollback-" + outbox.probe_command_id
     return row, merged, previous
 
 
-def reserve(row, outbox, body, approval_id):
+def reserve(
+    row: orm.ProbeObservation, outbox: orm.DispositionOutbox, body: dict[str, Any], approval_id: str
+) -> None:
     row.state = {
         **row.state,
         "revision": anchor(row.state)["revision"] + 1,
@@ -169,18 +191,25 @@ def reserve(row, outbox, body, approval_id):
     }
 
 
-async def mark_unknown(db, outbox):
+async def mark_unknown(db: AsyncSession, outbox: orm.DispositionOutbox) -> None:
     row = await locked_state(db, outbox.probe_device_id)
     if row.state.get("command_id") == outbox.probe_command_id:
         row.state = {**row.state, "unknown": True}
 
 
-async def apply_receipt(db, outbox, assessment, reason, results):
+async def apply_receipt(
+    db: AsyncSession,
+    outbox: orm.DispositionOutbox,
+    assessment: WritebackStatus,
+    reason: str,
+    results: list[dict[str, Any]],
+) -> tuple[WritebackStatus, str]:
     row = await locked_state(db, outbox.probe_device_id)
     state = dict(row.state)
     body = outbox.probe_command_body
     if (
-        state.get("command_id") != outbox.probe_command_id
+        not body
+        or state.get("command_id") != outbox.probe_command_id
         or state.get("sent") != body["iocUpdate"]
         or state.get("revision") != body.get("iocRevision")
         or state.get("approval_id") != body.get("iocApprovalId")

@@ -239,6 +239,7 @@ class Assessment(BaseModel):
     alternative: str = Field(min_length=1, max_length=350)
     next_check: str = Field(min_length=1, max_length=350)
     references: list[int] = Field(min_length=1, max_length=21)
+    request: Literal["processes", "isolation", "none"] = "none"
 
 
 # Untrusted event data must not become prompt instructions. Expose only typed
@@ -326,6 +327,7 @@ async def assess(event_id: str, current: dict, previous: dict | None, client) ->
                     "conclusion 为 insufficient、suspicious 或 likely_benign；"
                     "explanation 说明证据及局限；"
                     "alternative 提出反证或另一解释；next_check 提出一个可验证的防御性补证问题；"
+                    "可选 request 仅为 processes（进程证据）、isolation（隔离状态）或 none。"
                     "references 为引用本次 records 的 index 整数数组，必须含 1。"
                 ),
             ),

@@ -7,6 +7,7 @@ import asyncio
 import os
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -156,6 +157,9 @@ def test_consecutive_asyncio_run_real_redis_checkpointer_and_lease(
     get_settings.cache_clear()
     deps.reset_deps()
 
+    # 同一 Redis 可反复跑本测试，不复用上次运行已经推进过代次的线程。
+    run_id = uuid4().hex
+
     async def _run_task(iteration: int) -> dict[str, Any]:
         async with runtime_loop_scope():
             redis = deps._get_redis()
@@ -163,7 +167,7 @@ def test_consecutive_asyncio_run_real_redis_checkpointer_and_lease(
 
             # 1. Real Redis Lua EventLease acquire + release
             lease = deps.get_event_lease()
-            event_id = f"evt-container-loop-{iteration}"
+            event_id = f"evt-container-loop-{run_id}-{iteration}"
             owner = f"worker-loop-{iteration}"
             assert await lease.acquire(event_id, owner) is True
             assert await lease.release(event_id, owner) is True
@@ -174,7 +178,7 @@ def test_consecutive_asyncio_run_real_redis_checkpointer_and_lease(
             assert saver.memory_fallback is False
             cfg = {
                 "configurable": {
-                    "thread_id": f"thread-container-{iteration}",
+                    "thread_id": f"thread-container-{run_id}-{iteration}",
                     "checkpoint_ns": "",
                 }
             }
@@ -190,6 +194,7 @@ def test_consecutive_asyncio_run_real_redis_checkpointer_and_lease(
             loaded = await saver.aget_tuple(cfg)
             assert loaded is not None
             assert loaded.checkpoint["id"] == f"ckpt-{iteration}"
+            await saver.adelete_thread(cfg["configurable"]["thread_id"])
             assert saver.memory_fallback is False
 
             # 3. ApprovalEngine wired through the same loop-scoped Redis/EventBus

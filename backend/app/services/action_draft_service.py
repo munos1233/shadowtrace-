@@ -224,7 +224,7 @@ def _validate_target(op, target_type, target, params, device_id, evidence):
         raise DraftValidationError("device_mismatch")
 
 
-def manual_operation_hint(op, event, device):
+def manual_operation_hint(op: str, event: Any, device: Any) -> tuple[str | None, dict[str, Any]]:
     """仅从授权事件投影明确字段，提交时仍重新读取并验证。"""
     catalog_port = _catalog()
     evidence_port = get_telemetry_evidence_port()
@@ -292,6 +292,7 @@ class ActionDraftService:
         preview_only: bool = False,
         preview_hash: str | None = None,
         request_id: str = "",
+        autonomy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         from app.agents.response_agent import (
             compute_action_fingerprint,
@@ -352,6 +353,10 @@ class ActionDraftService:
                 raise DraftRejectedError("no_permission")
             source_id = event.current_primary_source_record_id
             source = await session.get(orm.SourceObject, source_id) if source_id else None
+            if autonomy and autonomy.get("fact"):
+                from app.services.probe_autonomy import effective_event
+
+                event = await effective_event(session, event, autonomy["fact"])
             keys = ("source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id")
             if source is None or any(getattr(source, k) != ref.get(k) for k in keys):
                 raise DraftRejectedError("no_evidence")
@@ -457,6 +462,18 @@ class ActionDraftService:
             )
             session.add(row)
             await session.flush()
-            action = await self._approval_engine.stage_manual_draft(session, row, preview, source_id)
+            if autonomy is not None:
+                decision = await self._approval_engine.stage_autonomy(
+                    session, row, event, autonomy, preview=preview, source_id=source_id
+                )
+                if decision.decision.value != "require_approval":
+                    return {"action_id": action_id, "preview": preview, "idempotent": False}
+                from app.services.action_mapper import action_from_orm
+
+                action = action_from_orm(row)
+            else:
+                action = await self._approval_engine.stage_manual_draft(
+                    session, row, preview, source_id
+                )
         await self._approval_engine.publish_manual_draft(action)
         return {"action_id":action_id, "preview":preview, "idempotent":False}

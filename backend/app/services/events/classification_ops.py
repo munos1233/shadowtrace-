@@ -127,6 +127,10 @@ class EventClassificationOpsMixin:
         changed = previous != verdict.value
         if changed:
             row.final_verdict = verdict.value
+            if verdict is FinalVerdict.FALSE_POSITIVE:
+                from app.services.autonomy_work import reversal
+
+                await reversal(session, event_id, "false_positive")
             row.row_version = int(row.row_version or 1) + 1
             session.add(
                 orm.EventAuditLog(
@@ -259,6 +263,12 @@ class EventClassificationOpsMixin:
         row.severity = next_severity
         row.confidence = confidence
         row.event_context_snapshot = next_snapshot
+        if get_settings().probe_autonomy_enabled:
+            from app.services.auto_investigate_policy import is_ohos_probe_event
+            from app.services.autonomy_work import plan
+
+            if is_ohos_probe_event(row, source_product=None) and not row.closed_at:
+                await plan(session, row, {"engine": "risk"})
         row.row_version = int(row.row_version or 1) + 1
         reason_codes = []
         if isinstance(risk_assessment, dict):

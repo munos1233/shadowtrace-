@@ -190,6 +190,7 @@ class RollbackService:
         reason: str,
         *,
         automated: bool = False,
+        probe: bool = False,
     ) -> RollbackResult:
         """Rollback a single response Action end-to-end.
 
@@ -200,6 +201,12 @@ class RollbackService:
         # --- Load & validate original Action ---------------------------------
         async with self._session_factory() as session:
             async with session.begin():
+                if probe:
+                    event_id = await session.scalar(
+                        select(orm.Action.event_id).where(orm.Action.action_id == action_id)
+                    )
+                    if event_id:
+                        await session.get(orm.SecurityEvent, event_id, with_for_update=True)
                 row = await session.get(orm.Action, action_id, with_for_update=True)
                 if row is None:
                     logger.warning(
@@ -212,6 +219,10 @@ class RollbackService:
                         rolled_back=False,
                         warning="action_not_found",
                     )
+                if probe:
+                    from app.services.probe_compensation import enqueue
+
+                    return await enqueue(self, session, row, operator, reason, automated)
                 original = _action_from_row(row)
 
                 pre_check = _pre_check_rollbackable(original)
@@ -703,10 +714,30 @@ class RollbackService:
         event_id: str,
         operator: str,
         reason: str,
+        *,
+        automated: bool = False,
+        probe: bool = False,
     ) -> list[RollbackResult]:
         """Rollback all eligible IMMEDIATE response Actions for *event_id*
         in reverse execution order.
         """
+        if automated or probe:
+            from app.services.probe_autonomy import READ
+
+            table = orm.Action
+            query = select(table.action_id).where(
+                table.event_id == event_id, table.action_category == "response",
+                table.tool_name.not_in(READ), table.source_action_id.is_(None),
+                table.status.in_(("success", "unknown", "partial_success", "rolled_back")),
+            )
+            if automated:
+                query = query.where(table.auto_execute.is_(True))
+            async with self._session_factory() as session:
+                ids = list(await session.scalars(query.order_by(table.executed_at.desc())))
+            return [
+                await self.rollback_action(aid, operator, reason, automated=automated, probe=True)
+                for aid in ids
+            ]
         current_revision = await self._current_revision(event_id)
         async with self._session_factory() as session:
             rows = list(

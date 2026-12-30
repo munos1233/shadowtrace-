@@ -101,6 +101,20 @@ def test_object_pairs_require_order_version_and_unique_objects():
         "directory": DIR,
         "source_object_id": "sig",
     }
+    # 两次写入不构成改名证据。正例补齐真实 FILE_MOVED_TO 的来源路径。
+    records = [write, move_late, write_other, move_mismatch, signal]
+    assert fac._verified_objects(attrs["attributes"], records) == 0
+    move_late = {**move_late, "kind": "rename", "attrs": {
+        "source_event_name": "FILE_MOVED_TO",
+        "attributes": {"contentHash": "aaa", "fromPath": write["path"]},
+    }}
+    move_mismatch = {**move_mismatch, "kind": "rename", "attrs": {
+        "source_event_name": "FILE_MOVED_TO",
+        "attributes": {"contentHash": "ccc", "fromPath": write_other["path"]},
+    }}
+    assert fac._verified_objects(attrs["attributes"], [write_other, move_mismatch, signal]) == 0
+    missing_origin = {**move_late, "attrs": {"attributes": {"contentHash": "aaa"}}}
+    assert fac._verified_objects(attrs["attributes"], [write, missing_origin, signal]) == 0
     assert fac._verified_objects(attrs["attributes"], [write, move_late, write_other, move_mismatch, signal]) == 1
     reversed_move = {**move_late, "observed_at": START - timedelta(milliseconds=1)}
     assert fac._verified_objects(attrs["attributes"], [write, reversed_move, signal]) == 0
