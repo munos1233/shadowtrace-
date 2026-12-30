@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.adapters.contracts import DEFAULT_CLOSE_STRATEGY, CloseStrategy
 from app.adapters.disposition.error_classification import (  # noqa: F401
     DispositionDeliveryErrorKind,
     bounded_dead_letter_error_code,
@@ -45,16 +46,39 @@ class DispositionAdapterCapabilities(BaseModel):
     supports_lookup_by_idempotency: bool = False
     supports_readback_confirmation: bool = False
     supports_entity_effect_readback: bool = False
+    close_strategy: CloseStrategy = DEFAULT_CLOSE_STRATEGY
 
 
 class BaseDispositionAdapter(ABC):
     """Event-disposition writeback only. No free-form dict payloads."""
 
     name: str = "base"
+    supported_source_products: tuple[str, ...] = ()
 
     @abstractmethod
     def capabilities(self) -> DispositionAdapterCapabilities:
         """Declare intent/operation capability and lookup/status support."""
+
+    def close_strategy(self) -> CloseStrategy:
+        """Return whether closing requires remote status writeback or local verification."""
+        return self.capabilities().close_strategy
+
+    def supports_outbox_staging(self) -> bool:
+        """True when this adapter stages local outbox rows for a device gateway."""
+        return False
+
+    def stage_outbox(
+        self,
+        outbox: Any,
+        command: DispositionCommand,
+        action_params: dict[str, Any],
+    ) -> DispositionReceipt:
+        """Stage a local outbox row for gateway delivery. Default: unsupported."""
+        _ = (outbox, command, action_params)
+        raise WritebackUnsupportedError(
+            "adapter does not support local outbox staging",
+            details={"adapter": self.name},
+        )
 
     def allows_safe_retry(self) -> bool:
         """True when idempotent submit + lookup can safely re-enqueue after never-accepted."""

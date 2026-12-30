@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import array, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.ohos_probe.translator import normalized_boot_id
+from app.adapters.contracts import get_telemetry_evidence_port
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.services.auto_investigate_policy import _normalized_snapshot
@@ -46,6 +46,7 @@ def _batch(event: Any) -> str:
 
 
 def _boot(event: Any, source: orm.SourceObject | None) -> str:
+    normalized_boot_id = get_telemetry_evidence_port().normalized_boot_id
     boot = normalized_boot_id(_text(_normalized_snapshot(event), "boot_id"))
     if boot:
         return boot
@@ -148,6 +149,7 @@ async def _batch_sources(
 def _rep_boot(row: orm.SourceObject) -> str:
     payload = row.raw_payload if isinstance(row.raw_payload, dict) else {}
     normalized = row.normalized if isinstance(row.normalized, dict) else {}
+    normalized_boot_id = get_telemetry_evidence_port().normalized_boot_id
     return normalized_boot_id(payload.get("bootId")) or normalized_boot_id(
         normalized.get("boot_id")
     )

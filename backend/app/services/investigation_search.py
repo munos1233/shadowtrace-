@@ -4,12 +4,11 @@ from sqlalchemy import String, and_, any_, case, func, literal, or_, select, tru
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import aliased
 
-from app.adapters.ohos_probe import ransomware
+from app.adapters.contracts import get_parameter_view_port, get_telemetry_evidence_port
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db.models import SecurityEvent as Event
 from app.db.models import SourceEventLink as Link
 from app.db.models import SourceObject as Source
-from app.services import parameter_view
 
 
 def _anchors(tenant, devices, device):
@@ -100,7 +99,9 @@ async def _representatives(db, anchors, asset):
     )
     matches = set()
     async for eid, anchor, row in await db.stream(query):
-        if eid not in matches and ransomware.referenced_path(anchor, row, asset):
+        if eid not in matches and get_telemetry_evidence_port().ransomware_referenced_path(
+            anchor, row, asset
+        ):
             matches.add(eid)
     return matches
 
@@ -125,10 +126,12 @@ async def facets(db, tenant, devices, device, rule, asset):
         columns.append(match.label("rule_match"))
     if asset and asset.startswith("/"):
         match = and_(
-            fields["source_event_name"].astext.is_distinct_from(parameter_view.PARAMETER),
+            fields["source_event_name"].astext.is_distinct_from(
+                get_parameter_view_port().parameter_event_name
+            ),
             fields["action"].astext.is_distinct_from("parameter_change"),
             Source.raw_payload[("source", "eventName")].astext.is_distinct_from(
-                parameter_view.PARAMETER
+                get_parameter_view_port().parameter_event_name
             ),
             *(
                 ~func.coalesce(fields[k].astext, "").like("A5:PARAM:%")

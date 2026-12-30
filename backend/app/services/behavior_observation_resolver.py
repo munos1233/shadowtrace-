@@ -32,7 +32,7 @@ from app.models.detection_scope import (
     DetectionScopeLifecycleState,
 )
 from app.models.enums import SourceObjectKind
-from app.services import parameter_view
+from app.adapters.contracts import get_parameter_view_port
 from app.services.detection_scope_resolver import build_detection_scope_id
 
 _RAW_PAYLOAD_KEY_PATTERN = re.compile(
@@ -325,7 +325,7 @@ def build_behavior_observation(
     if row.source_product in {"ohos_edr_probe", "ohos_probe"}:
         # 仅清洗已映射的行为，动作缺失仍走原有失败与回填流程。
         if normalized.get("action") or normalized.get("event_action"):
-            normalized = parameter_view.safe_fields(normalized)
+            normalized = get_parameter_view_port().safe_fields(normalized)
     audit_product = row.source_product in {"account_audit", "business_audit", "upload_audit"}
     if audit_product:
         from app.ingestion.audit_sources import project_audit_source

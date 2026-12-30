@@ -699,7 +699,9 @@ def _verified_objects(signal: dict[str, Any], rows: list[dict[str, Any]]) -> int
     present = {item["source_object_id"] for item in rows if item.get("source_object_id")}
     pairs = _as_list(signal.get("objectPairs"))
     if pairs:
-        from app.adapters.ohos_probe.ransomware import _scope as _path_scope
+        from app.adapters.contracts import get_telemetry_evidence_port
+
+        _path_scope = get_telemetry_evidence_port().ransomware_path_scope
 
         matched = 0
         seen_objects: set[str] = set()

@@ -208,8 +208,9 @@ async def probe_dispatch_allowed(
            ("source_product", "source_kind", "source_object_id")):
         return False
     # 冻结告警用于历史解释。最新执行反证对批准和排队后的实际下发同样有效。
-    from app.adapters.ohos_probe.exec_revision import current_frame, withdrawn
-    from app.adapters.ohos_probe.execution_evidence import projection_denial
+    from app.adapters.contracts import get_telemetry_evidence_port
+
+    evidence_port = get_telemetry_evidence_port()
 
     source = orm.SourceObject
     latest = (await db.execute(select(source.normalized, source.raw_payload).where(
@@ -219,7 +220,8 @@ async def probe_dispatch_allowed(
         source.normalized["source_event_name"].astext == "PROC_EXEC",
     ))).first()
     if latest and (
-        projection_denial(latest[0]) or withdrawn(current_frame(latest[0]) or latest[1])
+        evidence_port.projection_denial(latest[0])
+        or evidence_port.withdrawn(evidence_port.current_frame(latest[0]) or latest[1])
     ):
         return False
     approval = orm.ApprovalRecordORM

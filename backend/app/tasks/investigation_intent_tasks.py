@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 DISPATCH_INTENTS_TASK = "shadowtrace.dispatch_investigation_intents"
 RECONCILE_INTENTS_TASK = "shadowtrace.reconcile_investigation_intents"
 CONSUME_READONLY_TASK = "shadowtrace.consume_readonly_reviews"
+RECHECK_LATE_EVIDENCE_TASK = "shadowtrace.recheck_late_evidence"
 INTENT_QUEUE = "investigation"
 
 
@@ -98,12 +99,34 @@ def consume_readonly_reviews_task() -> dict[str, Any]:
     return asyncio.run(_consume_readonly_async())
 
 
+async def _recheck_late_evidence_async(source_record_id: str) -> dict[str, Any]:
+    from app.core.container import runtime_loop_scope
+    from app.services.readonly_review import recheck_source_record
+
+    async with runtime_loop_scope():
+        result = await recheck_source_record(get_session_factory(), source_record_id)
+        return {"source_record_id": source_record_id, "result": result}
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name=RECHECK_LATE_EVIDENCE_TASK,
+    acks_late=True,
+    soft_time_limit=120,
+    queue=INTENT_QUEUE,
+)
+def recheck_late_evidence_task(source_record_id: str) -> dict[str, Any]:
+    """Durably recheck waiting readonly reviews after a late probe source commits."""
+    return asyncio.run(_recheck_late_evidence_async(source_record_id))
+
+
 __all__ = [
     "CONSUME_READONLY_TASK",
     "DISPATCH_INTENTS_TASK",
     "INTENT_QUEUE",
+    "RECHECK_LATE_EVIDENCE_TASK",
     "RECONCILE_INTENTS_TASK",
     "consume_readonly_reviews_task",
     "dispatch_pending_investigation_intents",
+    "recheck_late_evidence_task",
     "reconcile_investigation_intents",
 ]

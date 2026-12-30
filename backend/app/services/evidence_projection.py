@@ -22,7 +22,7 @@ from app.db import models as orm
 from app.models.enums import ConnectorStatus, SourceDisposition, SourceObjectKind
 from app.models.source import SourceReference
 from app.models.tool_meta import ToolResult, ToolResultStatus
-from app.services import parameter_view
+from app.adapters.contracts import get_parameter_view_port
 
 ProjectionSource = Literal[
     "account_login",
@@ -588,7 +588,8 @@ class EvidenceProjection:
                     reference = SourceReference.model_validate(event.creation_source_ref)
                 except (TypeError, ValueError):
                     continue
-                parameter = parameter_view.is_parameter(event.raw_alert_snapshot)
+                pv = get_parameter_view_port()
+                parameter = pv.is_parameter(event.raw_alert_snapshot)
                 event_time = _as_utc(event.occurred_at or event.created_at)
                 rows.append(
                     _ProjectionRow(
@@ -596,8 +597,8 @@ class EvidenceProjection:
                         channel="history_cases",
                         record={
                             "case_id": event.event_id,
-                            "title": parameter_view.TITLE if parameter else event.title,
-                            "description": parameter_view.DESCRIPTION if parameter else event.description,
+                            "title": pv.redacted_title if parameter else event.title,
+                            "description": pv.redacted_description if parameter else event.description,
                             "event_type": event.event_type,
                             "severity": event.severity,
                             "final_verdict": event.final_verdict,
@@ -870,7 +871,7 @@ def _row_from_orm(
     connector: orm.SourceConnector | None,
     checkpoint: orm.SourceCheckpoint | None,
 ) -> _ProjectionRow:
-    payload = parameter_view.safe_fields({**(row.raw_payload or {}), **(row.normalized or {})})
+    payload = get_parameter_view_port().safe_fields({**(row.raw_payload or {}), **(row.normalized or {})})
     channel = str(
         payload.get("channel")
         or row.source_object_type

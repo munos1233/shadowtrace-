@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------
+# ShadowTrace backend — openEuler 24.03 LTS multi-stage image
+#
+# Build context: project root (scripts/, data/, contracts/ accessible).
+#   docker build -f backend/Dockerfile.openeuler .
+#
+# Preserves the exact runtime filesystem layout of backend/Dockerfile
+# (/app flat app tree, /contracts, /docker-entrypoint.sh, non-root shadowtrace)
+# and pins UVICORN_WORKERS=1 for the single-active OHOS probe listener (:9527).
+# ---------------------------------------------------------------------------
+
+FROM openeuler/openeuler:24.03-lts AS builder
+
+WORKDIR /app
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        python3 \
+        python3-devel \
+        gcc \
+        curl \
+        ca-certificates \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/bin/python3 \
+    PATH="/app/.venv/bin:$PATH"
+
+COPY backend/pyproject.toml backend/uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY backend/app ./app
+COPY backend/migrations ./migrations
+COPY backend/alembic.ini ./alembic.ini
+COPY backend/docker-entrypoint.sh /docker-entrypoint.sh
+COPY contracts /contracts
+COPY backend/scripts ./backend/scripts
+COPY backend/.python-version ./backend/.python-version
+COPY scripts/ ./scripts/
+COPY data/ ./data/
+
+RUN uv sync --frozen --no-dev \
+    && chmod +x /docker-entrypoint.sh
+
+# ---------------------------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------------------------
+
+FROM openeuler/openeuler:24.03-lts
+
+WORKDIR /app
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        python3 \
+        curl \
+        ca-certificates \
+        shadow-utils \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+COPY --from=builder /app /app
+COPY --from=builder /docker-entrypoint.sh /docker-entrypoint.sh
+COPY --from=builder /contracts /contracts
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    UVICORN_WORKERS=1
+
+RUN groupadd -r shadowtrace && useradd -r -g shadowtrace shadowtrace \
+    && mkdir -p /app/data/probe-state \
+    && chown -R shadowtrace:shadowtrace /app /contracts
+USER shadowtrace
+
+EXPOSE 8000 9527
+
+ENTRYPOINT ["/docker-entrypoint.sh"]
+CMD ["sh", "-c", "exec python -m uvicorn app.main:socket_app --host 0.0.0.0 --port 8000 --workers \"${UVICORN_WORKERS:-1}\" --log-level info"]

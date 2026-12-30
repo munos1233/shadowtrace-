@@ -64,6 +64,9 @@ class TaskMode(StrEnum):
     CELERY = "celery"
 
 
+ServiceRole = Literal["all", "api", "probe_gateway", "background_worker"]
+
+
 class Settings(BaseSettings):
     """Runtime configuration. Defaults target Docker Compose service names."""
 
@@ -76,6 +79,22 @@ class Settings(BaseSettings):
 
     app_version: str = Field(default="0.1.0", alias="APP_VERSION")
     app_env: str = Field(default="development", alias="APP_ENV")
+    service_role: ServiceRole = Field(
+        default="all",
+        alias="SERVICE_ROLE",
+        description=(
+            "Process role for decoupled deployment: 'all' (single-process default), "
+            "'api' (FastAPI + Socket.IO, multi-worker scalable), "
+            "'probe_gateway' (single-active :9527 TCP/TLS probe listener + lightweight health), "
+            "'background_worker' (single-active CorrelationWorker + maintenance loops)."
+        ),
+    )
+
+    @field_validator("service_role", mode="before")
+    @classmethod
+    def normalize_service_role(cls, value: object) -> str:
+        normalized = str(value if value is not None else "all").strip().lower()
+        return normalized or "all"
     trusted_auth_proxy_enabled: bool = Field(
         default=False,
         alias="TRUSTED_AUTH_PROXY_ENABLED",

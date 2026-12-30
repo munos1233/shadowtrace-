@@ -93,7 +93,6 @@ select = ["E", "F", "I", "UP", "B"]
 
 # FastAPI `Depends(...)` defaults are idiomatic; B008 is noisy inside route factories.
 [tool.ruff.lint.per-file-ignores]
-"app/mock_xdr/api.py" = ["B008"]
 "app/api/v1/events.py" = ["B008"]
 "app/api/v1/source_records.py" = ["B008"]
 "app/api/v1/trajectory.py" = ["B008"]

@@ -115,7 +115,10 @@ def build_response_plan_messages(
         system += (
             " For confirmed threats, plan only allowed OpenHarmony probe operations for the event category."
         )
-    from app.adapters.ohos_probe.command import strip_legacy_enterprise_actions
+    from app.adapters.contracts import get_operation_catalog_port
+
+    catalog_port = get_operation_catalog_port()
+    strip_legacy_enterprise_actions = catalog_port.strip_legacy_enterprise_actions
 
     evidence_block: dict[str, Any] = {}
     if evidence_output is not None:

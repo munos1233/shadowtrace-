@@ -1,10 +1,13 @@
-"""FastAPI dependency injection for services (ISSUE-038 / ISSUE-058).
+"""FastAPI dependency injection thin proxy over ``RuntimeContainer`` (ISSUE-038 / ISSUE-058).
 
-Lazily creates singleton service instances from settings. Tests override
-via ``app.dependency_overrides``.
+All lazy service lifecycles are owned by ``app.core.container.RuntimeContainer``
+(partitioned into process-scoped pool-safe resources and per-event-loop resources).
+This module preserves every public and internal dependency signature so routes,
+Celery tasks, ``app.dependency_overrides``, and existing unit tests remain 100%
+compatible without module-level ``global _xxx`` singletons.
 
-IMPORTANT: All service imports are lazy (inside function bodies) to avoid
-circular imports with ``app.api.v1.schemas`` → ``app.services.context_service``.
+IMPORTANT: Service imports stay lazy inside factory functions to avoid circular
+imports with ``app.api.v1.schemas`` -> ``app.services.context_service``.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
+from app.core.container import get_runtime_container
 from app.core.redis_client import RedisClient
 from app.db.session_provider import get_session_provider, reset_session_provider
 
@@ -28,11 +32,11 @@ logger = logging.getLogger(__name__)
 _PLAYBOOK_NOTICE: dict[str, object] = {"key": None, "count": 0}
 
 
-def note_playbook_resources(resources) -> None:
+def note_playbook_resources(resources: Any) -> None:
     if resources.status == "ready":
         return
     notice = (resources.status, tuple(resources.reasons), resources.active_release_id)
-    _PLAYBOOK_NOTICE["count"] = int(_PLAYBOOK_NOTICE["count"] or 0) + 1
+    _PLAYBOOK_NOTICE["count"] = int(_PLAYBOOK_NOTICE["count"] or 0) + 1  # type: ignore[call-overload]
     if _PLAYBOOK_NOTICE["key"] != notice:
         _PLAYBOOK_NOTICE["key"] = notice
         logger.warning(
@@ -46,167 +50,117 @@ def note_playbook_resources(resources) -> None:
             },
         )
 
-# --------------------------------------------------------------------------- #
-# Lazy singletons (session factory owned by SessionProvider — ISSUE-118)
-# --------------------------------------------------------------------------- #
-
-_redis_client: RedisClient | None = None
-_context_store: Any = None  # EventContextStore
-_degraded_flags: Any = None  # DegradedFlagService
-_audit_log: Any = None  # EventAuditLogService
-_event_service: Any = None  # EventService
-_state_machine: Any = None  # StateMachineService
-_event_bus: Any = None  # EventBus
-_pipeline: Any = None  # AnalysisOnlyPipeline
-_super_agent: Any = None  # SuperAgent
-_event_lease: Any = None  # EventLease
-_investigation_stack: dict[str, Any] | None = None
-_investigation_intent_service: Any = None  # InvestigationIntentService
-_behavior_observation_service: Any = None  # BehaviorObservationService
-_approval_engine: Any = None  # ApprovalEngine
-_impact_assessment_service: Any = None  # ImpactAssessmentService
-_disposition_sync: Any = None  # DispositionSyncService
-_action_execution: Any = None  # ActionExecutionService
-_manual_resolution: Any = None  # ManualResolutionService
-_rollback_service: Any = None  # RollbackService
-_adapter_registry: Any = None  # DispositionAdapterRegistry
-_workflow_runtime: Any = None  # WorkflowRuntimeService
-_event_disposition: Any = None  # EventDispositionService
-_disposition_source: Any = None  # DispositionSourceService
-_opensearch_client: Any = None  # OpenSearchClient
-_search_service: Any = None  # SearchService
-_tool_call_log: Any = None  # ToolCallLogService
-_graph_sync_service: Any = None  # GraphSyncService (ISSUE-082)
-_neo4j_client: Any = None  # Neo4jClient (ISSUE-082)
-_memory_governance: Any = None  # MemoryGovernance (ISSUE-081)
-_knowledge_query_service: Any = None  # KnowledgeQueryService (ISSUE-279)
-_detection_governance: Any = None  # DetectionGovernanceService (ISSUE-125)
-_detection_promotion: Any = None  # DetectionPromotionService (ISSUE-124)
-_detection_rule_runtime: Any = None  # DetectionRuleRuntimeService
-_detection_context_projector: Any = None  # DetectionContextProjector (ISSUE-127)
-_detection_context_service: Any = None  # DetectionContextService (ISSUE-127)
-_decision_record_service: Any = None  # DecisionRecordService (ISSUE-131)
-_tool_call_grant_service: Any = None  # ToolCallGrantService (ISSUE-134)
-_agent_task_service: Any = None  # AgentTaskService (ISSUE-133)
-_agent_artifact_service: Any = None  # AgentArtifactService (ISSUE-133)
-_content_projection_service: Any = None  # ContentProjectionService (ISSUE-133)
-_execution_job_query: ExecutionJobQueryService | None = None
-
 
 def _get_session_factory() -> async_sessionmaker[AsyncSession]:
     return get_session_provider().session_factory()
 
 
 def _get_redis() -> RedisClient:
-    global _redis_client
-    if _redis_client is None:
-        settings = get_settings()
-        _redis_client = RedisClient(url=settings.redis_url)
-    return _redis_client
+    return get_runtime_container().get_redis()
 
 
 def _get_context_store() -> Any:
-    global _context_store
-    if _context_store is None:
+    def _build() -> Any:
         from app.services.context_service import EventContextStore
 
-        _context_store = EventContextStore(_get_redis(), _get_session_factory())
-    return _context_store
+        return EventContextStore(_get_redis(), _get_session_factory())
+
+    return get_runtime_container().get_loop_service("context_store", _build)
 
 
 def _get_degraded_flags() -> Any:
-    global _degraded_flags
-    if _degraded_flags is None:
+    def _build() -> Any:
         from app.services.degraded_flag_service import create_degraded_flag_service
 
         store = _get_context_store()
-        _degraded_flags = create_degraded_flag_service(store, _get_session_factory())
-    return _degraded_flags
+        return create_degraded_flag_service(store, _get_session_factory())
+
+    return get_runtime_container().get_loop_service("degraded_flags", _build)
 
 
 def _get_decision_record_service() -> Any:
-    global _decision_record_service
-    if _decision_record_service is None:
+    def _build() -> Any:
         from app.services.decision_record_service import DecisionRecordService
 
-        _decision_record_service = DecisionRecordService(
+        return DecisionRecordService(
             _get_session_factory(),
             degraded_flag_service=_get_degraded_flags(),
         )
-    return _decision_record_service
+
+    return get_runtime_container().get_loop_service("decision_record_service", _build)
 
 
 def _get_tool_call_grant_service() -> Any:
-    global _tool_call_grant_service
-    if _tool_call_grant_service is None:
+    def _build() -> Any:
         from app.services.tool_call_budget_reservation import ToolCallBudgetReservationService
         from app.services.tool_call_grant_service import ToolCallGrantService
 
-        _tool_call_grant_service = ToolCallGrantService(
+        settings = get_settings()
+        return ToolCallGrantService(
             _get_session_factory(),
             budget_reservation=ToolCallBudgetReservationService(
                 _get_redis(),
-                attempt_redis_recovery=get_settings().budget_attempt_redis_recovery,
-                recovery_interval_seconds=get_settings().budget_redis_recovery_interval_seconds,
+                attempt_redis_recovery=settings.budget_attempt_redis_recovery,
+                recovery_interval_seconds=settings.budget_redis_recovery_interval_seconds,
             ),
         )
-    return _tool_call_grant_service
+
+    return get_runtime_container().get_loop_service("tool_call_grant_service", _build)
 
 
 def _get_agent_task_service() -> Any:
-    global _agent_task_service
-    if _agent_task_service is None:
+    def _build() -> Any:
         from app.services.agent_task_service import AgentTaskService
 
-        _agent_task_service = AgentTaskService(
+        return AgentTaskService(
             _get_session_factory(),
             grant_service=_get_tool_call_grant_service(),
         )
-    return _agent_task_service
+
+    return get_runtime_container().get_loop_service("agent_task_service", _build)
 
 
 def _get_agent_artifact_service() -> Any:
-    global _agent_artifact_service
-    if _agent_artifact_service is None:
+    def _build() -> Any:
         from app.services.agent_artifact_service import AgentArtifactService
 
-        _agent_artifact_service = AgentArtifactService(_get_session_factory())
-    return _agent_artifact_service
+        return AgentArtifactService(_get_session_factory())
+
+    return get_runtime_container().get_process_service("agent_artifact_service", _build)
 
 
 def _get_content_projection_service() -> Any:
-    global _content_projection_service
-    if _content_projection_service is None:
+    def _build() -> Any:
         from app.services.content_projection_service import ContentProjectionService
 
-        _content_projection_service = ContentProjectionService()
-    return _content_projection_service
+        return ContentProjectionService()
+
+    return get_runtime_container().get_process_service("content_projection_service", _build)
 
 
 def _get_audit_log() -> Any:
-    global _audit_log
-    if _audit_log is None:
+    def _build() -> Any:
         from app.services.event_audit_log_service import EventAuditLogService
 
-        _audit_log = EventAuditLogService(
+        return EventAuditLogService(
             _get_session_factory(),
             opensearch=_get_opensearch_client(),
         )
-    return _audit_log
+
+    return get_runtime_container().get_process_service("audit_log", _build)
 
 
 def _get_event_bus() -> Any:
-    global _event_bus
-    if _event_bus is None:
+    def _build() -> Any:
         from app.core.event_bus import EventBus
 
-        _event_bus = EventBus(_get_redis())
-    return _event_bus
+        return EventBus(_get_redis())
+
+    return get_runtime_container().get_loop_service("event_bus", _build)
 
 
 async def get_event_service() -> Any:
-    global _event_service
-    if _event_service is None:
+    async def _build() -> Any:
         from app.services.auto_investigate_policy import AutoInvestigatePolicyService
         from app.services.event_service import EventService
         from app.services.investigation_intent_service import InvestigationIntentService
@@ -217,7 +171,7 @@ async def get_event_service() -> Any:
             policy=AutoInvestigatePolicyService(),
             degraded_flags=_get_degraded_flags(),
         )
-        _event_service = EventService(
+        return EventService(
             _get_session_factory(),
             _get_context_store(),
             degraded_flags=_get_degraded_flags(),
@@ -225,71 +179,74 @@ async def get_event_service() -> Any:
             event_bus=_get_event_bus(),
             investigation_intent=intent_service,
         )
-    return _event_service
+
+    return await get_runtime_container().aget_loop_service("event_service", _build)
 
 
 async def get_investigation_intent_service() -> Any:
-    global _investigation_intent_service
-    if _investigation_intent_service is None:
+    async def _build() -> Any:
         from app.services.auto_investigate_policy import AutoInvestigatePolicyService
         from app.services.investigation_intent_service import InvestigationIntentService
 
-        _investigation_intent_service = InvestigationIntentService(
+        return InvestigationIntentService(
             _get_session_factory(),
             policy=AutoInvestigatePolicyService(),
             degraded_flags=_get_degraded_flags(),
         )
-    return _investigation_intent_service
+
+    return await get_runtime_container().aget_loop_service(
+        "investigation_intent_service", _build
+    )
 
 
 async def get_behavior_observation_service() -> Any:
-    global _behavior_observation_service
-    if _behavior_observation_service is None:
+    def _build() -> Any:
         from app.services.behavior_observation_service import BehaviorObservationService
 
-        _behavior_observation_service = BehaviorObservationService(_get_session_factory())
-    return _behavior_observation_service
+        return BehaviorObservationService(_get_session_factory())
+
+    return get_runtime_container().get_process_service("behavior_observation_service", _build)
 
 
 async def get_state_machine() -> Any:
-    global _state_machine
-    if _state_machine is None:
+    async def _build() -> Any:
         from app.services.state_machine_service import StateMachineService
 
-        _state_machine = StateMachineService(
+        return StateMachineService(
             _get_session_factory(),
             _get_context_store(),
             audit_log=_get_audit_log(),
             degraded_flags=_get_degraded_flags(),
         )
-    return _state_machine
+
+    return await get_runtime_container().aget_loop_service("state_machine", _build)
 
 
 def _get_impact_assessment_service() -> Any:
     """Return the ImpactAssessmentService singleton (ISSUE-079)."""
-    global _impact_assessment_service
-    if _impact_assessment_service is None:
+
+    def _build() -> Any:
         from app.services.impact_assessment_service import (
             ImpactAssessmentService,
             create_default_asset_provider,
         )
 
-        _impact_assessment_service = ImpactAssessmentService(
+        return ImpactAssessmentService(
             asset_info_provider=create_default_asset_provider(),
         )
-    return _impact_assessment_service
+
+    return get_runtime_container().get_process_service("impact_assessment_service", _build)
 
 
 async def get_approval_engine() -> Any:
-    """Return the tiered approval engine singleton (ISSUE-058)."""
-    global _approval_engine
-    if _approval_engine is None:
+    """Return the tiered approval engine (ISSUE-058)."""
+
+    async def _build() -> Any:
+        from app.adapters.ohos_probe.adapter import probe_capability_manifest
         from app.services.approval_engine import ApprovalEngine
 
         state_machine = await get_state_machine()
-        from app.adapters.ohos_probe.adapter import probe_capability_manifest
-
-        _approval_engine = ApprovalEngine(
+        return ApprovalEngine(
             _get_session_factory(),
             capability_manifest=probe_capability_manifest(),
             event_bus=_get_event_bus(),
@@ -299,7 +256,8 @@ async def get_approval_engine() -> Any:
             impact_assessment_service=_get_impact_assessment_service(),
             manual_resolution=await get_manual_resolution_service(),
         )
-    return _approval_engine
+
+    return await get_runtime_container().aget_loop_service("approval_engine", _build)
 
 
 ApprovalEngineDep = Annotated[Any, Depends(get_approval_engine)]
@@ -307,8 +265,8 @@ ApprovalEngineDep = Annotated[Any, Depends(get_approval_engine)]
 
 def get_memory_governance() -> Any:
     """Return the shared memory review and promotion service."""
-    global _memory_governance
-    if _memory_governance is None:
+
+    def _build() -> Any:
         from app.core.embedding.factory import get_embedding_client
         from app.services.case_kb_service import CaseKBService
         from app.services.knowledge_store import KnowledgeStore
@@ -317,12 +275,13 @@ def get_memory_governance() -> Any:
 
         session_factory = _get_session_factory()
         knowledge_store = KnowledgeStore(session_factory, get_embedding_client())
-        _memory_governance = MemoryGovernance(
+        return MemoryGovernance(
             session_factory,
             case_kb_service=CaseKBService(knowledge_store, session_factory),
             profile_service=ProfileService(session_factory),
         )
-    return _memory_governance
+
+    return get_runtime_container().get_loop_service("memory_governance", _build)
 
 
 MemoryGovernanceDep = Annotated[Any, Depends(get_memory_governance)]
@@ -353,9 +312,8 @@ class _LazyEmbeddingService:
 
 def get_knowledge_query_service() -> Any:
     """Return the shared knowledge catalog query service (ISSUE-279)."""
-    global _knowledge_query_service
-    if _knowledge_query_service is None:
-        from app.core.config import get_settings
+
+    def _build() -> Any:
         from app.services.knowledge_query_service import KnowledgeQueryService
         from app.services.knowledge_store import KnowledgeStore
 
@@ -366,11 +324,12 @@ def get_knowledge_query_service() -> Any:
             _LazyEmbeddingService(settings),  # type: ignore[arg-type]
             tenant_isolation_strict=tenant_isolation_strict,
         )
-        _knowledge_query_service = KnowledgeQueryService(
+        return KnowledgeQueryService(
             store,
             require_tenant=tenant_isolation_strict,
         )
-    return _knowledge_query_service
+
+    return get_runtime_container().get_loop_service("knowledge_query_service", _build)
 
 
 KnowledgeQueryDep = Annotated[Any, Depends(get_knowledge_query_service)]
@@ -378,24 +337,25 @@ KnowledgeQueryDep = Annotated[Any, Depends(get_knowledge_query_service)]
 
 def get_detection_governance_service() -> Any:
     """Return the shared detection governance decision service."""
-    global _detection_governance
-    if _detection_governance is None:
+
+    def _build() -> Any:
         from app.services.detection_governance_service import DetectionGovernanceService
 
-        _detection_governance = DetectionGovernanceService(_get_session_factory())
-    return _detection_governance
+        return DetectionGovernanceService(_get_session_factory())
+
+    return get_runtime_container().get_process_service("detection_governance", _build)
 
 
 DetectionGovernanceDep = Annotated[Any, Depends(get_detection_governance_service)]
 
 
 def get_detection_rule_runtime_service() -> Any:
-    global _detection_rule_runtime
-    if _detection_rule_runtime is None:
+    def _build() -> Any:
         from app.services.detection_rule_runtime import DetectionRuleRuntimeService
 
-        _detection_rule_runtime = DetectionRuleRuntimeService(_get_session_factory())
-    return _detection_rule_runtime
+        return DetectionRuleRuntimeService(_get_session_factory())
+
+    return get_runtime_container().get_process_service("detection_rule_runtime", _build)
 
 
 DetectionRuleRuntimeDep = Annotated[Any, Depends(get_detection_rule_runtime_service)]
@@ -403,31 +363,33 @@ DetectionRuleRuntimeDep = Annotated[Any, Depends(get_detection_rule_runtime_serv
 
 def get_detection_context_projector() -> Any:
     """Return the shared detection context projector (ISSUE-127)."""
-    global _detection_context_projector
-    if _detection_context_projector is None:
+
+    def _build() -> Any:
         from app.services.detection_context_projector import DetectionContextProjector
 
-        _detection_context_projector = DetectionContextProjector(
+        return DetectionContextProjector(
             _get_session_factory(),
             governance=get_detection_governance_service(),
         )
-    return _detection_context_projector
+
+    return get_runtime_container().get_process_service("detection_context_projector", _build)
 
 
 def get_detection_context_service() -> Any:
     """Return the shared detection context snapshot store (ISSUE-127)."""
-    global _detection_context_service
-    if _detection_context_service is None:
+
+    def _build() -> Any:
         from app.services.detection_context_service import DetectionContextService
 
-        _detection_context_service = DetectionContextService(_get_session_factory())
-    return _detection_context_service
+        return DetectionContextService(_get_session_factory())
+
+    return get_runtime_container().get_process_service("detection_context_service", _build)
 
 
 async def get_detection_promotion_service() -> Any:
     """Return the shared detection promotion saga service (ISSUE-124)."""
-    global _detection_promotion
-    if _detection_promotion is None:
+
+    async def _build() -> Any:
         from app.ingestion.source_ingester import SourceIngester
         from app.services.detection_promotion_service import DetectionPromotionService
 
@@ -439,31 +401,31 @@ async def get_detection_promotion_service() -> Any:
             session_factory,
             source_mode=settings.source_mode,
         )
-        _detection_promotion = DetectionPromotionService(
+        return DetectionPromotionService(
             session_factory,
             governance=get_detection_governance_service(),
             event_service=event_service,
             source_ingester=ingester,
             context_projector=get_detection_context_projector(),
         )
-    return _detection_promotion
+
+    return await get_runtime_container().aget_loop_service("detection_promotion", _build)
 
 
 DetectionPromotionDep = Annotated[Any, Depends(get_detection_promotion_service)]
 
 
 def _get_adapter_registry() -> Any:
-    global _adapter_registry
-    if _adapter_registry is None:
+    def _build() -> Any:
         from app.adapters.factory import build_disposition_adapter_registry
 
-        _adapter_registry = build_disposition_adapter_registry(get_settings())
-    return _adapter_registry
+        return build_disposition_adapter_registry(get_settings())
+
+    return get_runtime_container().get_process_service("adapter_registry", _build)
 
 
 async def _get_workflow_runtime() -> Any:
-    global _workflow_runtime
-    if _workflow_runtime is None:
+    async def _build() -> Any:
         from app.db import models as orm
         from app.orchestration.workflow_runtime import WorkflowRuntimeService
 
@@ -481,13 +443,14 @@ async def _get_workflow_runtime() -> Any:
             )
             return result.writeback_readiness
 
-        _workflow_runtime = WorkflowRuntimeService(
+        return WorkflowRuntimeService(
             _get_session_factory(),
             event_service=await get_event_service(),
             readiness_resolver=resolve_event_status_update_readiness,
             decision_record_service=_get_decision_record_service(),
         )
-    return _workflow_runtime
+
+    return await get_runtime_container().aget_loop_service("workflow_runtime", _build)
 
 
 async def get_workflow_runtime() -> Any:
@@ -513,26 +476,25 @@ async def _resume_investigation(event_id: str) -> ResumeStatus:
 
 
 async def get_manual_resolution_service() -> Any:
-    global _manual_resolution
-    if _manual_resolution is None:
+    async def _build() -> Any:
         from app.services.manual_resolution_service import ManualResolutionService
 
-        _manual_resolution = ManualResolutionService(
+        return ManualResolutionService(
             _get_session_factory(),
             workflow_runtime=await _get_workflow_runtime(),
             resume_runner=_resume_investigation,
             degraded_flags=_get_degraded_flags(),
         )
-    return _manual_resolution
+
+    return await get_runtime_container().aget_loop_service("manual_resolution", _build)
 
 
 async def get_disposition_sync() -> Any:
-    global _disposition_sync
-    if _disposition_sync is None:
+    async def _build() -> Any:
         from app.core.guardrails import OutboundDispositionGuard
         from app.services.disposition_sync_service import DispositionSyncService
 
-        _disposition_sync = DispositionSyncService(
+        return DispositionSyncService(
             _get_session_factory(),
             context_store=_get_context_store(),
             adapter_registry=_get_adapter_registry(),
@@ -541,37 +503,40 @@ async def get_disposition_sync() -> Any:
             resume_investigation=_resume_investigation,
             manual_resolution=await get_manual_resolution_service(),
         )
-    return _disposition_sync
+
+    return await get_runtime_container().aget_loop_service("disposition_sync", _build)
 
 
 async def get_event_disposition_service() -> Any:
     """Return EventDispositionService for phase-2 terminal writeback activation."""
-    global _event_disposition
-    if _event_disposition is None:
+
+    async def _build() -> Any:
         from app.services.event_disposition_service import EventDispositionService
 
-        _event_disposition = EventDispositionService(
+        return EventDispositionService(
             _get_session_factory(),
             disposition_sync=await get_disposition_sync(),
             context_store=_get_context_store(),
             event_bus=_get_event_bus(),
             decision_record_service=_get_decision_record_service(),
         )
-    return _event_disposition
+
+    return await get_runtime_container().aget_loop_service("event_disposition", _build)
 
 
 async def get_disposition_source_service() -> Any:
     """Disposition source selection + readiness recheck (ISSUE-280)."""
-    global _disposition_source
-    if _disposition_source is None:
+
+    async def _build() -> Any:
         from app.services.disposition_source_service import DispositionSourceService
 
-        _disposition_source = DispositionSourceService(
+        return DispositionSourceService(
             _get_session_factory(),
             event_service=await get_event_service(),
             adapter_registry=_get_adapter_registry(),
         )
-    return _disposition_source
+
+    return await get_runtime_container().aget_loop_service("disposition_source", _build)
 
 
 def _make_planner_react_fill(
@@ -616,6 +581,7 @@ async def _build_production_investigation_graph(
     convergence_guard: Any,
 ) -> Any:
     """Wire ISSUE-048/062 LangGraph for production SuperAgent orchestration."""
+    from app.adapters.ohos_probe.adapter import probe_capability_manifest
     from app.agents.response_agent import ResponseAgent
     from app.agents.verify_agent import VerifyAgent
     from app.orchestration.checkpointer import build_checkpointer
@@ -623,8 +589,6 @@ async def _build_production_investigation_graph(
 
     stack = await _get_investigation_stack()
     settings = get_settings()
-    # P0-03: fail closed with a named ConfigurationError (not a raw KeyError)
-    # when any investigation DI is missing, so production miswiring is explicit.
     for _key in (
         "wm", "llm_client", "budget_service", "output_guard", "trace_service",
         "event_service", "session_factory", "memory", "tool_executor",
@@ -635,7 +599,6 @@ async def _build_production_investigation_graph(
     wm = stack["wm"]
     event_bus = _get_event_bus()
     memory_agent = _require_stack_dep(stack, "memory", "memory_agent")
-    from app.adapters.ohos_probe.adapter import probe_capability_manifest
 
     response_agent = ResponseAgent(
         llm_client=stack["llm_client"],
@@ -658,8 +621,6 @@ async def _build_production_investigation_graph(
         session_factory=stack["session_factory"],
         event_disposition_service=await get_event_disposition_service(),
         disposition_sync_service=await get_disposition_sync(),
-        # ISSUE-169: align with ResponseAgent and the other production agents —
-        # verification structured output must run through the same OutputGuard.
         output_guard=stack["output_guard"],
     )
     agents = {
@@ -697,9 +658,6 @@ async def _build_production_investigation_graph(
         "llm_client": stack.get("llm_client"),
         "react_enabled": settings.react_enabled,
     }
-    # ISSUE-218: fail fast on production miswiring — if a key service/agent
-    # is missing the graph would previously "succeed" through stub nodes
-    # (fake progress).  A production deployment must fail explicitly instead.
     missing_di = [
         name
         for name, dep in (
@@ -724,12 +682,11 @@ async def _build_production_investigation_graph(
 
 
 async def get_action_execution() -> Any:
-    global _action_execution
-    if _action_execution is None:
+    async def _build() -> Any:
         from app.services.action_execution_service import ActionExecutionService
 
         stack = await _get_investigation_stack()
-        _action_execution = ActionExecutionService(
+        return ActionExecutionService(
             _get_session_factory(),
             disposition_sync=await get_disposition_sync(),
             tool_executor=stack["tool_executor"],
@@ -739,17 +696,17 @@ async def get_action_execution() -> Any:
             workflow_runtime=await _get_workflow_runtime(),
             manual_resolution=await get_manual_resolution_service(),
         )
-    return _action_execution
+
+    return await get_runtime_container().aget_loop_service("action_execution", _build)
 
 
 async def get_rollback_service() -> Any:
-    global _rollback_service
-    if _rollback_service is None:
+    async def _build() -> Any:
         from app.services.rollback_service import RollbackService, build_execute_rollback_hook
 
         action_execution = await get_action_execution()
         approval_engine = await get_approval_engine()
-        _rollback_service = RollbackService(
+        rollback_service = RollbackService(
             _get_session_factory(),
             audit=_get_audit_log(),
             execute_rollback=build_execute_rollback_hook(action_execution),
@@ -759,85 +716,87 @@ async def get_rollback_service() -> Any:
             approval_engine=approval_engine,
             resume_investigation=_resume_investigation,
         )
-        approval_engine.set_rollback_approval_handler(_rollback_service.complete_approved_rollback)
-    return _rollback_service
+        approval_engine.set_rollback_approval_handler(rollback_service.complete_approved_rollback)
+        return rollback_service
+
+    return await get_runtime_container().aget_loop_service("rollback_service", _build)
 
 
 def _get_opensearch_client() -> Any:
     """Return the OpenSearchClient singleton (ISSUE-084)."""
-    global _opensearch_client
-    if _opensearch_client is None:
+
+    def _build() -> Any:
         from app.core.opensearch_client import OpenSearchClient
 
-        _opensearch_client = OpenSearchClient(get_settings())
-    return _opensearch_client
+        return OpenSearchClient(get_settings())
+
+    return get_runtime_container().get_process_service("opensearch_client", _build)
 
 
 def _get_tool_call_log_service() -> Any:
     """Return ToolCallLogService with optional OpenSearch dual-write (ISSUE-084)."""
-    global _tool_call_log
-    if _tool_call_log is None:
+
+    def _build() -> Any:
         from app.services.tool_call_log_service import ToolCallLogService
 
-        _tool_call_log = ToolCallLogService(
+        return ToolCallLogService(
             _get_session_factory(),
             opensearch=_get_opensearch_client(),
         )
-    return _tool_call_log
+
+    return get_runtime_container().get_process_service("tool_call_log", _build)
 
 
 def get_search_service() -> Any:
     """Return the SearchService singleton (ISSUE-084)."""
-    global _search_service
-    if _search_service is None:
+
+    def _build() -> Any:
         from app.services.search_service import SearchService
 
-        _search_service = SearchService(
+        return SearchService(
             _get_session_factory(),
             opensearch=_get_opensearch_client(),
         )
-    return _search_service
+
+    return get_runtime_container().get_process_service("search_service", _build)
 
 
 async def get_graph_sync_service() -> Any:
-    """Return GraphSyncService when NEO4J_ENABLED=true; None otherwise.
-
-    ISSUE-082 §实现步骤 point 3: GraphAgent 输出后异步触发 Neo4j 同步。
-    """
-    global _graph_sync_service, _neo4j_client
+    """Return GraphSyncService when NEO4J_ENABLED=true; None otherwise."""
     settings = get_settings()
     if not settings.neo4j_enabled:
         return None
-    if _graph_sync_service is None:
+
+    def _build() -> Any:
         from app.services.graph_sync_service import GraphSyncService
 
         client = _ensure_neo4j_client()
-        _graph_sync_service = GraphSyncService(
+        return GraphSyncService(
             _get_session_factory(),
             client=client,
         )
-    return _graph_sync_service
+
+    return get_runtime_container().get_process_service("graph_sync_service", _build)
 
 
 def _ensure_neo4j_client() -> Any:
     """Lazily construct the shared Neo4jClient when NEO4J_ENABLED."""
-    global _neo4j_client
     settings = get_settings()
     if not settings.neo4j_enabled:
         return None
-    if _neo4j_client is None:
+
+    def _build() -> Any:
         from app.core.neo4j_client import Neo4jClient
 
-        _neo4j_client = Neo4jClient()
-    return _neo4j_client
+        return Neo4jClient()
+
+    return get_runtime_container().get_process_service(
+        "neo4j_client", _build, track_closeable=True
+    )
 
 
 async def get_attack_path_service() -> Any:
-    """Return AttackPathService (ISSUE-083).
-
-    When NEO4J_ENABLED=false the service is constructed without a client and
-    always returns empty cross_event_paths.
-    """
+    """Return AttackPathService (ISSUE-083)."""
     from app.services.attack_path_service import AttackPathService
 
     settings = get_settings()
@@ -850,11 +809,14 @@ async def get_attack_path_service() -> Any:
 
 async def shutdown_neo4j_client() -> None:
     """Close the lazy Neo4j driver on application shutdown (ISSUE-082)."""
-    global _neo4j_client, _graph_sync_service
-    if _neo4j_client is not None:
-        await _neo4j_client.aclose()
-        _neo4j_client = None
-        _graph_sync_service = None
+    container = get_runtime_container()
+    process = container.process_scope
+    client = process._services.pop("neo4j_client", None)
+    process._services.pop("graph_sync_service", None)
+    if client is not None:
+        if client in process._closeables:
+            process._closeables.remove(client)
+        await client.aclose()
 
 
 DispositionSyncDep = Annotated[Any, Depends(get_disposition_sync)]
@@ -865,17 +827,17 @@ RollbackServiceDep = Annotated[Any, Depends(get_rollback_service)]
 
 def get_execution_job_query_service() -> ExecutionJobQueryService:
     """Return the authoritative execution job read service (ISSUE-271)."""
-    global _execution_job_query
-    if _execution_job_query is None:
-        from app.core.config import get_settings
+
+    def _build() -> ExecutionJobQueryService:
         from app.services.execution_job_query_service import ExecutionJobQueryService
 
         settings = get_settings()
-        _execution_job_query = ExecutionJobQueryService(
+        return ExecutionJobQueryService(
             _get_session_factory(),
             fixture_enabled=settings.execution_job_fixture_enabled,
         )
-    return _execution_job_query
+
+    return get_runtime_container().get_process_service("execution_job_query", _build)
 
 
 ExecutionJobQueryDep = Annotated[
@@ -908,16 +870,25 @@ async def _build_investigation_agents() -> dict[str, Any]:
     from app.core.guardrails import OutputGuard, WorkingMemoryGuardViolationWriter
     from app.core.llm.factory import get_llm_client
     from app.orchestration.convergence_guard import ConvergenceGuard
+    from app.playbook.resources import get_loaded_playbook_resources, probe_playbook_resources
+    from app.rag.resources import get_loaded_retrieval_resources
     from app.services.agent_publication_service import AgentPublicationService
     from app.services.agent_trace_service import AgentTraceService
     from app.services.budget_service import BudgetService
     from app.services.case_kb_service import CaseKBService
     from app.services.false_positive_matcher import FalsePositiveMatcher
+    from app.services.knowledge_release_service import KnowledgeReleaseService
     from app.services.knowledge_store import KnowledgeStore
     from app.services.memory_governance import MemoryGovernance
+    from app.services.output_quality_evaluator import build_output_quality_evaluator
     from app.services.profile_service import ProfileService
+    from app.services.safe_tool_projection import SafeToolProjectionService
     from app.services.storyline_service import StorylineService
     from app.tools.executor import NullAuditService, get_tool_executor
+    from app.tools.tool_call_runtime import (
+        ReactToolExecutorFactory,
+        build_evidence_query_executor,
+    )
 
     settings = get_settings()
     event_service = await get_event_service()
@@ -944,37 +915,19 @@ async def _build_investigation_agents() -> dict[str, Any]:
         decision_record_service=_get_decision_record_service(),
         degraded_flag_service=_get_degraded_flags(),
     )
-    # ISSUE-168: construct ONE ConvergenceGuard for the whole investigation
-    # stack and share it across the SuperAgent graph, the LLM client and the
-    # ToolExecutor so MAX_* / stop conditions apply to tool and LLM traffic
-    # uniformly (production DI must not leave NoopConvergenceGuard in place).
     convergence_guard = ConvergenceGuard(
         working_memory=wm.for_writer("ConvergenceGuard"),
     )
     llm_client = get_llm_client(
         settings=settings,
         budget_service=budget_service,
-        # ConvergenceGuardHook declares a sync record_step while ConvergenceGuard
-        # is async — BaseLLMClient._check_convergence dispatches via
-        # _is_async_callable, so the mismatch is runtime-compatible.
         convergence_guard=convergence_guard,  # type: ignore[arg-type]
     )
     tool_executor = get_tool_executor()
     tool_executor.budget_service = budget_service
-    # Same instance on the executor singleton (replacing the default
-    # NoopConvergenceGuard), mirroring the budget_service swap above.
-    # ConvergenceGuard.should_stop returns StopDecision (bool-like via
-    # __bool__) while ConvergenceGuardPort declares bool — structurally
-    # compatible at runtime, so silence the static mismatch here.
     tool_executor.convergence_guard = convergence_guard  # type: ignore[assignment]
     if isinstance(tool_executor.audit_service, NullAuditService):
         tool_executor.audit_service = _get_tool_call_log_service()
-
-    from app.services.safe_tool_projection import SafeToolProjectionService
-    from app.tools.tool_call_runtime import (
-        ReactToolExecutorFactory,
-        build_evidence_query_executor,
-    )
 
     evidence_tool_executor = build_evidence_query_executor(
         tool_executor,
@@ -987,7 +940,6 @@ async def _build_investigation_agents() -> dict[str, Any]:
         projection_service=SafeToolProjectionService(tool_executor.registry),
     )
 
-    # ISSUE-078: wire FalsePositiveMatcher for vector-based FP pre-filter.
     embed_service = get_embedding_client(settings=settings)
     knowledge_store = KnowledgeStore(session_factory, embed_service)
     case_kb_service = CaseKBService(knowledge_store, session_factory)
@@ -1014,8 +966,6 @@ async def _build_investigation_agents() -> dict[str, Any]:
         early_enqueue_enabled=settings.memory_enqueue_after_analysis,
     )
 
-    # ISSUE-075: every stage Agent must receive EventBus so BaseAgent.execute
-    # emits schema-valid agent_progress / agent_completed / agent_failed.
     event_bus = _get_event_bus()
 
     triage = TriageAgent(
@@ -1040,9 +990,6 @@ async def _build_investigation_agents() -> dict[str, Any]:
         event_service=event_service,
         session_factory=session_factory,
     )
-    from app.playbook.resources import get_loaded_playbook_resources, probe_playbook_resources
-    from app.rag.resources import get_loaded_retrieval_resources
-    from app.services.knowledge_release_service import KnowledgeReleaseService
 
     retrieval_resources = get_loaded_retrieval_resources(
         settings=settings,
@@ -1119,8 +1066,6 @@ async def _build_investigation_agents() -> dict[str, Any]:
         working_memory=wm.for_writer("StorylineService"),
         event_service=event_service,
     )
-    from app.services.output_quality_evaluator import build_output_quality_evaluator
-
     output_quality_evaluator = build_output_quality_evaluator(
         working_memory=wm,
         llm_client=llm_client,
@@ -1163,21 +1108,20 @@ async def _build_investigation_agents() -> dict[str, Any]:
 
 async def _get_investigation_stack() -> dict[str, Any]:
     """Return shared agent wiring for pipeline and SuperAgent."""
-    global _investigation_stack
-    if _investigation_stack is None:
-        _investigation_stack = await _build_investigation_agents()
-    return _investigation_stack
+    return await get_runtime_container().aget_loop_service(
+        "investigation_stack", _build_investigation_agents
+    )
 
 
 async def get_pipeline() -> Any:
     """Return AnalysisOnlyPipeline (lazy import)."""
-    global _pipeline
-    if _pipeline is None:
+
+    async def _build() -> Any:
         from app.services.analysis_only_pipeline import AnalysisOnlyPipeline
 
         stack = await _get_investigation_stack()
         memory_agent = _require_stack_dep(stack, "memory", "memory_agent")
-        _pipeline = AnalysisOnlyPipeline(
+        return AnalysisOnlyPipeline(
             event_service=stack["event_service"],
             state_machine=stack["state_machine"],
             triage_agent=stack["triage"],
@@ -1195,31 +1139,29 @@ async def get_pipeline() -> Any:
             agent_task_service=_get_agent_task_service(),
             agent_artifact_service=_get_agent_artifact_service(),
             content_projection_service=_get_content_projection_service(),
-            # ISSUE-168: the pipeline runs the same LLM client / ToolExecutor
-            # as the investigation stack, so it must own the shared guard's
-            # lifecycle (reset after each run) instead of leaving counters
-            # behind for re-investigations of the same event.
             convergence_guard=stack["convergence_guard"],
             output_quality_evaluator=stack["output_quality_evaluator"],
             knowledge_store=stack.get("knowledge_store"),
         )
-    return _pipeline
+
+    return await get_runtime_container().aget_loop_service("pipeline", _build)
 
 
 def get_event_lease() -> Any:
-    """Return the shared EventLease singleton (ISSUE-054)."""
-    global _event_lease
-    if _event_lease is None:
+    """Return the EventLease bound to the current event loop (ISSUE-054)."""
+
+    def _build() -> Any:
         from app.orchestration.lease import EventLease
 
-        _event_lease = EventLease(_get_redis())
-    return _event_lease
+        return EventLease(_get_redis())
+
+    return get_runtime_container().get_loop_service("event_lease", _build)
 
 
 async def get_super_agent() -> Any:
     """Return SuperAgent for graph-mode orchestration (ISSUE-054)."""
-    global _super_agent
-    if _super_agent is None:
+
+    async def _build() -> Any:
         from app.agents.planner_agent import PlannerAgent
         from app.agents.super_agent import SuperAgent
 
@@ -1237,16 +1179,13 @@ async def get_super_agent() -> Any:
             event_bus=_get_event_bus(),
             react_fill=_make_planner_react_fill(stack),
         )
-        # ISSUE-168: reuse the single guard wired during stack assembly so the
-        # LLM client / ToolExecutor / investigation graph all share one counter
-        # set instead of a second, disconnected instance.
         convergence_guard = stack["convergence_guard"]
         investigation_graph = await _build_production_investigation_graph(
             planner_agent=planner,
             convergence_guard=convergence_guard,
         )
 
-        _super_agent = SuperAgent(
+        return SuperAgent(
             triage_agent=stack["triage"],
             evidence_agent=stack["evidence"],
             planner_agent=planner,
@@ -1271,113 +1210,24 @@ async def get_super_agent() -> Any:
             output_quality_evaluator=stack["output_quality_evaluator"],
             degraded_flags=_get_degraded_flags(),
         )
-    return _super_agent
+
+    return await get_runtime_container().aget_loop_service("super_agent", _build)
 
 
 def reset_investigation_stack_cache() -> None:
     """Drop cached investigation wiring without tearing down infrastructure."""
-    global _pipeline, _super_agent, _investigation_stack
-    _pipeline = None
-    _super_agent = None
-    _investigation_stack = None
+    get_runtime_container().invalidate_loop_services(
+        "pipeline", "super_agent", "investigation_stack"
+    )
 
 
 def reset_loop_bound_redis_resources() -> None:
-    """Drop Redis and redis-backed singletons after Celery ``asyncio.run`` (ISSUE-252).
-
-    Strategy B: redis.asyncio clients are loop-bound. Each worker task must discard
-    the process-cached Redis client (and anything holding it) so the next
-    ``asyncio.run`` binds fresh clients. SessionProvider is intentionally kept —
-    worker NullPool engines are already loop-safe across consecutive runs.
-    """
-    import asyncio
-
-    global _redis_client, _context_store, _degraded_flags
-    global _event_service, _state_machine, _event_bus, _pipeline, _approval_engine
-    global _super_agent, _event_lease, _investigation_stack, _investigation_intent_service
-    global _behavior_observation_service
-    global _disposition_sync, _action_execution, _manual_resolution, _rollback_service
-    global _adapter_registry, _workflow_runtime, _event_disposition, _disposition_source
-    global _impact_assessment_service
-    global _tool_call_grant_service, _agent_task_service
-    global _memory_governance, _knowledge_query_service, _detection_governance
-    global _detection_promotion, _detection_rule_runtime
-    global _detection_context_projector, _detection_context_service
-    global _decision_record_service, _execution_job_query
-
-    client = _redis_client
-    _redis_client = None
-    _context_store = None
-    _degraded_flags = None
-    _decision_record_service = None
-    _execution_job_query = None
-    _event_service = None
-    _state_machine = None
-    _event_bus = None
-    _pipeline = None
-    _super_agent = None
-    _event_lease = None
-    _investigation_stack = None
-    _investigation_intent_service = None
-    _behavior_observation_service = None
-    _approval_engine = None
-    _impact_assessment_service = None
-    _disposition_sync = None
-    _action_execution = None
-    _manual_resolution = None
-    _rollback_service = None
-    _adapter_registry = None
-    _workflow_runtime = None
-    _event_disposition = None
-    _disposition_source = None
-    _tool_call_grant_service = None
-    _agent_task_service = None
-    _memory_governance = None
-    _knowledge_query_service = None
-    _detection_governance = None
-    _detection_promotion = None
-    _detection_rule_runtime = None
-    _detection_context_projector = None
-    _detection_context_service = None
-
-    if client is None:
-        return
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        # No running loop (Celery Strategy B after asyncio.run) — close cleanly.
-        try:
-            asyncio.run(client.aclose())
-        except Exception:
-            logger.debug("Redis aclose after Celery task failed", exc_info=True)
-        return
-    # Called from inside a running loop (tests / reset_deps): drop references only.
-    # Closing via asyncio.run would nest loops; RedisClient rebind handles reuse.
+    """Drop loop-bound scopes and close tracked Redis clients via RuntimeContainer."""
+    get_runtime_container().reset_loop_resources()
 
 
 def reset_deps() -> None:
     """Reset all lazy singletons (for tests)."""
-    global _redis_client, _context_store, _degraded_flags
-    global _audit_log, _event_service, _state_machine, _event_bus, _pipeline, _approval_engine
-    global _super_agent, _event_lease, _investigation_stack, _investigation_intent_service
-    global _behavior_observation_service
-    global _disposition_sync, _action_execution, _manual_resolution, _rollback_service
-    global _adapter_registry, _workflow_runtime, _event_disposition, _disposition_source
-    global _impact_assessment_service
-    global _opensearch_client, _search_service, _tool_call_log
-    global _graph_sync_service, _neo4j_client
-    global \
-        _memory_governance, \
-        _knowledge_query_service, \
-        _detection_governance, \
-        _detection_promotion, \
-        _detection_context_projector, \
-        _detection_context_service, \
-        _decision_record_service, \
-        _tool_call_grant_service, \
-        _agent_task_service, \
-        _agent_artifact_service, \
-        _content_projection_service
     reset_session_provider()
     from app.core.embedding.factory import reset_embedding_client
     from app.playbook.resources import reset_playbook_resources_cache
@@ -1388,15 +1238,4 @@ def reset_deps() -> None:
     reset_loaded_retrieval_resources()
     reset_playbook_resources_cache()
     reset_evidence_projection_default()
-    reset_loop_bound_redis_resources()
-    _audit_log = None
-    _manual_resolution = None
-    _opensearch_client = None
-    _search_service = None
-    _tool_call_log = None
-    _graph_sync_service = None
-    _neo4j_client = None
-    _decision_record_service = None
-    _execution_job_query = None
-    _agent_artifact_service = None
-    _content_projection_service = None
+    get_runtime_container().reset_all()

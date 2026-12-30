@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from app.adapters.contracts import AdapterPortRegistry, get_adapter_port_registry
 from app.adapters.disposition.base import BaseDispositionAdapter
 from app.adapters.ohos_probe import (
     OhosProbeDispositionAdapter,
     OhosProbeSourceAdapter,
     get_probe_server,
 )
+from app.adapters.ohos_probe.ports import register_ohos_probe_ports
 from app.adapters.registry import DispositionAdapterRegistry
 from app.adapters.source.base import BaseSourceAdapter
 from app.core.config import Settings
@@ -79,6 +81,16 @@ async def observe_disposition_verification(
     return None
 
 
+def ensure_default_ports_registered(
+    registry: AdapterPortRegistry | None = None,
+) -> AdapterPortRegistry:
+    """Idempotently register default OHOS adapter ports on *registry*."""
+    target = registry if registry is not None else get_adapter_port_registry()
+    if target._endpoint_disposition is None:
+        register_ohos_probe_ports(target)
+    return target
+
+
 def build_disposition_adapter_registry(settings: Settings) -> DispositionAdapterRegistry:
     """Register the OpenHarmony probe DispositionAdapter."""
     kind = disposition_kind(settings)
@@ -91,13 +103,18 @@ def build_disposition_adapter_registry(settings: Settings) -> DispositionAdapter
                 "supported": sorted(SUPPORTED_DISPOSITION_KINDS),
             },
         )
+    port_registry = ensure_default_ports_registered()
     registry = DispositionAdapterRegistry()
     if kind == KIND_HTTP:
         http_adapter = _build_http_disposition(settings)
         registry.register(HTTP_PROVIDER, http_adapter)
+        for product in http_adapter.supported_source_products:
+            port_registry.register_close_strategy(product, http_adapter.close_strategy())
         return registry
     probe_adapter = OhosProbeDispositionAdapter(server=get_probe_server())
     registry.register(OHOS_PROBE_PROVIDER, probe_adapter)
+    for product in probe_adapter.supported_source_products:
+        port_registry.register_close_strategy(product, probe_adapter.close_strategy())
     return registry
 
 
@@ -110,6 +127,7 @@ def build_source_adapter(settings: Settings) -> BaseSourceAdapter:
             error_code="configuration_error",
             details={"source_mode": settings.source_mode},
         )
+    ensure_default_ports_registered()
     return OhosProbeSourceAdapter(server=get_probe_server())
 
 
@@ -198,6 +216,7 @@ __all__ = [
     "disposition_adapter_component",
     "disposition_kind",
     "disposition_provider_name",
+    "ensure_default_ports_registered",
     "observe_disposition_verification",
     "source_adapter_component",
     "source_mode_is_supported",

@@ -24,7 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.ohos_probe.translator import normalized_boot_id
+from app.adapters.contracts import get_parameter_view_port, get_telemetry_evidence_port
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db.models import (
     ProbeTelemetryBackfill,
@@ -35,7 +35,6 @@ from app.db.models import (
     SourceObject,
 )
 from app.models.enums import EventType, Severity
-from app.services import parameter_view
 
 BUCKET_SECONDS = 600
 BACKFILL_TASK_KEY = "source_board_backfill"
@@ -75,7 +74,7 @@ def _is_parameter_row(normalized: dict[str, Any]) -> bool:
     agg = _text(normalized.get("agg_key")) or ""
     action = _text(normalized.get("action")) or ""
     return (
-        name == parameter_view.PARAMETER
+        name == get_parameter_view_port().parameter_event_name
         or agg.startswith("A5:PARAM:")
         or action == "parameter_change"
     )
@@ -89,7 +88,7 @@ def _clock_segment(normalized: dict[str, Any], raw_payload: dict[str, Any]) -> s
         or attrs.get("boot_id")
         or raw_payload.get("bootId")
     )
-    boot = normalized_boot_id(boot_raw) or (_text(boot_raw) if isinstance(boot_raw, str) else "")
+    boot = get_telemetry_evidence_port().normalized_boot_id(boot_raw) or (_text(boot_raw) if isinstance(boot_raw, str) else "")
     if boot and len(boot) > 64:
         boot = boot[:64]
     event_clock = raw_payload.get("eventClock")
@@ -191,7 +190,7 @@ def stamp_source_board(row: SourceObject) -> None:
         process = None
         pid = None
         uid = None
-        title = parameter_view.TITLE
+        title = get_parameter_view_port().redacted_title
     else:
         bundle = _text(normalized.get("bundle_name"))
         process = _text(normalized.get("process_name"))
@@ -210,7 +209,7 @@ def stamp_source_board(row: SourceObject) -> None:
         if isinstance(windows, list) and 2 <= len(windows) <= 12:
             window_valid = True
     bucket_ms = int(seen.timestamp() * 1000)
-    if name == parameter_view.PARAMETER:
+    if name == get_parameter_view_port().parameter_event_name:
         batch = _text(normalized.get("parameter_batch_start_ms"))
         if batch and _BATCH.fullmatch(batch):
             batch_ms = int(batch)
@@ -219,7 +218,7 @@ def stamp_source_board(row: SourceObject) -> None:
     probe_key = _text(normalized.get("agg_key"))
     if parameter and probe_key and not _PARAM_DIGEST.fullmatch(probe_key):
         probe_key = None
-    if name == parameter_view.PARAMETER:
+    if name == get_parameter_view_port().parameter_event_name:
         probe_key = "/".join(
             [
                 probe_key or row.source_object_id,

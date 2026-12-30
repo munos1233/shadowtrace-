@@ -16,71 +16,74 @@ from types import SimpleNamespace
 from sqlalchemy import func, select
 from typing import Any
 
-from app.adapters.ohos_probe.command import (
-    ALLOWED_PROBE_OPERATIONS,
-    HOST_ISOLATION_OPERATIONS,
-    ENDPOINT_RESPONSE_OPERATIONS,
-    CATEGORY_ALLOWED_OPERATIONS,
-    validate_and_normalize_operation,
-    IOC_UPDATE_OPERATION,
-    ProbeCommandValidationError,
+from app.adapters.contracts import (
+    EndpointCommandValidationError,
+    get_endpoint_disposition_port,
+    get_operation_catalog_port,
+    get_parameter_view_port,
+    get_telemetry_evidence_port,
 )
-from app.adapters.ohos_probe.execution_evidence import projection_denial
-from app.adapters.ohos_probe.operation_catalog import (
-    APPROVAL_RESTORE,
-    AUTO_ROLLBACK,
-    IRREVERSIBLE,
-    READONLY,
-    REVERSIBILITY,
-    mapping,
-    operation_catalog,
-    target_capability_denial,
-)
-from app.services import parameter_view
 
 logger = logging.getLogger(__name__)
 
-# 需要事件实体强证据的操作（目标来自事件归因）；其余为设备级配置/只读。
-_ENTITY_OPERATIONS = frozenset(
-    {
-        "KILL_NATIVE_PROCESS",
-        "QUARANTINE_FILE",
-        "RESTORE_QUARANTINED_FILE",
-        "COLLECT_EVIDENCE",
-        "ADD_APP_RUNNING_CONTROL_RULE",
-        "DELETE_APP_RUNNING_CONTROL_RULE",
-    }
-) | HOST_ISOLATION_OPERATIONS
+
+def _catalog() -> Any:
+    return get_operation_catalog_port()
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return _catalog().mapping(value)
+
+
+def _entity_operations() -> frozenset[str]:
+    return frozenset(
+        {
+            "KILL_NATIVE_PROCESS",
+            "QUARANTINE_FILE",
+            "RESTORE_QUARANTINED_FILE",
+            "COLLECT_EVIDENCE",
+            "ADD_APP_RUNNING_CONTROL_RULE",
+            "DELETE_APP_RUNNING_CONTROL_RULE",
+        }
+    ) | _catalog().host_isolation_operations()
+
 
 _APP_CONTROL_OPERATIONS = frozenset(
     {"ADD_APP_RUNNING_CONTROL_RULE", "DELETE_APP_RUNNING_CONTROL_RULE"}
 )
 
-_EXPECTED_OUTCOME = {
-    "KILL_NATIVE_PROCESS": "终止目标 native 进程（不可逆）",
-    "QUARANTINE_FILE": "仅隔离 inbox 中的暂存副本，原文件不受影响",
-    "RESTORE_QUARANTINED_FILE": "从 inbox 暂存恢复目标文件",
-    "COLLECT_EVIDENCE": "采集目标证据并暂存待下载",
-    "ISOLATE_HOST": "下发主机网络隔离规则",
-    "RELEASE_HOST_ISOLATION": "解除主机网络隔离规则",
-    "GET_HOST_ISOLATION": "只读回读当前隔离状态",
-    "ADD_APP_RUNNING_CONTROL_RULE": "新增用户级 App 运行控制规则",
-    "DELETE_APP_RUNNING_CONTROL_RULE": "删除用户级 App 运行控制规则",
-    "ADD_APP_INSTALL_CONTROL_RULE": "新增 App 安装控制规则",
-    "DELETE_APP_INSTALL_CONTROL_RULE": "删除 App 安装控制规则",
-    "REVOKE_PERMISSION": "撤销目标应用权限",
-    "SET_MUTE_POLICY": "设置隐私静默策略",
-    "SET_DISABLE_POLICY": "设置隐私禁用策略",
-    "UPDATE_WATCH_DIRS": "更新文件监听目录",
-    IOC_UPDATE_OPERATION: "更新端侧 IOC 规则集",
-}
 
-_RECOVERY_PLAN = {
-    READONLY: "只读操作，不改变设备状态，无需恢复。",
-    AUTO_ROLLBACK: "支持自动回滚；批准解除后自动恢复原状态。",
-    APPROVAL_RESTORE: "需另行审批解除/恢复，不会自动还原原状态。",
-    IRREVERSIBLE: "不可逆；执行后无法恢复原状态，如需还原须人工重建。",
-}
+def _expected_outcome(operation_code: str) -> str:
+    outcomes = {
+        "KILL_NATIVE_PROCESS": "终止目标 native 进程（不可逆）",
+        "QUARANTINE_FILE": "仅隔离 inbox 中的暂存副本，原文件不受影响",
+        "RESTORE_QUARANTINED_FILE": "从 inbox 暂存恢复目标文件",
+        "COLLECT_EVIDENCE": "采集目标证据并暂存待下载",
+        "ISOLATE_HOST": "下发主机网络隔离规则",
+        "RELEASE_HOST_ISOLATION": "解除主机网络隔离规则",
+        "GET_HOST_ISOLATION": "只读回读当前隔离状态",
+        "ADD_APP_RUNNING_CONTROL_RULE": "新增用户级 App 运行控制规则",
+        "DELETE_APP_RUNNING_CONTROL_RULE": "删除用户级 App 运行控制规则",
+        "ADD_APP_INSTALL_CONTROL_RULE": "新增 App 安装控制规则",
+        "DELETE_APP_INSTALL_CONTROL_RULE": "删除 App 安装控制规则",
+        "REVOKE_PERMISSION": "撤销目标应用权限",
+        "SET_MUTE_POLICY": "设置隐私静默策略",
+        "SET_DISABLE_POLICY": "设置隐私禁用策略",
+        "UPDATE_WATCH_DIRS": "更新文件监听目录",
+        _catalog().ioc_update_operation(): "更新端侧 IOC 规则集",
+    }
+    return outcomes.get(operation_code, operation_code)
+
+
+def _recovery_plan(reversibility: str) -> str:
+    labels = _catalog().reversibility_labels()
+    plans = {
+        labels["READONLY"]: "只读操作，不改变设备状态，无需恢复。",
+        labels["AUTO_ROLLBACK"]: "支持自动回滚；批准解除后自动恢复原状态。",
+        labels["APPROVAL_RESTORE"]: "需另行审批解除/恢复，不会自动还原原状态。",
+        labels["IRREVERSIBLE"]: "不可逆；执行后无法恢复原状态，如需还原须人工重建。",
+    }
+    return plans[reversibility]
 
 
 class DraftRejectedError(Exception):
@@ -112,16 +115,16 @@ def classify_draft_rejection(
                           "RESTORE_QUARANTINED_FILE"}:
         # 这些对象依靠设备、清单或制品绑定，不依赖活动进程。
         return None
-    if operation_code in _ENTITY_OPERATIONS:
+    if operation_code in _entity_operations():
         if operation_code in _APP_CONTROL_OPERATIONS | {"KILL_NATIVE_PROCESS"} and (
             evidence.get("independent_process") is not True
         ):
             return "no_evidence"
         if operation_code == "KILL_NATIVE_PROCESS":
-            if not mapping(evidence.get("process")):
+            if not _mapping(evidence.get("process")):
                 return "no_evidence"
         elif operation_code in _APP_CONTROL_OPERATIONS:
-            if evidence.get("complete") is not True or not mapping(evidence.get("application")):
+            if evidence.get("complete") is not True or not _mapping(evidence.get("application")):
                 return "no_evidence"
         elif evidence.get("attribution") not in ("direct_process", "direct_file"):
             return "no_evidence"
@@ -130,8 +133,8 @@ def classify_draft_rejection(
     # 证据过期：来自上一启动实例（boot 不一致）的归因不得用于当前设备。
     if device_boot_id:
         boots = {evidence.get("boot_id")}
-        boots.add(mapping(evidence.get("process")).get("bootId"))
-        boots.add(mapping(evidence.get("application")).get("boot_id"))
+        boots.add(_mapping(evidence.get("process")).get("bootId"))
+        boots.add(_mapping(evidence.get("application")).get("boot_id"))
         for boot in boots:
             if isinstance(boot, str) and boot and boot != device_boot_id:
                 return "evidence_expired"
@@ -149,8 +152,10 @@ def build_draft_preview(
     validity_seconds: int,
 ) -> dict[str, Any]:
     """投影草案预览：目标/影响用户/有效期/当前读回/预期结果/不可逆性/恢复计划。"""
-    reversibility = REVERSIBILITY.get(operation_code, APPROVAL_RESTORE)
-    live = mapping(mapping(getattr(device, "disposition_json", None)).get("live"))
+    catalog_port = _catalog()
+    labels = catalog_port.reversibility_labels()
+    reversibility = catalog_port.reversibility_map().get(operation_code, labels["APPROVAL_RESTORE"])
+    live = _mapping(_mapping(getattr(device, "disposition_json", None)).get("live"))
     if operation_code in _APP_CONTROL_OPERATIONS:
         impact_users = [parameters["userId"]] if "userId" in parameters else catalog.get("app_users") or []
         readback: dict[str, Any] = {
@@ -165,9 +170,9 @@ def build_draft_preview(
             for key in ("cameraDisabled", "microphoneDisabled")
             if type(live.get(key)) is bool
         }
-    elif operation_code in HOST_ISOLATION_OPERATIONS:
+    elif operation_code in catalog_port.host_isolation_operations():
         impact_users = []
-        readback = {"network_state": mapping(catalog.get("network")).get("state")}
+        readback = {"network_state": _mapping(catalog.get("network")).get("state")}
     else:
         impact_users = []
         readback = {}
@@ -178,9 +183,9 @@ def build_draft_preview(
         "impact_users": impact_users,
         "validity_seconds": validity_seconds,
         "current_readback": readback,
-        "expected_outcome": _EXPECTED_OUTCOME.get(operation_code, operation_code),
+        "expected_outcome": _expected_outcome(operation_code),
         "reversibility": reversibility,
-        "recovery_plan": _RECOVERY_PLAN[reversibility],
+        "recovery_plan": _recovery_plan(reversibility),
     }
 
 
@@ -194,7 +199,7 @@ def _validate_target(op, target_type, target, params, device_id, evidence):
     if (target_type not in allowed_entity_target_types(op) or not target.strip()
             or target != target.strip() or "\ufffd" in target or "\ufffd" in str(params)):
         raise DraftValidationError("invalid_target")
-    if op in HOST_ISOLATION_OPERATIONS or op == "COLLECT_EVIDENCE":
+    if op in _catalog().host_isolation_operations() or op == "COLLECT_EVIDENCE":
         if target != device_id:
             raise DraftValidationError("device_mismatch")
     if op in {"QUARANTINE_FILE", "RESTORE_QUARANTINED_FILE"} and target != params.get("path"):
@@ -221,15 +226,24 @@ def _validate_target(op, target_type, target, params, device_id, evidence):
 
 def manual_operation_hint(op, event, device):
     """仅从授权事件投影明确字段，提交时仍重新读取并验证。"""
-    from app.adapters.ohos_probe.command import KILL_GENERATION_FIELDS
-    normalized = mapping(mapping(parameter_view.safe_snapshot(event.raw_alert_snapshot)).get("normalized"))
-    evidence = mapping(normalized.get("probe_policy_evidence"))
+    catalog_port = _catalog()
+    evidence_port = get_telemetry_evidence_port()
+    kill_fields = catalog_port.kill_generation_fields()
+    normalized = _mapping(
+        _mapping(get_parameter_view_port().safe_snapshot(event.raw_alert_snapshot)).get("normalized")
+    )
+    evidence = _mapping(normalized.get("probe_policy_evidence"))
     if event.closed_at is not None:
         return "event_closed", {}
-    if op in _APP_CONTROL_OPERATIONS | {"KILL_NATIVE_PROCESS"} and projection_denial(normalized):
+    if op in _APP_CONTROL_OPERATIONS | {"KILL_NATIVE_PROCESS"} and evidence_port.projection_denial(
+        normalized
+    ):
         return "no_evidence", {}
-    if op not in HOST_ISOLATION_OPERATIONS | ENDPOINT_RESPONSE_OPERATIONS and (
-        op not in CATEGORY_ALLOWED_OPERATIONS.get(event.event_type, ())
+    if (
+        op
+        not in catalog_port.host_isolation_operations()
+        | catalog_port.endpoint_response_operations()
+        and op not in catalog_port.category_allowed_operations().get(event.event_type, ())
     ):
         return "no_capability", {}
     denial = classify_draft_rejection(may_respond=True, capability_reason=None, operation_code=op,
@@ -237,20 +251,20 @@ def manual_operation_hint(op, event, device):
     if denial:
         return denial, {}
     if op == "KILL_NATIVE_PROCESS":
-        process = mapping(evidence.get("process"))
-        if (process.get("uid") != 2000 or not KILL_GENERATION_FIELDS <= process.keys()
+        process = _mapping(evidence.get("process"))
+        if (process.get("uid") != 2000 or not kill_fields <= process.keys()
                 or process.get("processObserverId") != device.process_observer_id
                 or any(evidence.get(k) is not True for k in (
                     "kernel_saw_exec", "proc_snapshot_matched", "exe_identity_matched"))):
             return "no_evidence", {}
-        return None, {k:process[k] for k in KILL_GENERATION_FIELDS}
+        return None, {k: process[k] for k in kill_fields}
     if op in _APP_CONTROL_OPERATIONS:
         app = evidence["application"]
         hint = {"userId": app.get("user_id"), "bundleName": app.get("bundle_name"),
                 "appId": app.get("app_id"), "tokenId": app.get("token_id")}
         if not app.get("boot_id") or app["boot_id"] != device.boot_id:
             return "no_evidence", {}
-        if target_capability_denial(operation_catalog(device), op, hint):
+        if catalog_port.target_capability_denial(catalog_port.operation_catalog(device), op, hint):
             return "no_evidence", {}
         return None, hint
     return None, {}
@@ -286,8 +300,12 @@ class ActionDraftService:
             derive_stable_action_id,
         )
         from app.core.probe_access import event_is_in_scope
-        from app.adapters.ohos_probe.adapter import _command_body
-        from app.adapters.ohos_probe.dispatch_policy import probe_dispatch_rejection
+        catalog_port = _catalog()
+        disposition_port = get_endpoint_disposition_port()
+        evidence_port = get_telemetry_evidence_port()
+        _command_body = catalog_port.command_body
+        probe_dispatch_rejection = disposition_port.dispatch_rejection
+        ioc_update_operation = catalog_port.ioc_update_operation()
         from app.core.config import get_settings
         from app.db import models as orm
         from app.models.disposition import SourceObjectLocator
@@ -300,12 +318,10 @@ class ActionDraftService:
             WritebackReadiness,
         )
 
-        if operation_code not in ALLOWED_PROBE_OPERATIONS | {IOC_UPDATE_OPERATION}:
+        if operation_code not in catalog_port.allowed_operations() | {ioc_update_operation}:
             raise DraftValidationError("operation_not_allowed")
 
-        from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
-
-        device = get_ohos_probe_session_manager().get_session(device_id)
+        device = disposition_port.get_session_manager().get_session(device_id)
         if device is None:
             raise DraftRejectedError("no_capability")
 
@@ -314,7 +330,7 @@ class ActionDraftService:
             and access_policy.can(principal, "respond", device_id)
             and principal.has_any_role(["analyst", "approver", "disposition_operator", "admin"])
         )
-        catalog = operation_catalog(device)
+        catalog = catalog_port.operation_catalog(device)
         capability_reason = catalog["operations"].get(operation_code, "probe_capability_unreported")
 
         # 权限/能力先行拒绝，避免无谓库访问（与 classify 顺序一致）。
@@ -331,7 +347,7 @@ class ActionDraftService:
             event = await session.get(orm.SecurityEvent, event_id, with_for_update=True)
             if event is None or event.closed_at is not None:
                 raise DraftRejectedError("no_evidence")
-            ref = mapping(event.creation_source_ref)
+            ref = _mapping(event.creation_source_ref)
             if not event_is_in_scope(ref, access_policy, frozenset({device_id})):
                 raise DraftRejectedError("no_permission")
             source_id = event.current_primary_source_record_id
@@ -339,36 +355,42 @@ class ActionDraftService:
             keys = ("source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id")
             if source is None or any(getattr(source, k) != ref.get(k) for k in keys):
                 raise DraftRejectedError("no_evidence")
-            from app.adapters.ohos_probe.exec_revision import current_frame, withdrawn
-
             if (source.normalized or {}).get("source_event_name") == "PROC_EXEC" and (
-                projection_denial(source.normalized)
-                or withdrawn(current_frame(source.normalized) or source.raw_payload)
+                evidence_port.projection_denial(source.normalized)
+                or evidence_port.withdrawn(
+                    evidence_port.current_frame(source.normalized) or source.raw_payload
+                )
             ):
                 raise DraftRejectedError("no_evidence")
             locator = SourceObjectLocator.model_validate({k: ref.get(k) for k in (*keys, "source_object_type")})
             revision = int(await session.scalar(select(func.max(orm.Action.plan_revision)).where(
                 orm.Action.event_id == event_id)) or 1)
-            normalized = mapping(mapping(parameter_view.safe_snapshot(event.raw_alert_snapshot)).get("normalized"))
-            evidence = mapping(normalized.get("probe_policy_evidence"))
+            normalized = _mapping(
+                _mapping(get_parameter_view_port().safe_snapshot(event.raw_alert_snapshot)).get(
+                    "normalized"
+                )
+            )
+            evidence = _mapping(normalized.get("probe_policy_evidence"))
             rejection, _ = manual_operation_hint(operation_code, event, device)
             if rejection:
                 raise DraftRejectedError(rejection)
             _validate_target(operation_code, target_type, target, parameters, device_id, evidence)
             canonical = f"{target_type}:{target}"
-            if operation_code == IOC_UPDATE_OPERATION and (parameters or target_type not in {"ip", "domain", "file"}):
+            if operation_code == ioc_update_operation and (parameters or target_type not in {"ip", "domain", "file"}):
                 raise DraftValidationError("single_indicator_only")
             try:
                 operations, ioc = _command_body(operation_code, parameters, canonical,
                                                 generated_version="draft-preview")
                 if operations:
-                    validated = validate_and_normalize_operation(operation_code, parameters)
+                    validated = catalog_port.validate_and_normalize_operation(
+                        operation_code, parameters
+                    )
                     if (parameters.keys() - validated["params"].keys()
                             or any(_hash(v) != _hash(validated["params"][k]) for k, v in parameters.items())):
                         raise DraftValidationError("unexpected_parameter")
                     parameters = validated["params"]
                     operations = [validated]
-            except ProbeCommandValidationError as exc:
+            except EndpointCommandValidationError as exc:
                 raise DraftValidationError("parameters_invalid") from exc
             body = {"operations":operations, "iocUpdate":ioc}
             command = {"entity_action_code":operation_code, "canonical_target":canonical}
@@ -385,9 +407,9 @@ class ActionDraftService:
                 parameters=parameters, catalog=catalog, device=device,
                 validity_seconds=int(get_settings().approval_timeout_minutes)*60,
             )
-            from app.adapters.ohos_probe.approval_scope import reviewed_scope
-
-            scope = await reviewed_scope(session, device_id, operation_code, parameters, device)
+            scope = await disposition_port.reviewed_scope(
+                session, device_id, operation_code, parameters, device
+            )
             if not all(scope.values()):
                 raise DraftRejectedError("no_evidence")
             preview.update(scope)
@@ -415,8 +437,7 @@ class ActionDraftService:
             if not request_id or preview_hash != preview["preview_hash"]:
                 raise DraftRejectedError("preview_changed")
             if existing is not None:
-                from app.adapters.ohos_probe.approval_scope import latest_approval
-                prior = await latest_approval(session, existing)
+                prior = await disposition_port.latest_approval(session, existing)
                 if (not prior or (prior.detail or {}).get("manual_draft") != preview
                         or existing.action_fingerprint != fingerprint or existing.reason != (reason or "人工处置申请")):
                     raise DraftRejectedError("preview_changed")
@@ -424,7 +445,7 @@ class ActionDraftService:
             row = orm.Action(
                 action_id=action_id, event_id=event_id, plan_revision=revision,
                 action_fingerprint=fingerprint, action_category=ActionCategory.RESPONSE.value,
-                action_name=_EXPECTED_OUTCOME[operation_code], tool_name=operation_code,
+                action_name=_expected_outcome(operation_code), tool_name=operation_code,
                 action_level=ActionLevel.L3.value, execution_phase=ActionExecutionPhase.IMMEDIATE.value,
                 approved_terminal_dispositions=[], target_type=target_type, target=target,
                 parameters=parameters, status=ActionStatus.PENDING.value, auto_execute=False,

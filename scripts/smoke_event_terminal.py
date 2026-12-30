@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Poll demo events until terminal smoke acceptance (ISSUE-304 / #923).
 
-Used by ``scripts/smoke_bootstrap.sh`` when ``SMOKE_TERMINAL_MODE`` is set.
-
 Modes
 -----
-compat (default for ``make smoke-demo``):
+compat:
   Each event is OK when status is not ``failed`` and either
   ``analysis_only_complete`` is true or status is ``closed`` / ``contained``.
   Bare ``reporting`` without ``analysis_only_complete`` keeps polling.
 
 strict:
-  Each event must reach ``closed`` with a non-placeholder report (ISSUE-301 /
-  ISSUE-256 strict profile). Use after ``make eval-full-loop`` or
-  ``BOOTSTRAP_INCLUDE_RESPONSE=true`` + scripted approval — not after default
-  ``make bootstrap`` (analysis-only short path).
+  Each event must reach ``closed`` with a non-placeholder report.
 
 off:
   No terminal polling (health + event count only).

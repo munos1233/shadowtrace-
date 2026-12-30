@@ -9,8 +9,7 @@ from datetime import timedelta
 from operator import itemgetter
 from typing import Any
 
-from app.adapters.ohos_probe.execution_evidence import projection_denial
-from app.adapters.ohos_probe.file_scope import TMP_ROOT
+from app.adapters.contracts import get_telemetry_evidence_port
 
 WINDOW = timedelta(seconds=60)
 OBJECT_WINDOW = timedelta(minutes=5)
@@ -54,7 +53,7 @@ def fields(data):
     direction = data.get("direction") or (
         "outbound" if data.get("auditMatched") is True else "unknown"
     )
-    denial = projection_denial(data)
+    denial = get_telemetry_evidence_port().projection_denial(data)
     return {
         "object": obj,
         "stamp": stamp,
@@ -210,7 +209,8 @@ def object_chain(execution, peers, paths=None, conflicts=None, *, unknown=None, 
             or item["kind"] not in ("write", "rename", "attribute")
         ):
             continue
-        if (age > WINDOW or not execution["path"].startswith(TMP_ROOT)) and not execution[
+        tmp_root = get_telemetry_evidence_port().tmp_root()
+        if (age > WINDOW or not execution["path"].startswith(tmp_root)) and not execution[
             "observer"
         ]:
             continue

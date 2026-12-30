@@ -12,7 +12,7 @@ capability; readiness carries the technical blocking reason instead.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -279,6 +279,9 @@ class CapabilityManifest(BaseModel):
     supports_idempotency: bool = False
     supports_concurrency_control: bool = False
     supports_fencing: bool = False
+    close_strategy: Literal["remote_status_writeback", "local_verified_close"] = (
+        "remote_status_writeback"
+    )
     allowed_execution_channels: list[ExecutionChannel] = Field(default_factory=list)
     bindings: list[CapabilityBindingEntry] = Field(default_factory=list)
 

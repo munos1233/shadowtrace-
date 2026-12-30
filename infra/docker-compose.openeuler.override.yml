@@ -1,0 +1,44 @@
+# ============================================================================
+# openEuler 24.03 LTS Compose override (SELinux Enforcing compatible)
+#
+# Usage (local development stack):
+#   docker compose -f infra/docker-compose.yml \
+#                  -f infra/docker-compose.openeuler.override.yml up -d --build
+#
+# SELinux bind-mount label notes (openEuler / RHEL-family Enforcing hosts):
+# - Use `:ro,Z` on read-only bind mounts consumed by a SINGLE container
+#   (e.g. `./postgres/init-vector.sql`, `SOC_TLS_DIRECTORY`, `SOC_DEVICE_REGISTRY`,
+#   `nginx.probe.production.conf.template`, `SOC_AUDIT_DIRECTORY`) so Docker/Podman
+#   applies a private MCS container label (`container_file_t`) to that host path.
+# - Use `:ro,z` (lowercase `z`) if a read-only file is mounted concurrently by
+#   MULTIPLE containers (for example `SOC_ACCESS_POLICY` shared across backend,
+#   worker, ingestion-worker, and beat in `infra/docker-compose.production.yml`),
+#   because `:ro,Z` on a shared file would relabel it exclusively for one container
+#   and cause EACCES in sibling containers.
+# ============================================================================
+
+services:
+  postgres:
+    volumes: !override
+      - shadowtrace_pgdata:/var/lib/postgresql/data
+      - ./postgres/init-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro,Z
+
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.openeuler
+
+  worker:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.openeuler
+
+  ingestion-worker:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.openeuler
+
+  beat:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.openeuler

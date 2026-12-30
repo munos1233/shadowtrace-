@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.ohos_probe.command_display import RULE as ENCODED
+from app.adapters.contracts import get_operation_catalog_port, get_parameter_view_port
 from app.core.probe_access import PROBE_PRODUCTS, event_scope_filter
 from app.db.models import (
     ProbeTelemetryBucket,
@@ -43,7 +43,6 @@ from app.db.models import (
 )
 from app.db.models import SecurityEvent as Event
 from app.models.enums import EventStatus, EventType, FinalVerdict, Severity
-from app.services import parameter_view
 from app.services.telemetry_board import telemetry_digest_expr, telemetry_key_columns
 
 BUCKET_SECONDS = 600
@@ -258,14 +257,17 @@ def _project_field(column, key, value):
     if key not in {"agg_key", "title", "process_name", "pid", "uid", "bundle_name"}:
         return value
     parameter = or_(
-        column["source_event_name"].astext == parameter_view.PARAMETER,
+        column["source_event_name"].astext == get_parameter_view_port().parameter_event_name,
         column["agg_key"].astext.like("A5:PARAM:%"),
         column["action"].astext == "parameter_change",
     )
     if key == "agg_key":
         # 仅保留新批次摘要，旧值也不能成为分组哈希输入。
         return case((and_(parameter, ~value.op("~")("^A5:PARAM:[a-f0-9]{64}$")), None), else_=value)
-    return case((parameter, parameter_view.TITLE if key == "title" else None), else_=value)
+    return case(
+        (parameter, get_parameter_view_port().redacted_title if key == "title" else None),
+        else_=value,
+    )
 
 
 def _field(key: str) -> Any:
@@ -301,7 +303,7 @@ def _occurrences() -> Any:
 
 def _parameter_columns(field):
     # 列表也执行白名单校验。历史记录里未脱敏的值、带值键和旧标题都不能展示。
-    clean = field("source_event_name") == parameter_view.PARAMETER
+    clean = field("source_event_name") == get_parameter_view_port().parameter_event_name
     key = field("parameter_key")
     batch = field("parameter_batch")
     seq = field("parameter_sequence")
@@ -338,7 +340,7 @@ def _parameter_bucket(field, seen):
     ms = case((at.op("~")("^[1-9][0-9]{12}$"), cast(at, BigInteger)))
     event_ms = extract("epoch", seen) * 1000
     valid = and_(
-        field("source_event_name") == parameter_view.PARAMETER, (event_ms - ms).between(0, 2000)
+        field("source_event_name") == get_parameter_view_port().parameter_event_name, (event_ms - ms).between(0, 2000)
     )
     return cast(func.floor(case((valid, ms), else_=event_ms) / (1000 * BUCKET_SECONDS)), BigInteger)
 
@@ -348,7 +350,7 @@ def _parameter_key(field, event_id):
     digest = field("agg_key")
     return case(
         (
-            field("source_event_name") == parameter_view.PARAMETER,
+            field("source_event_name") == get_parameter_view_port().parameter_event_name,
             func.concat(
                 func.coalesce(digest, event_id),
                 "/",
@@ -400,7 +402,7 @@ def _command_pairs(conditions, seen):
             SourceObject.connector_id == dimensions[1],
             SourceObject.source_product == dimensions[2],
             SourceObject.source_object_id == ref["source_object_id"].astext,
-            _field("ioc_rule_id") == ENCODED,
+            _field("ioc_rule_id") == get_operation_catalog_port().encoded_command_rule(),
             _field("source_event_name") == "PROC_EXEC",
         )
         .subquery()
@@ -430,7 +432,10 @@ def _filtered(
     if filters.end_time is not None:
         conditions.append(seen <= filters.end_time)
     ref = Event.creation_source_ref
-    encoded = and_(_field("source_event_name") == "PROC_EXEC", _field("ioc_rule_id") == ENCODED)
+    encoded = and_(
+        _field("source_event_name") == "PROC_EXEC",
+        _field("ioc_rule_id") == get_operation_catalog_port().encoded_command_rule(),
+    )
     candidate = _field("command_candidate")
     pair_scope = list(conditions)
     if bucket_start is not None:
@@ -619,7 +624,7 @@ def _unstamped_bucket(seen: Any) -> Any:
 
 def _telemetry_is_param() -> Any:
     return or_(
-        _source_field("source_event_name") == parameter_view.PARAMETER,
+        _source_field("source_event_name") == get_parameter_view_port().parameter_event_name,
         _source_field("agg_key").like("A5:PARAM:%"),
         _source_field("action") == "parameter_change",
     )
@@ -808,7 +813,7 @@ def _telemetry_select(
         func.coalesce(
             SourceObject.board_title,
             case(
-                (is_param, parameter_view.TITLE),
+                (is_param, get_parameter_view_port().redacted_title),
                 else_=func.coalesce(_source_field("title"), _telemetry_event_name()),
             ),
         ).label("title"),

@@ -9,6 +9,10 @@ drift test can prove the exported set matches this canonical list.
 from __future__ import annotations
 
 from enum import Enum, StrEnum
+from typing import Literal
+
+CloseStrategy = Literal["remote_status_writeback", "local_verified_close"]
+DEFAULT_CLOSE_STRATEGY: CloseStrategy = "remote_status_writeback"
 
 
 class EventStatus(StrEnum):
@@ -169,6 +173,21 @@ class ToolCategory(StrEnum):
     ROLLBACK = "rollback"
 
 
+class CanonicalEventCategory(StrEnum):
+    """Vendor-neutral security event category for core orchestration."""
+
+    PROCESS_ACTIVITY = "process_activity"
+    FILE_ACTIVITY = "file_activity"
+    NETWORK_ACTIVITY = "network_activity"
+    MEMORY_TAMPERING = "memory_tampering"
+    PERSISTENCE = "persistence"
+    BASELINE_COMPLIANCE = "baseline_compliance"
+    PRIVILEGE_PERMISSION = "privilege_permission"
+    SYSTEM_AUDIT = "system_audit"
+    IPC_DISTRIBUTED = "ipc_distributed"
+    OTHER = "other"
+
+
 class EventType(StrEnum):
     """OpenHarmony EDR Probe 9 security event categories (Section 6.1)."""
 
@@ -181,6 +200,24 @@ class EventType(StrEnum):
     A8_HAP_PERM = "A8_HAP_PERM"
     A9_SYS_LOG = "A9_SYS_LOG"
     B1_DSOFTBUS = "B1_DSOFTBUS"
+
+    @property
+    def canonical_category(self) -> CanonicalEventCategory:
+        """Return the vendor-neutral security category for this event type."""
+        return EVENT_TYPE_TO_CANONICAL_CATEGORY.get(self, CanonicalEventCategory.OTHER)
+
+
+EVENT_TYPE_TO_CANONICAL_CATEGORY: dict[EventType, CanonicalEventCategory] = {
+    EventType.A1_PROCESS: CanonicalEventCategory.PROCESS_ACTIVITY,
+    EventType.A2_FILE: CanonicalEventCategory.FILE_ACTIVITY,
+    EventType.A3_NETWORK: CanonicalEventCategory.NETWORK_ACTIVITY,
+    EventType.A4_MEM_INJECT: CanonicalEventCategory.MEMORY_TAMPERING,
+    EventType.A5_PERSISTENCE: CanonicalEventCategory.PERSISTENCE,
+    EventType.A7_BASELINE: CanonicalEventCategory.BASELINE_COMPLIANCE,
+    EventType.A8_HAP_PERM: CanonicalEventCategory.PRIVILEGE_PERMISSION,
+    EventType.A9_SYS_LOG: CanonicalEventCategory.SYSTEM_AUDIT,
+    EventType.B1_DSOFTBUS: CanonicalEventCategory.IPC_DISTRIBUTED,
+}
 
 
 class ClassificationSource(StrEnum):

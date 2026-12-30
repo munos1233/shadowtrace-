@@ -8,7 +8,17 @@ POSTGRES_PORT ?= 5432
 REDIS_PORT ?= 6379
 BACKEND_PORT ?= 8000
 FRONTEND_PORT ?= 3000
-MOCK_XDR_PORT ?= 8100
+OHOS_PROBE_BIND_PORT ?= 9527
+OHOS_PROBE_TLS_MODE ?= loopback-plain
+DEMO_PROBE_HOST ?= 127.0.0.1
+DEMO_PROBE_DEVICE ?= ohos-demo-board-01
+DEMO_TENANT_ID ?= ohos
+DEMO_AUTH_TOKEN ?= bootstrap-token
+DEMO_CA_CERT ?=
+DEMO_CLIENT_CERT ?=
+DEMO_CLIENT_KEY ?=
+DEMO_PROBE_TOKEN ?=
+DEMO_DEVICE_SECRET ?=
 OTEL_HTTP_PORT ?= 4318
 OTEL_GRPC_PORT ?= 4317
 OTEL_PROMETHEUS_PORT ?= 8889
@@ -22,31 +32,9 @@ WORKER_COMPOSE_FILE := $(CURDIR)/infra/docker-compose.worker.yml
 COMPOSE := COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" \
 	POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
 	BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-	MOCK_XDR_PORT="$(MOCK_XDR_PORT)" \
+	OHOS_PROBE_BIND_PORT="$(OHOS_PROBE_BIND_PORT)" \
 	docker compose --project-name "$(COMPOSE_PROJECT_NAME)" \
 	-f "$(COMPOSE_FILE)"
-
-# Demo profile (ISSUE-141): core + worker + scheduler + observability; in-network OTEL.
-# ISSUE-245: demo gate PLAYBOOK_REQUIRED=true → health 503 unless playbook release ready.
-DEMO_OTEL_ENABLED ?= true
-DEMO_OTEL_ENDPOINT ?= http://otel-collector:4318
-DEMO_PLAYBOOK_REQUIRED ?= true
-COMPOSE_DEMO := COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" \
-	POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-	BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-	MOCK_XDR_PORT="$(MOCK_XDR_PORT)" \
-	OTEL_HTTP_PORT="$(OTEL_HTTP_PORT)" OTEL_GRPC_PORT="$(OTEL_GRPC_PORT)" \
-	OTEL_PROMETHEUS_PORT="$(OTEL_PROMETHEUS_PORT)" PROMETHEUS_PORT="$(PROMETHEUS_PORT)" \
-	GRAFANA_PORT="$(GRAFANA_PORT)" \
-	OTEL_ENABLED="$(DEMO_OTEL_ENABLED)" \
-	OTEL_EXPORTER_OTLP_ENDPOINT="$(DEMO_OTEL_ENDPOINT)" \
-	PLAYBOOK_REQUIRED="$(DEMO_PLAYBOOK_REQUIRED)" \
-	SEED_PLAYBOOK_RELEASE=true \
-	TASK_MODE=celery \
-	OBSERVABILITY_CONFIG_DIR="$(CURDIR)/infra/observability" \
-	docker compose --project-name "$(COMPOSE_PROJECT_NAME)" \
-	-f "$(COMPOSE_FILE)" -f "$(WORKER_COMPOSE_FILE)" -f "$(OBS_COMPOSE_FILE)" \
-	--profile demo
 
 # Optional: set WORKER=1 to include the Celery investigation worker (sets TASK_MODE=celery).
 # DB migrations: only the backend container runs alembic; workers use SKIP_DB_MIGRATE (ISSUE-238).
@@ -75,183 +63,36 @@ CI_REDIS_URL ?= redis://localhost:$(REDIS_PORT)/0
 SOURCE_REVISION_FILE ?= $(CURDIR)/SOURCE_REVISION
 EVAL_CODE_SHA ?= $(shell if [ -s "$(SOURCE_REVISION_FILE)" ]; then sed -n '1p' "$(SOURCE_REVISION_FILE)"; elif revision=$$(git -C "$(CURDIR)" rev-parse HEAD 2>/dev/null); then printf '%s' "$$revision"; else printf '%s' 0000000; fi)
 
-.PHONY: up down down-v bootstrap smoke-bootstrap up-demo down-demo bootstrap-demo bootstrap-demo-analysis bootstrap-demo-full-loop smoke-demo demo-full-loop demo-guard-test up-observability down-observability llm-smoke test test-ci-lite lint fmt migrate migrate-down load-kb up-embedding-remote integration-test orchestration-test worker-smoke-test worker-nightly-pytest worker-nightly-smoke worker-nightly-matrix ingestion-scheduler-test auto-investigate-test autonomous-mock-e2e autonomous-mock-e2e-pytest autonomous-mock-e2e-worker-pytest autonomous-mock-e2e-worker-sigkill eval-full-loop eval-full-loop-matrix eval-eventtype-8 adversarial-closure-gates test-tools test-system test-regression update-baseline test-e2e-frontend frontend-test ci-lint ci-test ci-build update-contracts check-contract-drift check-migration-revisions evaluation-run evaluation-test detection-evaluation-run detection-production-comparison-run
+.PHONY: up down down-v demo-probe-loop up-observability down-observability llm-smoke test test-ci-lite lint fmt migrate migrate-down load-kb up-embedding-remote integration-test orchestration-test worker-smoke-test worker-nightly-pytest worker-nightly-smoke worker-nightly-matrix ingestion-scheduler-test auto-investigate-test autonomous-mock-e2e autonomous-mock-e2e-pytest autonomous-mock-e2e-worker-pytest adversarial-closure-gates test-tools test-system test-regression update-baseline test-e2e-frontend frontend-test ci-lint ci-test ci-build update-contracts check-contract-drift check-migration-revisions evaluation-run evaluation-test detection-evaluation-run detection-production-comparison-run
 
 up:
 	$(COMPOSE) $(WORKER_COMPOSE) $(WORKER_PROFILE) $(SCHEDULER_PROFILE) up -d --build
 
 down:
-	@demo_running=$$($(COMPOSE_DEMO) ps -q 2>/dev/null | wc -l | tr -d ' '); \
-	if [ "$$demo_running" != "0" ]; then \
-	  echo "NOTE: demo/observability containers still running — use 'make down-demo' after 'make up-demo'." >&2; \
-	fi
 	$(COMPOSE) down
 
-# Remove containers AND volumes (ISSUE-088 — full reset).
+# Remove containers AND volumes (full reset).
 down-v:
-	@demo_running=$$($(COMPOSE_DEMO) ps -q 2>/dev/null | wc -l | tr -d ' '); \
-	if [ "$$demo_running" != "0" ]; then \
-	  echo "NOTE: demo/observability containers still running — use 'make down-demo' after 'make up-demo'." >&2; \
-	fi
 	$(COMPOSE) down -v
 
 # ---------------------------------------------------------------------------
-# One-command bootstrap: migrate + seed demo scenarios (ISSUE-088)
-#
-# Requires core services already healthy (make up first).
-# Always ensures playbook release is active (ISSUE-245).
-# Set LOAD_KB=true to also load attack/case knowledge bases (~30-60 s extra).
+# Local OpenHarmony EDR Probe demo loop:
+#   Simulated probe connect/report (:9527) -> observation ingest -> correlation -> console API
 # ---------------------------------------------------------------------------
-bootstrap:
-	@LOAD_KB="$(LOAD_KB)" \
-	BOOTSTRAP_GENERATE_REPORT="$(BOOTSTRAP_GENERATE_REPORT)" \
-	BOOTSTRAP_INCLUDE_RESPONSE="$(BOOTSTRAP_INCLUDE_RESPONSE)" \
-	bash "$(CURDIR)/scripts/bootstrap.sh"
-
-smoke-bootstrap:
-	@SMOKE_TERMINAL_MODE="$(if $(SMOKE_TERMINAL_MODE),$(SMOKE_TERMINAL_MODE),off)" \
-	SMOKE_TERMINAL_TIMEOUT_S="$(SMOKE_TERMINAL_TIMEOUT_S)" \
-	SMOKE_TERMINAL_MIN_EVENTS="$(SMOKE_TERMINAL_MIN_EVENTS)" \
-	SMOKE_TERMINAL_POLL_S="$(SMOKE_TERMINAL_POLL_S)" \
-	bash "$(CURDIR)/scripts/smoke_bootstrap.sh"
-
-# ---------------------------------------------------------------------------
-# ISSUE-256 gold-path dynamic eval (mock-xdr seed → full_loop → scripted approve)
-#
-# Prerequisites: healthy stack with investigation execution
-#   (make up-demo, or make up WORKER=1). Prefer one scenario for predictable
-#   timing — worker celery -c 2 queues when 3 investigations run in parallel.
-# Does NOT change production APPROVAL_TIMEOUT_MINUTES (default 30).
-# ---------------------------------------------------------------------------
-EVAL_SCENARIO ?= insider_data_exfiltration
-# Deprecated CLI alias — prefer EVAL_SCENARIO= on the command line.
-ifneq ($(origin SCENARIO),undefined)
-EVAL_SCENARIO := $(SCENARIO)
-endif
-EVAL_MAX_EVENTS ?= 1
-EVAL_DECISION ?= approve
-EVAL_REQUIRE_CLOSED ?=
-BOOTSTRAP_AUTH_TOKEN ?= bootstrap-token
-BOOTSTRAP_GENERATE_REPORT ?= false
-BOOTSTRAP_INCLUDE_RESPONSE ?= false
-eval-full-loop:
-	@echo "[eval-full-loop] gold fixture=seed_mock_xdr_and_ingest scenario=$(EVAL_SCENARIO)"
-	@echo "[eval-full-loop] EMBEDDING_MODE stays mock — do not -f infra/docker-compose.embedding-remote.yml"
-	@echo "[eval-full-loop] scripted $(EVAL_DECISION) — never finish via APPROVAL_TIMEOUT"
-	@echo "[eval-full-loop] profile=$(if $(EVAL_REQUIRE_CLOSED),strict CLOSED,compat)"
-	COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" \
-	BACKEND_PORT="$(BACKEND_PORT)" \
-	python3 "$(CURDIR)/scripts/dynamic_eval_full_loop.py" \
-		--seed-via-compose \
-		--scenario "$(EVAL_SCENARIO)" \
-		--base-url "http://127.0.0.1:$(BACKEND_PORT)" \
-		--token "$(BOOTSTRAP_AUTH_TOKEN)" \
-		--max-events "$(EVAL_MAX_EVENTS)" \
-		--decision "$(EVAL_DECISION)" \
-		$(if $(EVAL_REQUIRE_CLOSED),--require-closed,)
-
-# ---------------------------------------------------------------------------
-# ISSUE-301 dynamic-eval matrix (fresh Compose project + volumes per scenario)
-# ---------------------------------------------------------------------------
-EVAL_MATRIX_SCENARIOS ?= insider_data_exfiltration,account_anomaly_fp,suspicious_domain_access
-EVAL_MATRIX_ARTIFACT_DIR ?=
-EVAL_MATRIX_REQUIRE_CLOSED ?=
-# ISSUE-313: default on so matrix uses semantic/pressure gates (set 0 to disable).
-EVAL_MATRIX_PROFILE_BY_SCENARIO ?= 1
-EVAL_MATRIX_FRESH_VOLUMES ?= 1
-# ISSUE-304 smoke terminal profiles (see scripts/smoke_event_terminal.py)
-SMOKE_TERMINAL_MODE ?=
-SMOKE_TERMINAL_TIMEOUT_S ?= 600
-SMOKE_TERMINAL_MIN_EVENTS ?= 3
-SMOKE_TERMINAL_POLL_S ?= 5
-eval-full-loop-matrix:
-	@echo "[eval-full-loop-matrix] scenarios=$(EVAL_MATRIX_SCENARIOS)"
-	@echo "[eval-full-loop-matrix] fresh project/volumes per scenario; in-network exec (no host ports)"
-	@# --require-closed and --profile-by-scenario are mutually exclusive; strict
-	@# CLOSED opts out of per-scenario semantic/pressure profiles automatically.
-	python3 "$(CURDIR)/scripts/dynamic_eval_matrix.py" \
-		--scenarios "$(EVAL_MATRIX_SCENARIOS)" \
-		$(if $(filter 0,$(EVAL_MATRIX_FRESH_VOLUMES)),--no-fresh-volumes,--fresh-volumes) \
-		$(if $(EVAL_MATRIX_ARTIFACT_DIR),--artifact-dir "$(EVAL_MATRIX_ARTIFACT_DIR)",) \
-		$(if $(EVAL_MATRIX_REQUIRE_CLOSED),--require-closed,) \
-		$(if $(EVAL_MATRIX_REQUIRE_CLOSED),,$(if $(filter 0,$(EVAL_MATRIX_PROFILE_BY_SCENARIO)),,--profile-by-scenario))
-
-# ---------------------------------------------------------------------------
-# EventType-8 gold suite (docs/eval-8-eventtype-gold-paths-plan.md §6)
-# Default acceptance is Canonical Mock XDR + real LLM. Does not change
-# eval-full-loop / demo-full-loop. Phase 1 does not alter packs/KB.
-# Prerequisites: stack with worker + ``make load-kb``.
-# CJK workspace paths: COMPOSE_BAKE=0 DOCKER_BUILDKIT=0
-# ---------------------------------------------------------------------------
-eval-eventtype-8:
-	@echo "[eval-eventtype-8] suite=eventtype8 scenario=$(EVAL_SCENARIO) (unset EVAL_SCENARIO to keep script default insider)"
-	@echo "[eval-eventtype-8] requires make load-kb already loaded into the stack (1期 does not change seeds)"
-	@echo "[eval-eventtype-8] EMBEDDING_MODE stays mock — do not -f infra/docker-compose.embedding-remote.yml"
-	@echo "[eval-eventtype-8] CJK compose path: COMPOSE_BAKE=0 DOCKER_BUILDKIT=0"
-	@echo "[eval-eventtype-8] scripted $(EVAL_DECISION) — never finish via APPROVAL_TIMEOUT"
-	COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" \
-	BACKEND_PORT="$(BACKEND_PORT)" \
-	python3 "$(CURDIR)/scripts/dynamic_eval_full_loop.py" \
-		--suite eventtype8 \
-		--seed-via-compose \
-		--require-closed \
-		--scenario "$(EVAL_SCENARIO)" \
-		--base-url "http://127.0.0.1:$(BACKEND_PORT)" \
-		--token "$(BOOTSTRAP_AUTH_TOKEN)" \
-		--max-events "$(EVAL_MAX_EVENTS)" \
-		--decision "$(EVAL_DECISION)"
-
-# ---------------------------------------------------------------------------
-# Mock demo full stack (ISSUE-141 / #647): core + worker + scheduler + OTEL
-# Default ``make up`` / ``make bootstrap`` unchanged.
-# ---------------------------------------------------------------------------
-up-demo:
-	@bash "$(CURDIR)/scripts/demo_mock_guard.sh"
-	$(COMPOSE_DEMO) up -d --build
-
-down-demo:
-	$(COMPOSE_DEMO) down
-
-# Analysis-only demo seed (ISSUE-352): default BOOTSTRAP_INCLUDE_RESPONSE=false — no
-# response execution; events do NOT reach Approve→Execute→Verify→CLOSED. Prefer
-# bootstrap-demo-full-loop / demo-full-loop for the official CLOSED gold path.
-bootstrap-demo:
-	@bash "$(CURDIR)/scripts/demo_mock_guard.sh"
-	@$(MAKE) bootstrap BOOTSTRAP_INCLUDE_RESPONSE=false
-
-# Explicit alias — same as bootstrap-demo (analysis seed, not CLOSED).
-bootstrap-demo-analysis: bootstrap-demo
-
-# Full-loop bootstrap profile (ISSUE-304): response + report; pauses on waiting_approval.
-# Close with ``make eval-full-loop`` / ``dynamic_eval_approve.py`` — never APPROVAL_TIMEOUT.
-bootstrap-demo-full-loop:
-	@bash "$(CURDIR)/scripts/demo_mock_guard.sh"
-	@$(MAKE) bootstrap \
-		BOOTSTRAP_GENERATE_REPORT=true \
-		BOOTSTRAP_INCLUDE_RESPONSE=true
-
-# Official single-scenario CLOSED gold path (requires up-demo or WORKER=1).
-demo-full-loop:
-	@bash "$(CURDIR)/scripts/demo_mock_guard.sh"
-	@$(MAKE) eval-full-loop EVAL_REQUIRE_CLOSED=1
-
-smoke-demo:
-	@bash "$(CURDIR)/scripts/demo_mock_guard.sh"
-	COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" \
-	BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-	MOCK_XDR_PORT="$(MOCK_XDR_PORT)" \
-	GRAFANA_PORT="$(GRAFANA_PORT)" PROMETHEUS_PORT="$(PROMETHEUS_PORT)" \
-	OTEL_HTTP_PORT="$(OTEL_HTTP_PORT)" \
-	BOOTSTRAP_AUTH_TOKEN="$(BOOTSTRAP_AUTH_TOKEN)" \
-	SMOKE_TERMINAL_MODE="$(if $(SMOKE_TERMINAL_MODE),$(SMOKE_TERMINAL_MODE),compat)" \
-	SMOKE_TERMINAL_TIMEOUT_S="$(SMOKE_TERMINAL_TIMEOUT_S)" \
-	SMOKE_TERMINAL_MIN_EVENTS="$(SMOKE_TERMINAL_MIN_EVENTS)" \
-	SMOKE_TERMINAL_POLL_S="$(SMOKE_TERMINAL_POLL_S)" \
-	PYTHON="$(PYTHON)" \
-	bash "$(CURDIR)/scripts/smoke_demo.sh"
-
-demo-guard-test:
-	@bash "$(CURDIR)/scripts/test_demo_mock_guard.sh"
+demo-probe-loop:
+	cd backend && $(PYTHON) ../scripts/seed_probe_demo.py \
+		--probe-host "$(DEMO_PROBE_HOST)" \
+		--probe-port "$(OHOS_PROBE_BIND_PORT)" \
+		--tls-mode "$(OHOS_PROBE_TLS_MODE)" \
+		--device-id "$(DEMO_PROBE_DEVICE)" \
+		--tenant-id "$(DEMO_TENANT_ID)" \
+		--api-base-url "http://127.0.0.1:$(BACKEND_PORT)" \
+		--auth-token "$(DEMO_AUTH_TOKEN)" \
+		$(if $(DEMO_CA_CERT),--ca-cert "$(DEMO_CA_CERT)",) \
+		$(if $(DEMO_CLIENT_CERT),--client-cert "$(DEMO_CLIENT_CERT)",) \
+		$(if $(DEMO_CLIENT_KEY),--client-key "$(DEMO_CLIENT_KEY)",) \
+		$(if $(DEMO_PROBE_TOKEN),--probe-token "$(DEMO_PROBE_TOKEN)",) \
+		$(if $(DEMO_DEVICE_SECRET),--device-secret "$(DEMO_DEVICE_SECRET)",)
 
 up-observability:
 	COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" \
@@ -297,18 +138,16 @@ up-embedding-remote:
 	$(COMPOSE) -f "$(EMBEDDING_REMOTE_COMPOSE)" $(WORKER_COMPOSE) $(WORKER_PROFILE) up -d --no-deps backend worker
 
 test:
-	cd backend && $(PYTHON) -m pytest tests/test_infra/test_health.py -v
+	cd backend && $(PYTHON) -m pytest tests/unit/test_seed_probe_demo.py tests/unit/test_ohos_probe_single_worker_guard.py -v
 
-# ISSUE-304: lightweight local gate — health + contracts + gold-path guards + lint.
-# Full CI parity remains ``make ci-lint`` / ``make ci-test``.
+# Lightweight local gate — migration revisions + probe entrypoint tests + lint.
 test-ci-lite:
-	$(MAKE) check-contract-drift
+	$(MAKE) check-migration-revisions
 	cd backend && $(PYTHON) -m pytest \
-		tests/test_infra/test_health.py \
-		tests/test_api/test_contracts.py \
-		tests/test_infra/test_dynamic_eval_gold_path.py \
-		tests/test_infra/test_compose_playbook_seed.py \
-		tests/test_infra/test_smoke_event_terminal.py \
+		tests/unit/test_seed_probe_demo.py \
+		tests/unit/test_ohos_probe_single_worker_guard.py \
+		tests/unit/test_ohos_probe_adapter.py \
+		tests/unit/test_ohos_probe_tls.py \
 		-v --tb=short
 	$(MAKE) lint
 
@@ -545,50 +384,7 @@ autonomous-mock-e2e-worker-pytest:
 		$(PYTHON) -m pytest tests/integration/autonomous_e2e/ \
 		-m "autonomous_mock_e2e" -v --tb=short
 
-# --- ISSUE-283 real Celery SIGKILL / redelivery durability gate ------------ #
-autonomous-mock-e2e-worker-sigkill:
-	@set -eu; \
-	project="$(CELERY_SIGKILL_PROJECT_NAME)"; \
-	artifact_dir="$(CELERY_SIGKILL_ARTIFACT_DIR)"; \
-	rm -rf "$$artifact_dir"; \
-	mkdir -p "$$artifact_dir"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		MOCK_XDR_PORT="$(MOCK_XDR_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" -f "$(CELERY_SIGKILL_COMPOSE_FILE)" \
-			--profile worker "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color --tail 300 postgres redis mock-xdr backend worker || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --build --wait --wait-timeout 240 postgres redis mock-xdr backend worker; \
-	cd "$(CURDIR)/backend"; \
-	POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		MOCK_XDR_PORT="$(MOCK_XDR_PORT)" \
-		DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		CELERY_BROKER_URL="$(CI_REDIS_URL)" TASK_MODE=celery \
-		MOCK_XDR_URL="http://127.0.0.1:$(MOCK_XDR_PORT)" \
-		$(PYTHON) -m scripts.celery_worker_sigkill_gate \
-		--project "$$project" \
-		--compose-file "$(COMPOSE_FILE)" \
-		--compose-file "$(CELERY_SIGKILL_COMPOSE_FILE)" \
-		--artifact-dir "$$artifact_dir" \
-		--redis-url "$(CI_REDIS_URL)" \
-		--mock-xdr-url "http://127.0.0.1:$(MOCK_XDR_PORT)"
-
-# --- ISSUE-107 Mock XDR ingestion scheduler quality gate -------------------- #
+# --- ISSUE-107 ingestion scheduler quality gate ----------------------------- #
 ingestion-scheduler-test:
 	cd "$(CURDIR)/backend"; \
 	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
@@ -926,7 +722,7 @@ ci-build:
 		--compose-file "$(COMPOSE_FILE)"); \
 	python3 "$(CURDIR)/scripts/check_docker_build_context.py" --inspect-image "$$backend_image"; \
 	compose up -d --wait --wait-timeout 180; \
-	for service in postgres redis mock-xdr backend frontend; do \
+	for service in postgres redis backend frontend; do \
 		container_id=$$(compose ps -q "$$service"); \
 		if [ -z "$$container_id" ]; then \
 			echo "$$service container is missing"; \
@@ -942,6 +738,4 @@ ci-build:
 	curl --fail --show-error --silent \
 		"http://127.0.0.1:$(BACKEND_PORT)/api/v1/health" >/dev/null; \
 	curl --fail --show-error --silent \
-		"http://127.0.0.1:$(FRONTEND_PORT)/health" >/dev/null; \
-	curl --fail --show-error --silent \
-		"http://127.0.0.1:$(MOCK_XDR_PORT)/mock-xdr/v1/health" >/dev/null
+		"http://127.0.0.1:$(FRONTEND_PORT)/health" >/dev/null

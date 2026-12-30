@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.file_writer import CANDIDATES
+from app.adapters.contracts import get_telemetry_evidence_port
 from app.core.auth import ROLE_ANALYST, Principal
 from app.core.llm.base import LLMMessage
 from app.core.probe_access import probe_access_policy
@@ -100,7 +100,7 @@ def admit(subject: ReviewSubject) -> Admission:
         return Admission(False, "shared_context")
     if subject.kind == "security_event":
         weak = (
-            subject.subject_observation in CANDIDATES
+            subject.subject_observation in get_telemetry_evidence_port().writer_candidates()
             or subject.timing == "live_lookup"
             or subject.evidence_reason in _WEAK_REASONS
             or subject.evidence_reason is None

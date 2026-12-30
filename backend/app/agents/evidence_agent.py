@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.file_writer import CANDIDATES
+from app.adapters.contracts import get_telemetry_evidence_port
 from app.agents.base import BaseAgent
 from app.agents.conflict_detector import ConflictDetector
 from app.agents.evidence_parser import (
@@ -740,12 +740,11 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         self,
         input: EvidenceAgentInput,
     ) -> tuple[list[Evidence], list[str], list[str], list[EvidenceGap]]:
-        from app.adapters.ohos_probe.timeline import read_probe_timeline
-
         started = time.perf_counter()
         gap_reason = None
+        evidence_port = get_telemetry_evidence_port()
         try:
-            timeline = await read_probe_timeline(
+            timeline = await evidence_port.read_timeline(
                 input.event_id, session_factory=self._timeline_session_factory
             )
         except TimeoutError:
@@ -773,7 +772,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 "anchor": 0.75,
                 "shared_context": 0.4,
             }[entry.relationship]
-            if observation in CANDIDATES:
+            if observation in evidence_port.writer_candidates():
                 confidence = min(confidence, 0.35)
             elif observation != "kernel_event" or entry.process_identity_timing == "live_lookup":
                 confidence = min(confidence, 0.55)

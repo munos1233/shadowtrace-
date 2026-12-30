@@ -93,3 +93,10 @@ class InvestigationState(TypedDict, total=False):
     # resumes via approval_engine / resume_investigation. Workflow unit tests
     # pass defer_response_execution=False via _base_state().
     defer_response_execution: bool
+    # Unified analysis-only mode fields (Batch 3A).
+    analysis_only_mode: bool
+    raw_event_summary: str
+    hint_entities: dict[str, Any] | None
+    rag_degraded: bool
+    report: dict[str, Any] | None
+    short_circuit: bool

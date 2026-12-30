@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.adapters.ohos_probe.execution_evidence import projection_denial
+from app.adapters.contracts import get_parameter_view_port, get_telemetry_evidence_port
 from app.core.config import Settings, get_settings, is_mock_source_mode
 from app.db import models as orm
 from app.models.enums import EventStatus, Severity
-from app.services import parameter_view
 
 _PROVISIONAL_LINK_ROLE = "provisional"
 
@@ -108,7 +107,7 @@ class AutoInvestigatePolicyService:
         if normalized.get("source_event_name") == "COLLECTOR_GAP":
             return AutoInvestigateDecision(False, "collector_gap")
         if normalized.get("source_event_name") == "PROC_EXEC":
-            if denial := projection_denial(normalized):
+            if denial := get_telemetry_evidence_port().projection_denial(normalized):
                 return AutoInvestigateDecision(False, denial)
         evidence = normalized.get("probe_policy_evidence")
         if not isinstance(evidence, dict):
@@ -133,7 +132,7 @@ class AutoInvestigatePolicyService:
 
 
 def _normalized_snapshot(event: orm.SecurityEvent) -> dict:
-    snapshot = parameter_view.safe_snapshot(getattr(event, "raw_alert_snapshot", None))
+    snapshot = get_parameter_view_port().safe_snapshot(getattr(event, "raw_alert_snapshot", None))
     if not isinstance(snapshot, dict):
         return {}
     normalized = snapshot.get("normalized")

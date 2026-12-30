@@ -758,10 +758,10 @@ class ActionExecutionService:
                         details={"action_id": action_id},
                     )
                 action = _action_from_row(row)
-                from app.adapters.ohos_probe.approval_scope import latest_approval
+                from app.adapters.contracts import get_endpoint_disposition_port
                 from app.core.probe_access import PROBE_PRODUCTS, probe_action_digest, probe_dispatch_allowed
 
-                approval = await latest_approval(session, row)
+                approval = await get_endpoint_disposition_port().latest_approval(session, row)
                 approval_detail = approval.detail if approval and approval.decided_at else None
                 source = action.disposition_source_ref
                 if source and source.source_product in PROBE_PRODUCTS and (

@@ -11,8 +11,7 @@ from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from app.adapters.ohos_probe.file_scope import TMP_ROOT, file_scope
-from app.adapters.ohos_probe.file_writer import CANDIDATES
+from app.adapters.contracts import get_telemetry_evidence_port
 from app.db import models as orm
 from app.services import file_activity_case, incident_work, pending_activity
 from app.services import incident_publication as publication
@@ -128,8 +127,9 @@ def normalize_file_path(path: str) -> str:
             continue
         parts.append(part)
     normalized = "/" + "/".join(parts)
-    if not file_scope(normalized) or (
-        ".." in path.split("/") and not normalized.startswith(TMP_ROOT)
+    evidence_port = get_telemetry_evidence_port()
+    if not evidence_port.file_scope(normalized) or (
+        ".." in path.split("/") and not normalized.startswith(evidence_port.tmp_root())
     ):
         return ""
     return normalized
@@ -313,7 +313,7 @@ def _cases(
                 for fact in writes_by_path.get(
                     (candidate["tenant"], candidate["device"], candidate["path"]), []
                 )
-                if candidate["path"].startswith(TMP_ROOT)
+                if candidate["path"].startswith(get_telemetry_evidence_port().tmp_root())
                 and links.same_file(fact, candidate)
                 and _same_process(fact, generation)
                 and fact["path"] == candidate["path"]
@@ -414,8 +414,8 @@ def _cases(
         ]
         steps[1].update(
             **(
-                {"file_scope": file_scope(execution["path"])}
-                if not execution["path"].startswith(TMP_ROOT)
+                {"file_scope": get_telemetry_evidence_port().file_scope(execution["path"])}
+                if not execution["path"].startswith(get_telemetry_evidence_port().tmp_root())
                 else {}
             ),
             execution_status="observed",
@@ -545,7 +545,7 @@ def _cases(
                     "temporary": "临时目录",
                     "application": "应用数据目录",
                     "storage": "应用存储目录",
-                }[file_scope(execution["path"])]
+                }[get_telemetry_evidence_port().file_scope(execution["path"])]
                 + ("执行 " if ordered else "行为共现 ")
                 + execution["path"],
                 "strength": strength,
@@ -607,7 +607,7 @@ def _pending(facts: list[dict[str, Any]], unknown=()) -> list[dict[str, Any]]:
             reason = fact["denial"]
         elif fact["observation_id"] in unknown:
             reason = "object_unknown"
-        elif fact["subject_observation"] in CANDIDATES:
+        elif fact["subject_observation"] in get_telemetry_evidence_port().writer_candidates():
             reason = fact["subject_observation"]
         elif fact["timing"] == "live_lookup":
             reason = "live_lookup"
@@ -989,7 +989,10 @@ async def _insert_pending(session: AsyncSession, notes: list[dict[str, Any]]) ->
 
 
 def _candidate_only(fact: dict[str, Any]) -> bool:
-    return fact["subject_observation"] in CANDIDATES or fact["timing"] == "live_lookup"
+    return (
+        fact["subject_observation"] in get_telemetry_evidence_port().writer_candidates()
+        or fact["timing"] == "live_lookup"
+    )
 
 
 def _strength(fact: dict[str, Any]) -> str:

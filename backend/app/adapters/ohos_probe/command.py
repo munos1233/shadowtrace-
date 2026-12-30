@@ -9,6 +9,7 @@ import re
 import time
 from typing import Any
 
+from app.adapters.contracts import EndpointCommandValidationError
 from app.adapters.ohos_probe.protocol import normalize_ndjson_frame
 
 IOC_UPDATE_OPERATION = "UPDATE_IOC_RULES"
@@ -154,7 +155,7 @@ LEGACY_FORBIDDEN_TOOLS: frozenset[str] = frozenset(f"{a}_{b}" for a, b in _LEGAC
 MANUAL_FALLBACK_TEXT = "无自动动作，等待人工"
 
 
-class ProbeCommandValidationError(ValueError):
+class ProbeCommandValidationError(EndpointCommandValidationError):
     """Raised when a probe disposal operation or COMMAND payload violates Section 5 / 6.3."""
 
 

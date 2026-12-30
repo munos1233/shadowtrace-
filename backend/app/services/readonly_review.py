@@ -14,8 +14,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.ohos_probe import ransomware
-from app.adapters.ohos_probe.translator import normalized_boot_id
+from app.adapters.contracts import get_telemetry_evidence_port
 from app.core.config import get_settings
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
@@ -288,6 +287,8 @@ async def source_readiness(session: AsyncSession, event: Any) -> SourceReadiness
     conflict = dup_conflicts
     raw_anchor = source.raw_payload if isinstance(source.raw_payload, dict) else {}
     norm_anchor = source.normalized if isinstance(source.normalized, dict) else {}
+    evidence_port = get_telemetry_evidence_port()
+    normalized_boot_id = evidence_port.normalized_boot_id
     boot = normalized_boot_id(raw_anchor.get("bootId")) or normalized_boot_id(
         norm_anchor.get("boot_id")
     )
@@ -316,8 +317,13 @@ async def source_readiness(session: AsyncSession, event: Any) -> SourceReadiness
                 continue
         arrived += 1
     ready = arrived == len(ids) and conflict == 0
-    if ready and boot and ransomware._window(source, {"connector_id": source.connector_id}, boot) is not None:
-        evidence = await ransomware.inspect_activity(
+    if (
+        ready
+        and boot
+        and evidence_port.ransomware_window(source, {"connector_id": source.connector_id}, boot)
+        is not None
+    ):
+        evidence = await evidence_port.inspect_ransomware_activity(
             session,
             {
                 "source_tenant_id": source.source_tenant_id,
@@ -724,14 +730,13 @@ async def _model_assessment(
     mode = str(getattr(settings, "llm_mode", "mock") or "mock").strip().lower()
     if mode == "mock":
         return None
-    from app.adapters.ohos_probe.timeline import read_probe_timeline
     from app.api.v1.deps import _get_redis, _get_wm
     from app.core.llm.factory import get_llm_client
     from app.orchestration.convergence_guard import ConvergenceGuard
     from app.services.budget_service import BudgetService
     from app.services.probe_review import assess, snapshot
 
-    timeline = await read_probe_timeline(event.event_id)
+    timeline = await get_telemetry_evidence_port().read_timeline(event.event_id)
     if timeline is None or not timeline.entries:
         raise RuntimeError("probe_timeline_unavailable")
     current, _attestable = snapshot(timeline, [], str(_device(event)[1]), event.event_id)

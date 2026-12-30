@@ -11,8 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.adapters.ohos_probe.file_writer import CANDIDATES
-from app.adapters.ohos_probe.timeline import ProbeTimeline
+from app.adapters.contracts import EndpointTimelineView, get_telemetry_evidence_port
 from app.core.llm.base import LLMMessage
 
 IDENTITY_LINKS = frozenset({"same_execution", "same_process", "parent_child"})
@@ -37,7 +36,7 @@ def digest(data: object) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def timeline_gaps(timeline: ProbeTimeline) -> list[str]:
+def timeline_gaps(timeline: EndpointTimelineView) -> list[str]:
     anchor = timeline.entries[0][0]
     related = [entry for entry, _ in timeline.entries[1:]]
     linked = [entry for entry in related if entry.relationship in IDENTITY_LINKS]
@@ -63,7 +62,7 @@ def timeline_gaps(timeline: ProbeTimeline) -> list[str]:
     ):
         gaps.append("certificate")
     if (
-        anchor.subject_observation in CANDIDATES
+        anchor.subject_observation in get_telemetry_evidence_port().writer_candidates()
         or anchor.process_identity_timing == "live_lookup"
     ):
         gaps.append("weak_subject")
@@ -145,7 +144,7 @@ def _observations(entry) -> list[str]:
     if entry.subject_observation in (
         "kernel_event",
         "proc_snapshot",
-        *CANDIDATES,
+        *get_telemetry_evidence_port().writer_candidates(),
         "unattributed",
     ):
         flags.add(entry.subject_observation)
@@ -171,7 +170,7 @@ def _observations(entry) -> list[str]:
 
 
 def snapshot(
-    timeline: ProbeTimeline,
+    timeline: EndpointTimelineView,
     receipts: list[dict],
     device: str,
     event_id: str,

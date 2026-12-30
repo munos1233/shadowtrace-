@@ -16,10 +16,10 @@ from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.action_params import (
-    ground_probe_proposal,
-    looks_like_bundle_name,
-    probe_action_targets,
+from app.adapters.contracts import (
+    get_endpoint_disposition_port,
+    get_operation_catalog_port,
+    get_parameter_view_port,
 )
 from app.agents.base import BaseAgent
 from app.agents.prompts.response_prompt import (
@@ -76,7 +76,6 @@ from app.models.tool_meta import (
     ToolMeta,
 )
 from app.models.workflow import FP_HIGH_THRESHOLD
-from app.services import parameter_view
 from app.services.context_service import append_context_journal_in_session
 from app.services.playbook_approval_binding import (
     compute_playbook_binding_hash,
@@ -601,7 +600,7 @@ def expand_rule_candidates(
             tool_index=index,
             include_internal_ip=include_internal_ip,
         )
-        probe_rows = probe_action_targets(
+        probe_rows = get_operation_catalog_port().action_targets(
             rule.tool_name,
             entities,
             include_internal_ip=include_internal_ip,
@@ -668,7 +667,7 @@ def candidates_from_playbook(
             tool_index=index,
             include_internal_ip=playbook.event_type is EventType.B1_DSOFTBUS,
         )
-        probe_rows = probe_action_targets(
+        probe_rows = get_operation_catalog_port().action_targets(
             step.tool_name,
             entities,
             include_internal_ip=playbook.event_type is EventType.B1_DSOFTBUS,
@@ -734,14 +733,14 @@ def _filter_probe_category_actions(
     entities: Any,
 ) -> list[Any]:
     """Drop probe operations the event category is not allowed to store."""
-    from app.adapters.ohos_probe.command import (
-        filter_actions_for_category,
-        strip_legacy_enterprise_actions,
-    )
-    from app.adapters.ohos_probe.translator import PROBE_CATEGORIES
+    catalog_port = get_operation_catalog_port()
+    filter_actions_for_category = catalog_port.filter_actions_for_category
+    strip_legacy_enterprise_actions = catalog_port.strip_legacy_enterprise_actions
+    looks_like_bundle_name = catalog_port.looks_like_bundle_name
+    probe_categories = catalog_port.event_categories()
 
     category = event_type.value if hasattr(event_type, "value") else str(event_type or "")
-    if category not in PROBE_CATEGORIES:
+    if category not in probe_categories:
         return candidates
     has_bundle = any(
         looks_like_bundle_name((getattr(proc, "attributes", None) or {}).get("bundle_name"))
@@ -911,20 +910,17 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         ):
             return candidates
         connector_id = getattr(source_locator, "connector_id", None)
-        from app.adapters.ohos_probe.operation_catalog import (
-            OPERATIONS, operation_catalog, target_capability_denial,
-        )
-        from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
-
+        catalog_port = get_operation_catalog_port()
+        operations = catalog_port.operations()
         device = (
-            get_ohos_probe_session_manager().get_session(connector_id)
+            get_endpoint_disposition_port().get_session_manager().get_session(connector_id)
             if isinstance(connector_id, str) and connector_id else None
         )
-        catalog = operation_catalog(device)
+        catalog = catalog_port.operation_catalog(device)
         kept: list[Any] = []
         for candidate in candidates:
             name = str(getattr(candidate, "tool_name", "") or "")
-            if name in OPERATIONS and target_capability_denial(
+            if name in operations and catalog_port.target_capability_denial(
                 catalog, name, getattr(candidate, "parameters", None)
             ):
                 continue
@@ -979,9 +975,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             event_type=event_type,
             entities=entities,
         )
-        from app.adapters.ohos_probe.command import strip_legacy_enterprise_actions
-
-        strategy = strip_legacy_enterprise_actions(strategy)
+        strategy = get_operation_catalog_port().strip_legacy_enterprise_actions(strategy)
         # ISSUE-248: evidence sufficiency has priority over containment alignment.
         # collection_failed / zero-evidence evidence_limited must not encourage
         # or retain L2+ actions even when risk_score/severity floors are high.
@@ -1282,7 +1276,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             try:
                 raw_snapshot = await self.working_memory.read(input.event_id, "source_snapshot")
                 if isinstance(raw_snapshot, dict):
-                    source_snapshot = parameter_view.safe_snapshot(raw_snapshot)
+                    source_snapshot = get_parameter_view_port().safe_snapshot(raw_snapshot)
             except Exception:
                 logger.debug("optional WM read failed key=source_snapshot", exc_info=True)
         raw_alert_snapshot: dict[str, Any] | None = None
@@ -1293,7 +1287,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                     event = await getter(input.event_id)
                     snapshot = getattr(event, "raw_alert_snapshot", None)
                     if isinstance(snapshot, dict):
-                        raw_alert_snapshot = parameter_view.safe_snapshot(snapshot)
+                        raw_alert_snapshot = get_parameter_view_port().safe_snapshot(snapshot)
                 except Exception:
                     logger.debug(
                         "event_service.get_event failed for scenario resolve",
@@ -1357,7 +1351,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                 continue
             params = dict(item.parameters or {})
             params.pop(_EXPLICIT_SOURCE_BLOCK_PARAM, None)
-            grounded = ground_probe_proposal(
+            grounded = get_operation_catalog_port().ground_proposal(
                 tool_name,
                 item.target_type,
                 item.target,

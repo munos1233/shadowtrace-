@@ -27,7 +27,7 @@ from app.models.enums import (
     WritebackReadiness,
 )
 from app.models.security_event import EventSummary, SecurityEvent
-from app.services import parameter_view
+from app.adapters.contracts import get_parameter_view_port
 from app.services.classification_source import derive_classification_source
 from app.services.writeback_event_projection import (
     load_writeback_rows,
@@ -179,7 +179,7 @@ def event_summary_from_security_event(row: orm.SecurityEvent) -> EventSummary:
     return EventSummary(
         event_id=row.event_id,
         event_type=EventType(row.event_type),
-        title=parameter_view.TITLE if parameter_view.is_parameter(getattr(row, "raw_alert_snapshot", None)) else row.title,
+        title=get_parameter_view_port().redacted_title if get_parameter_view_port().is_parameter(getattr(row, "raw_alert_snapshot", None)) else row.title,
         status=EventStatus(row.status),
         severity=Severity(row.severity),
         risk_score=row.risk_score,
@@ -271,7 +271,7 @@ def _assemble_event_context(raw: dict[str, Any]) -> EventContext:
     dict persisted by the journal/Redis/snapshot paths validates directly."""
     payload = {k: v for k, v in raw.items() if k in CONTEXT_FIELD_NAMES}
     base = _default_context_dict()
-    base.update(parameter_view.safe_context(payload))
+    base.update(get_parameter_view_port().safe_context(payload))
     return EventContext.model_validate(base)
 
 
@@ -378,7 +378,7 @@ class EventContextStore:
                     ctx = await self.rebuild_context(event_id)
                     return getattr(ctx, key)
                 value = RedisClient.loads(raw)
-                return parameter_view.safe_snapshot(value) if key == "source_snapshot" else value
+                return get_parameter_view_port().safe_snapshot(value) if key == "source_snapshot" else value
             ctx = await self.rebuild_context(event_id)
             return getattr(ctx, key)
 
@@ -928,7 +928,7 @@ class EventContextStore:
             return None, 0
         value = self._unwrap_journal_value(row[0])
         if key == "source_snapshot":
-            value = parameter_view.safe_snapshot(value)
+            value = get_parameter_view_port().safe_snapshot(value)
         return value, int(row[1])
 
     async def _load_current_field_versions(self, event_id: str) -> dict[str, int]:

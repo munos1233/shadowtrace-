@@ -19,12 +19,13 @@ import asyncio
 import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.adapters.contracts import DEFAULT_CLOSE_STRATEGY, CloseStrategy
 from app.core.auth import ROLE_ADMIN, AuthorizationError, Principal
 from app.core.errors import (
     EventNotFoundError,
@@ -68,7 +69,14 @@ from app.services.side_effect_convergence import (
     build_side_effect_convergence_summary,
     reconcile_stale_executions_before_close,
 )
-from app.services.writeback_close_gate import build_closed_gate_actions
+from app.services.writeback_close_gate import (
+    build_closed_gate_actions,
+    requires_remote_status_writeback,
+    resolve_event_close_strategy,
+)
+
+if TYPE_CHECKING:
+    from app.adapters.registry import DispositionAdapterRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +168,7 @@ async def _build_authoritative_context(
     row: orm.SecurityEvent,
     caller_context: TransitionContext | None,
     *,
-    local_probe_close: bool = False,
+    close_strategy: CloseStrategy = DEFAULT_CLOSE_STRATEGY,
 ) -> TransitionContext:
     """Rebuild trusted transition gates from PostgreSQL.
 
@@ -230,7 +238,7 @@ async def _build_authoritative_context(
         event_id,
         current_revision=current_revision,
         disposition_policy=DispositionPolicy(row.disposition_policy),
-        skip_vendor_terminal=local_probe_close,
+        skip_vendor_terminal=not requires_remote_status_writeback(close_strategy),
     )
 
     # Derive disposition_is_mock from active config (ISSUE-227 CLOSED gate).
@@ -247,7 +255,7 @@ async def _build_authoritative_context(
         response_actions_are_disposition_only=response_actions_are_disposition_only,
         has_entity_side_effect_actions=has_entity_side_effect_actions,
         report_exists=report_exists,
-        local_probe_close=local_probe_close,
+        close_strategy=close_strategy,
         force_close=False,
         applicable_required_actions=applicable_required_actions,
         terminal_event_writeback=terminal_event_writeback,
@@ -392,12 +400,14 @@ class StateMachineService:
         event_bus: EventBus | None = None,
         audit_log: EventAuditLogService | None = None,
         degraded_flags: DegradedFlagService | None = None,
+        disposition_registry: DispositionAdapterRegistry | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._store = store
         self._bus = event_bus
         self._audit_log = audit_log
         self._degraded = degraded_flags
+        self._disposition_registry = disposition_registry
         self._projection_locks: dict[str, asyncio.Lock] = {}
 
     def _projection_lock(self, event_id: str) -> asyncio.Lock:
@@ -473,10 +483,28 @@ class StateMachineService:
 
                 # 2. Build authoritative TransitionContext from DB state.
                 reference = row.creation_source_ref or {}
-                native_probe = reference.get("source_product") in ("ohos_edr_probe", "ohos_probe")
-                local_close = target is EventStatus.CLOSED and native_probe and op.startswith("principal:")
+                source_product = (
+                    reference.get("source_product") if isinstance(reference, dict) else None
+                )
+                adapter_strategy = resolve_event_close_strategy(
+                    source_product,
+                    disposition_registry=self._disposition_registry,
+                )
+                effective_close_strategy: CloseStrategy = (
+                    "local_verified_close"
+                    if (
+                        target is EventStatus.CLOSED
+                        and adapter_strategy == "local_verified_close"
+                        and op.startswith("principal:")
+                    )
+                    else DEFAULT_CLOSE_STRATEGY
+                )
                 authoritative_ctx = await _build_authoritative_context(
-                    session, event_id, row, context, local_probe_close=local_close,
+                    session,
+                    event_id,
+                    row,
+                    context,
+                    close_strategy=effective_close_strategy,
                 )
 
                 # 3. Validate the edge.

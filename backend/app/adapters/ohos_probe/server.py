@@ -417,6 +417,7 @@ class OhosProbeSessionManager:
         self._ioc_revision: dict[str, int] = {}
         self._ioc_commands: dict[str, str] = {}
         self.on_ioc_version: Callable[[str, str], Awaitable[None]] | None = None
+        self.on_session_event: Callable[[str, str, bool], Awaitable[None]] | None = None
         self._device_ioc_state: dict[str, dict[str, Any]] = {}
         # P0-04：四态基线。_device_ioc_state 是"计划/期望"文档（组装基线，发包累积）；
         # 已发未确认、已确认（读回一致才推进）、漂移分别记录，计划不得冒充已确认。
@@ -706,10 +707,19 @@ class OhosProbeSessionManager:
                     session.heartbeat_received_at = None
                 if peer_address:
                     session.peer_address = peer_address
+        if self.on_session_event is not None and writer is not None:
+            try:
+                await asyncio.wait_for(
+                    self.on_session_event("connected", device_id, True),
+                    timeout=1.0,
+                )
+            except Exception:
+                logger.debug("probe session connect hook failed", exc_info=True)
         return True
 
     async def mark_disconnected(self, device_id: str, *, conn_token: str) -> None:
         """Mark *device_id* disconnected only if *conn_token* is still the active connection."""
+        disconnected = False
         async with self._lock:
             current_token = self._conn_tokens.get(device_id)
             if current_token != conn_token:
@@ -723,6 +733,15 @@ class OhosProbeSessionManager:
                 session.connected = False
             self._mark_state_dirty_locked()
             self._maybe_persist_locked(int(datetime.now(UTC).timestamp() * 1000))
+            disconnected = True
+        if disconnected and self.on_session_event is not None:
+            try:
+                await asyncio.wait_for(
+                    self.on_session_event("disconnected", device_id, False),
+                    timeout=1.0,
+                )
+            except Exception:
+                logger.debug("probe session disconnect hook failed", exc_info=True)
 
     async def release_connection(self, conn_token: str) -> None:
         """Drop every device still bound to this connection."""
@@ -1947,6 +1966,8 @@ class OhosProbeTCPServer:
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._timeout_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
+        self._dispatch_wakeup: asyncio.Event | None = None
+        self._dispatch_poll_interval_s: float = 1.0
         self.on_signature_sweep: Callable[[str | None], Awaitable[str | None]] | None = None
         self.on_dispatch_tick: Callable[[OhosProbeSessionManager, float], Awaitable[None]] | None = None
         self.bind_error: str | None = None
@@ -2074,13 +2095,26 @@ class OhosProbeTCPServer:
                 except Exception:
                     logger.exception("异步补证恢复失败，下一轮重试")
 
+    def trigger_dispatch_wakeup(self) -> None:
+        """Wake the PG outbox dispatch loop immediately (e.g. from Redis pub/sub)."""
+        if self._dispatch_wakeup is not None:
+            self._dispatch_wakeup.set()
+
     async def _dispatch_loop(self) -> None:
+        self._dispatch_wakeup = asyncio.Event()
         while self.on_dispatch_tick is not None:
             try:
                 await self.on_dispatch_tick(self.session_manager, self.command_timeout_s)
             except Exception:
                 logger.exception("探针网关 outbox 轮询失败")
-            await asyncio.sleep(1)
+            try:
+                await asyncio.wait_for(
+                    self._dispatch_wakeup.wait(),
+                    timeout=self._dispatch_poll_interval_s,
+                )
+            except TimeoutError:
+                pass
+            self._dispatch_wakeup.clear()
 
     async def _handle_client(
         self,

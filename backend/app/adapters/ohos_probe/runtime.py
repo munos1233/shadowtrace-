@@ -73,7 +73,19 @@ def install_probe_hooks(server: OhosProbeTCPServer) -> None:
         async with (await get_dispatcher())._factory() as db, db.begin():
             await observe_version(db, device, version)
 
+    async def observe_session_event(event_kind: str, device: str, connected: bool) -> None:
+        from app.adapters.ohos_probe.gateway_bus import publish_probe_session_event
+        from app.api.v1 import deps
+
+        await publish_probe_session_event(
+            deps._get_redis(),
+            event_kind=event_kind,
+            device_id=device,
+            connected=connected,
+        )
+
     server.session_manager.on_ioc_version = observe_ioc
+    server.session_manager.on_session_event = observe_session_event
     server.session_manager.set_approved_receipt_callback(receive_approved)
     from app.adapters.ohos_probe.signature_merge import sweep_signatures
 

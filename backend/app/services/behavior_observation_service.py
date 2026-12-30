@@ -27,7 +27,7 @@ from app.models.behavior_observation import (
     BehaviorObservationQuery,
     BehaviorObservationSourceRef,
 )
-from app.services import parameter_view
+from app.adapters.contracts import get_parameter_view_port
 from app.services.behavior_observation_resolver import (
     SCOPE_CONNECTOR_UNBOUND_ERROR,
     DetectionScopeBinding,
@@ -60,7 +60,7 @@ def _row_to_projection_failure(
 
 
 def _row_to_observation(row: orm.BehaviorObservation) -> BehaviorObservation:
-    parameter = parameter_view.is_parameter(row.normalized_attributes)
+    parameter = get_parameter_view_port().is_parameter(row.normalized_attributes)
     return BehaviorObservation(
         observation_id=row.observation_id,
         source_tenant_id=row.source_tenant_id,
@@ -75,7 +75,7 @@ def _row_to_observation(row: orm.BehaviorObservation) -> BehaviorObservation:
         ],
         action=row.action,
         category=row.category,
-        normalized_attributes=parameter_view.safe_fields(dict(row.normalized_attributes or {})),
+        normalized_attributes=get_parameter_view_port().safe_fields(dict(row.normalized_attributes or {})),
         detection_score=row.detection_score,
         schema_version=row.schema_version,
         projection_schema_version=row.projection_schema_version,

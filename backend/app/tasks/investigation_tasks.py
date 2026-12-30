@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import Any, NoReturn
+from collections.abc import Awaitable
+from typing import Any, NoReturn, TypeVar
 
 from celery import uuid as celery_uuid
 from celery.exceptions import SoftTimeLimitExceeded
@@ -54,13 +55,19 @@ TASK_META_PREFIX = "shadowtrace:celery:task:"
 TASK_META_TTL_SECONDS = 86_400
 
 
-def _release_celery_task_loop_resources() -> None:
-    """Strategy B (#623 / ISSUE-252): drop loop-bound clients after each asyncio.run task.
+_T = TypeVar("_T")
 
-    Must discard redis.asyncio clients (and redis-backed singletons) — not only the
-    investigation stack — otherwise the next task hits ``Event loop is closed`` on
-    checkpoint persist/load and sticks in memory_fallback.
-    """
+
+async def _with_loop_scope(coro: Awaitable[_T]) -> _T:
+    """Bind a per-loop RuntimeContainer scope and deterministically close it before exit."""
+    from app.core.container import runtime_loop_scope
+
+    async with runtime_loop_scope():
+        return await coro
+
+
+def _release_celery_task_loop_resources() -> None:
+    """Drop loop-bound RuntimeContainer resources after each asyncio.run task."""
     from app.api.v1.deps import (
         reset_investigation_stack_cache,
         reset_loop_bound_redis_resources,
@@ -730,23 +737,27 @@ def run_investigation(
     try:
         try:
             result = asyncio.run(
-                _run_investigation_body(
-                    event_id,
-                    include_response_execution=bool(include_response_execution),
-                    generate_report=bool(generate_report),
-                    owner_id=resolved_owner,
-                    task_id=task_id,
-                    redelivered=redelivered or resume_from_checkpoint,
-                    lease_acquired=lease_acquired,
-                    request_headers=request_headers,
+                _with_loop_scope(
+                    _run_investigation_body(
+                        event_id,
+                        include_response_execution=bool(include_response_execution),
+                        generate_report=bool(generate_report),
+                        owner_id=resolved_owner,
+                        task_id=task_id,
+                        redelivered=redelivered or resume_from_checkpoint,
+                        lease_acquired=lease_acquired,
+                        request_headers=request_headers,
+                    )
                 )
             )
             if intent_id:
                 asyncio.run(
-                    _finalize_intent_from_result(
-                        intent_id,
-                        result,
-                        broker_task_id=task_id,
+                    _with_loop_scope(
+                        _finalize_intent_from_result(
+                            intent_id,
+                            result,
+                            broker_task_id=task_id,
+                        )
                     )
                 )
             return result
@@ -755,11 +766,13 @@ def run_investigation(
     except SoftTimeLimitExceeded:
         logger.warning("run_investigation soft time limit exceeded for event=%s", event_id)
         asyncio.run(
-            _handle_soft_time_limit_exceeded(
-                event_id,
-                resolved_owner=resolved_owner,
-                intent_id=intent_id,
-                broker_task_id=task_id,
+            _with_loop_scope(
+                _handle_soft_time_limit_exceeded(
+                    event_id,
+                    resolved_owner=resolved_owner,
+                    intent_id=intent_id,
+                    broker_task_id=task_id,
+                )
             )
         )
         raise
@@ -1079,22 +1092,26 @@ def run_analysis_only_investigation(
     try:
         try:
             result = asyncio.run(
-                _run_analysis_only_body(
-                    event_id,
-                    generate_report=bool(generate_report),
-                    owner_id=resolved_owner,
-                    task_id=task_id,
-                    redelivered=redelivered or resume_from_checkpoint,
-                    lease_acquired=lease_acquired,
-                    request_headers=request_headers,
+                _with_loop_scope(
+                    _run_analysis_only_body(
+                        event_id,
+                        generate_report=bool(generate_report),
+                        owner_id=resolved_owner,
+                        task_id=task_id,
+                        redelivered=redelivered or resume_from_checkpoint,
+                        lease_acquired=lease_acquired,
+                        request_headers=request_headers,
+                    )
                 )
             )
             if intent_id:
                 asyncio.run(
-                    _finalize_intent_from_result(
-                        intent_id,
-                        result,
-                        broker_task_id=task_id,
+                    _with_loop_scope(
+                        _finalize_intent_from_result(
+                            intent_id,
+                            result,
+                            broker_task_id=task_id,
+                        )
                     )
                 )
             return result
@@ -1103,11 +1120,13 @@ def run_analysis_only_investigation(
     except SoftTimeLimitExceeded:
         logger.warning("run_analysis_only soft time limit exceeded for event=%s", event_id)
         asyncio.run(
-            _handle_soft_time_limit_exceeded(
-                event_id,
-                resolved_owner=resolved_owner,
-                intent_id=intent_id,
-                broker_task_id=task_id,
+            _with_loop_scope(
+                _handle_soft_time_limit_exceeded(
+                    event_id,
+                    resolved_owner=resolved_owner,
+                    intent_id=intent_id,
+                    broker_task_id=task_id,
+                )
             )
         )
         raise

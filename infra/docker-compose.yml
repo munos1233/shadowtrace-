@@ -56,10 +56,11 @@ services:
       OHOS_PROBE_TOKEN: ${OHOS_PROBE_TOKEN:-}
       OHOS_PROBE_DEVICE_REGISTRY: ${OHOS_PROBE_DEVICE_REGISTRY:-}
       OHOS_PROBE_DEVICES: ${OHOS_PROBE_DEVICES:-}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
       NEO4J_ENABLED: "false"
       TASK_MODE: ${TASK_MODE:-background}
       CELERY_BROKER_URL: redis://redis:6379/0
-      DEV_AUTH_TOKENS: '{"bootstrap-token":{"subject":"bootstrap","roles":["analyst","admin","approver","disposition_operator"],"tenant_id":"tenant-a"},"e2e-token":{"subject":"e2e-operator","display_name":"E2E Operator","roles":["analyst","approver"],"tenant_id":"tenant-a"}}'
+      DEV_AUTH_TOKENS: '{"bootstrap-token":{"subject":"bootstrap","roles":["analyst","admin","approver","disposition_operator"],"tenant_id":"ohos"},"e2e-token":{"subject":"e2e-operator","display_name":"E2E Operator","roles":["analyst","approver"],"tenant_id":"ohos"}}'
       SEED_PLAYBOOK_RELEASE: ${SEED_PLAYBOOK_RELEASE:-true}
       PLAYBOOK_REQUIRED: ${PLAYBOOK_REQUIRED:-false}
       CHANGE_WINDOW_BASELINE_PATH: /app/data/organization/change_windows.json

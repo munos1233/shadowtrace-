@@ -475,7 +475,11 @@ def _required_target(response):
 
 
 async def _response(db, row, principal, scope, command):
-    from app.adapters.ohos_probe.approval_scope import latest_approval, pin
+    from app.adapters.contracts import get_endpoint_disposition_port
+
+    disposition_port = get_endpoint_disposition_port()
+    latest_approval = disposition_port.latest_approval
+    pin = disposition_port.pin_approval
     from app.api.v1.connectors import _probe_receipt_views
     from app.core.probe_access import probe_action_digest
 
@@ -529,12 +533,16 @@ async def _response(db, row, principal, scope, command):
         raise deny
     watch_digest = None
     if operations == ["UPDATE_WATCH_DIRS"]:
-        from app.adapters.ohos_probe.adapter import _command_body
-        from app.adapters.ohos_probe.command import (
-            ProbeCommandValidationError,
-            validate_and_normalize_operation,
+        from app.adapters.contracts import (
+            EndpointCommandValidationError,
+            get_endpoint_disposition_port,
+            get_operation_catalog_port,
         )
-        from app.adapters.ohos_probe.watch_readback import target as watch_target
+
+        catalog_port = get_operation_catalog_port()
+        _command_body = catalog_port.command_body
+        validate_and_normalize_operation = catalog_port.validate_and_normalize_operation
+        watch_target = get_endpoint_disposition_port().watch_readback_target
 
         # 重新审批后命令编号可变，但新增与移除共用操作名，必须核对方向和目录。
         try:
@@ -542,7 +550,7 @@ async def _response(db, row, principal, scope, command):
                 action.tool_name, action.parameters or {}, f"{action.target_type}:{action.target}"
             )
             normalized = validate_and_normalize_operation(action.tool_name, approved[0]["params"])
-        except ProbeCommandValidationError as exc:
+        except EndpointCommandValidationError as exc:
             raise deny from exc
         watch = watch_target(body["operations"][0])
         if not watch or watch != watch_target(normalized):

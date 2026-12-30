@@ -4,7 +4,7 @@ import re
 
 from sqlalchemy import case, select
 
-from app.adapters.ohos_probe.exec_revision import logical_id, withdrawn
+from app.adapters.contracts import get_telemetry_evidence_port
 from app.db.models import BehaviorObservation as Obs
 from app.db.models import ProbeIncident as Case
 from app.db.models import SecurityEvent as Alert
@@ -73,8 +73,8 @@ def _identity(row, raw, *, mapping):
         return None
     if (
         raw.get("deviceId") != row.connector_id
-        or logical_id(raw) != row.source_object_id
-        or withdrawn(raw)
+        or get_telemetry_evidence_port().logical_id(raw) != row.source_object_id
+        or get_telemetry_evidence_port().withdrawn(raw)
         or payload.get("subjectObservation") == "fd_candidate"
         or payload.get("processIdentityTiming") == "live_lookup"
     ):

@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.ohos_probe.operation_catalog import OPERATIONS
+from app.adapters.contracts import (
+    get_endpoint_disposition_port,
+    get_operation_catalog_port,
+)
 from app.core.auth import Principal
 from app.core.config import get_settings
 from app.core.probe_access import PROBE_PRODUCTS, probe_action_digest
@@ -187,7 +190,7 @@ def _probe_requires_operator(action: Action) -> bool:
         action.execution_owner is ExecutionOwner.XDR_MANAGED
         and source is not None
         and source.source_product in PROBE_PRODUCTS
-        and action.tool_name in OPERATIONS
+        and action.tool_name in get_operation_catalog_port().operations()
     )
 
 
@@ -357,9 +360,7 @@ class ApprovalEngine:
         self._state_machine = state_machine
         self._context_store = context_store
         if capability_manifest is None:
-            from app.adapters.ohos_probe.adapter import probe_capability_manifest
-
-            self._manifest = probe_capability_manifest()
+            self._manifest = get_operation_catalog_port().capability_manifest()
         else:
             self._manifest = capability_manifest
         self._resume = resume_investigation
@@ -508,9 +509,12 @@ class ApprovalEngine:
                 if row.status != ActionStatus.WAITING_APPROVAL.value:
                     return
                 record = await self._load_record_row(session, action_id, approval_cycle)
-                from app.adapters.ohos_probe.approval_scope import latest_approval
-                if (record is None or record.decided_at is not None
-                        or await latest_approval(session, row) is not record):
+                if (
+                    record is None
+                    or record.decided_at is not None
+                    or await get_endpoint_disposition_port().latest_approval(session, row)
+                    is not record
+                ):
                     return
                 now = datetime.now(UTC)
                 record.operator = SYSTEM_TIMEOUT_OPERATOR
@@ -548,9 +552,11 @@ class ApprovalEngine:
             action = await self._load_action_row(session, record.action_id, for_update=True)
             if action is None:
                 continue
-            from app.adapters.ohos_probe.approval_scope import latest_approval
-            if (action.status != ActionStatus.WAITING_APPROVAL.value
-                    or await latest_approval(session, action) is not record):
+            if (
+                action.status != ActionStatus.WAITING_APPROVAL.value
+                or await get_endpoint_disposition_port().latest_approval(session, action)
+                is not record
+            ):
                 continue
             record.operator = SYSTEM_TIMEOUT_OPERATOR
             record.comment = "approval timeout"
@@ -802,8 +808,8 @@ class ApprovalEngine:
                         )
 
                 now = datetime.now(UTC)
-                from app.adapters.ohos_probe.approval_scope import latest_approval
-                if (await latest_approval(session, row) is not record
+                disposition_port = get_endpoint_disposition_port()
+                if (await disposition_port.latest_approval(session, row) is not record
                         or (expected_approval_id is not None and
                             (expected_approval_id or (record.detail or {}).get("reviewed_scope")) and
                             record.approval_id != expected_approval_id)):
@@ -821,9 +827,9 @@ class ApprovalEngine:
                     payload_hash=payload_hash,
                 )
                 if target_status is ActionStatus.APPROVED:
-                    from app.adapters.ohos_probe.dispatch_timing import approval_freeze
-
-                    from app.adapters.ohos_probe.approval_scope import reviewed_scope
+                    disposition_port = get_endpoint_disposition_port()
+                    approval_freeze = disposition_port.approval_freeze
+                    reviewed_scope = disposition_port.reviewed_scope
                     from app.core.probe_access import event_is_in_scope, probe_access_policy
 
                     evt_ref = await session.scalar(select(orm.SecurityEvent.creation_source_ref)
@@ -853,9 +859,9 @@ class ApprovalEngine:
                     )
                     freeze["approval_id"] = record.approval_id
                     if probe and row.tool_name == "UPDATE_IOC_RULES":
-                        from app.adapters.ohos_probe.ioc_state import freeze_baseline
-
-                        freeze["ioc_baseline"] = await freeze_baseline(session, did)
+                        freeze["ioc_baseline"] = (
+                            await get_endpoint_disposition_port().freeze_ioc_baseline(session, did)
+                        )
                     record.detail = {
                         **(record.detail or {}),
                         "probe_action_sha256": probe_action_digest(row),
@@ -978,7 +984,7 @@ class ApprovalEngine:
                 details={"decision_id": decision_id},
             )
         if (replay.detail or {}).get("reviewed_scope") is not None:
-            from app.adapters.ohos_probe.approval_scope import latest_approval
+            latest_approval = get_endpoint_disposition_port().latest_approval
             from app.core.probe_access import probe_dispatch_allowed, probe_access_policy
 
             locator = action_row.disposition_source_ref or {}
@@ -1080,9 +1086,7 @@ class ApprovalEngine:
         }
         source = action.disposition_source_ref
         if source and source.source_product in PROBE_PRODUCTS:
-            from app.adapters.ohos_probe.approval_scope import reviewed_scope
-
-            detail["reviewed_scope"] = await reviewed_scope(
+            detail["reviewed_scope"] = await get_endpoint_disposition_port().reviewed_scope(
                 session, source.connector_id, action.tool_name, action.parameters or {}
             )
         now = datetime.now(UTC)

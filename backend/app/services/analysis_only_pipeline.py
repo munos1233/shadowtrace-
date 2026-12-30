@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Protocol
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -42,20 +41,18 @@ from app.models.agent_io import (
     GraphAgentInput,
     GraphOutput,
     MemoryAgentInput,
-    RAGAgentInput,
     RAGOutput,
     RiskAgentInput,
     RiskAssessment,
     ScoringMode,
-    TriageAgentInput,
     TriageResult,
 )
 from app.models.entities import EntitySet
 from app.models.enums import DispositionPolicy, EventStatus, FinalVerdict
 from app.models.report import InvestigationReport
 from app.models.workflow import TransitionContext
+from app.orchestration.rag_stage import run_rag_stage
 from app.orchestration.triage_input_builder import build_triage_agent_input
-from app.services.agent_task_coordinator import run_risk_score_with_ledger
 from app.services.analysis_only_complete_persistence import (
     persist_analysis_only_complete_authoritative,
 )
@@ -63,7 +60,6 @@ from app.services.event_service import EventService, StateMachinePort
 from app.services.false_positive_matcher import build_fp_close_reason
 from app.services.fp_adjudication_runner import run_post_evidence_fp_adjudication
 from app.services.report_input_builder import build_report_agent_input
-from app.services.tenant_resolution import resolve_tenant_id
 
 logger = logging.getLogger(__name__)
 
@@ -182,52 +178,6 @@ def assert_analysis_only_mode(settings: Settings | None = None) -> None:
         )
 
 
-async def run_rag_stage(
-    rag_agent: _AgentProtocol,
-    *,
-    event_id: str,
-    triage_result: TriageResult,
-    evidence_output: EvidenceOutput,
-    tenant_id: str | None = None,
-    principal: str | None = None,
-    trace_id: str | None = None,
-    source_snapshot: dict[str, Any] | None = None,
-    occurred_at: datetime | None = None,
-) -> tuple[RAGOutput | None, bool]:
-    """Invoke RAGAgent between evidence and risk; never raise to callers."""
-    resolved_tenant = tenant_id or resolve_tenant_id(source_snapshot)
-    try:
-        output = await rag_agent.execute(
-            RAGAgentInput(
-                event_id=event_id,
-                triage_result=triage_result,
-                evidence_output=evidence_output,
-                tenant_id=resolved_tenant,
-                principal=principal,
-                trace_id=trace_id,
-                occurred_at=occurred_at,
-            )
-        )
-        if not isinstance(output, RAGOutput):
-            logger.warning(
-                "RAGAgent returned unexpected type %s for event=%s; degrading",
-                type(output).__name__,
-                event_id,
-            )
-            return None, True
-        return output, bool(output.degraded)
-    except SoftTimeLimitExceeded:
-        # ISSUE-314: soft-limit ownership is task/intent; do not swallow.
-        raise
-    except Exception:
-        logger.warning(
-            "RAGAgent failed for event=%s; continuing without RAG enhancement",
-            event_id,
-            exc_info=True,
-        )
-        return None, True
-
-
 @dataclass
 class _ResumeHydration:
     triage_result: TriageResult | None = None
@@ -293,6 +243,7 @@ class AnalysisOnlyPipeline:
         self._convergence_guard = convergence_guard
         self._output_quality_evaluator = output_quality_evaluator
         self._knowledge_store = knowledge_store
+        self._compiled_graph: Any | None = None
 
         # Back-compat aliases for ISSUE-047 unit tests.
         self.triage_agent = triage_agent
@@ -303,6 +254,44 @@ class AnalysisOnlyPipeline:
         self.report_agent = report_agent
         self.event_service = event_service
         self.settings = settings
+
+    @property
+    def compiled_graph(self) -> Any:
+        """Return the unified LangGraph ``CompiledStateGraph`` for analysis-only mode."""
+        if self._compiled_graph is None:
+            self._compiled_graph = self._build_analysis_graph()
+        return self._compiled_graph
+
+    def _build_analysis_graph(self) -> Any:
+        from app.orchestration.workflow_graph import build_analysis_only_graph
+
+        agents: dict[str, Any] = {
+            "triage_agent": self._triage,
+            "evidence_agent": self._evidence,
+            "risk_agent": self._risk,
+            "report_agent": self._report,
+        }
+        if self._rag is not None:
+            agents["rag_agent"] = self._rag
+        if self._graph is not None:
+            agents["graph_agent"] = self._graph
+        if self._memory_agent is not None:
+            agents["memory_agent"] = self._memory_agent
+        services: dict[str, Any] = {
+            "event_service": self._event_service,
+            "state_machine": self._state_machine,
+            "context_store": self._context_store,
+            "session_factory": self._session_factory,
+            "working_memory": self._working_memory,
+            "degraded_flags": self._degraded_flags,
+            "agent_task_service": self._agent_task_service,
+            "agent_artifact_service": self._agent_artifact_service,
+            "content_projection_service": self._content_projection_service,
+            "convergence_guard": self._convergence_guard,
+            "knowledge_store": self._knowledge_store,
+            "react_enabled": False,
+        }
+        return build_analysis_only_graph(agents, services)
 
     async def run(
         self,
@@ -444,291 +433,102 @@ class AnalysisOnlyPipeline:
             pass
 
         persisted = await self._hydrate_resume_outputs(event_id, allow_resume=allow_resume)
-
-        async def _advance(
-            target: EventStatus,
-            *,
-            context: TransitionContext | None = None,
-            reason: str | None = None,
-        ) -> None:
-            nonlocal stage_cursor
-            if _analysis_stage_at_or_past(stage_cursor, target):
-                return
-            await self._transition(
-                event_id,
-                target,
-                context=context,
-                reason=reason,
-            )
-            stage_cursor = target
-
-        triage_result = persisted.triage_result
-        alert_text = persisted.alert_text or raw_event_summary
-        if triage_result is None:
-            await _advance(
-                EventStatus.TRIAGING,
-                reason="analysis_pipeline:triage_start",
-            )
-
-            if event is not None and self._state_machine is not None and hasattr(event, "title"):
-                triage_result, alert_text = await self._run_triage(event_id, event)
-            else:
-                alert_text = raw_event_summary
-                triage_input = TriageAgentInput(
-                    event_id=event_id,
-                    raw_event_summary=raw_event_summary,
-                    hint_entities=hint_entities if hint_entities is not None else EntitySet(),
-                )
-                triage_result = await self._triage.execute(triage_input)
-                if not isinstance(triage_result, TriageResult):
-                    raise TypeError("TriageAgent must return TriageResult")
-
-        logger.info(
-            "AnalysisOnlyPipeline triage complete event=%s type=%s severity=%s need_inv=%s",
-            event_id,
-            triage_result.event_type.value,
-            triage_result.severity.value,
-            triage_result.need_investigation,
-        )
-
         disposition_policy = DispositionPolicy.NOT_REQUIRED
         if event is not None and hasattr(event, "disposition_policy"):
             disposition_policy = event.disposition_policy
-        already_investigating = _analysis_stage_at_or_past(
-            stage_cursor,
-            EventStatus.COLLECTING_EVIDENCE,
-        )
-        if (
-            not already_investigating
-            and not triage_result.need_investigation
-            and disposition_policy == DispositionPolicy.NOT_REQUIRED
-            and event is not None
-            and self._state_machine is not None
-            and hasattr(event, "title")
-        ):
-            return await self._short_circuit_close(
-                event_id,
-                event,
-                triage_result,
-                generate_report=generate_report,
-            )
 
-        evidence_output = persisted.evidence_output
-        fp_adjudication = persisted.fp_adjudication
-        if evidence_output is None:
-            await _advance(
-                EventStatus.COLLECTING_EVIDENCE,
-                context=TransitionContext(need_investigation=True),
-                reason="analysis_pipeline:evidence_collect",
-            )
-            evidence_output = await self._run_evidence(
-                event_id, triage_result, alert_text=alert_text
-            )
-            fp_adjudication = await self._run_fp_adjudication(
-                event_id,
-                triage_result,
-                evidence_output,
-                event=event,
-            )
+        from typing import cast
 
-        rag_output = persisted.rag_output
-        graph_output = persisted.graph_output
-        rag_degraded = persisted.rag_degraded
-        if rag_output is None or (graph_output is None and self._graph is not None):
-            await _advance(
-                EventStatus.ANALYZING,
-                reason="analysis_pipeline:evidence_analyze",
-            )
-            source_snapshot = (
-                (await self._context_store.get_full_context(event_id)).source_snapshot
-                if self._context_store is not None and event is None
-                else None
-            )
-            if rag_output is None:
-                rag_task = run_rag_stage(
-                    self._rag,
-                    event_id=event_id,
-                    triage_result=triage_result,
-                    evidence_output=evidence_output,
-                    tenant_id=(
-                        event.creation_source_ref.source_tenant_id if event is not None else None
-                    ),
-                    principal="investigation:analysis_only_pipeline",
-                    source_snapshot=source_snapshot,
-                    occurred_at=getattr(event, "occurred_at", None) if event is not None else None,
-                )
-            else:
-                rag_degraded = bool(rag_output.degraded)
+        from langchain_core.runnables import RunnableConfig
 
-                async def _reuse_rag() -> tuple[RAGOutput | None, bool]:
-                    return rag_output, rag_degraded
+        from app.orchestration.graph_state import InvestigationState
+        from app.orchestration.workflow_graph import invoke_investigation_graph
 
-                rag_task = _reuse_rag()
-            if graph_output is None:
-                rag_result, graph_output = await asyncio.gather(
-                    rag_task,
-                    self._run_graph(event_id, evidence_output),
-                )
-                rag_output, rag_degraded = rag_result
-            else:
-                rag_output, rag_degraded = await rag_task
-
-        await _advance(
-            EventStatus.SCORING,
-            reason="analysis_pipeline:risk_score",
-        )
-        risk_assessment = persisted.risk_assessment
-        if risk_assessment is None:
-            tenant_id = None
-            if event is not None:
-                tenant_id = getattr(
-                    getattr(event, "creation_source_ref", None),
-                    "source_tenant_id",
-                    None,
-                )
-            if tenant_id is None and self._context_store is not None:
-                source_snapshot = await self._context_store.get(event_id, "source_snapshot")
-                tenant_id = resolve_tenant_id(source_snapshot)
-            if tenant_id:
-                projection_fields: dict[str, Any] = {
-                    "triage_result": triage_result.model_dump(mode="json"),
-                    "evidence_output": evidence_output.model_dump(mode="json"),
-                }
-                if rag_output is not None:
-                    projection_fields["rag_output"] = rag_output.model_dump(mode="json")
-                if graph_output is not None:
-                    projection_fields["graph_output"] = graph_output.model_dump(mode="json")
-                risk_assessment = await run_risk_score_with_ledger(
-                    self._agent_task_service,
-                    self._agent_artifact_service,
-                    event_id=event_id,
-                    tenant_id=tenant_id,
-                    worker_principal="investigation:analysis_only_pipeline",
-                    idempotency_key=f"risk-score:{event_id}",
-                    content_projection_service=self._content_projection_service,
-                    projection_fields=projection_fields,
-                    execute=lambda: self._run_risk(
-                        event_id,
-                        triage_result,
-                        evidence_output,
-                        rag_output,
-                        graph_output,
-                    ),
-                )
-            else:
-                risk_assessment = await self._run_risk(
-                    event_id,
-                    triage_result,
-                    evidence_output,
-                    rag_output,
-                    graph_output,
-                )
-        final_verdict = await _read_persisted_final_verdict(self._event_service, event_id)
-
-        # ISSUE-242: generate/persist report *before* REPORTING so GET /report
-        # cannot race a status=reporting window with no DB row.
-        report: InvestigationReport | None = persisted.report
-        if generate_report:
-            if report is None:
-                report = await self._generate_and_mark_report(
-                    event_id,
-                    evidence_output,
-                    risk_assessment,
-                )
-        else:
-            await self._persist_report_skipped(event_id)
-
-        await _advance(
-            EventStatus.REPORTING,
-            reason=(
-                "analysis_pipeline:report_generate"
-                if generate_report
-                else "analysis_pipeline:analysis_complete_no_report"
+        initial_state: InvestigationState = {
+            "event_id": event_id,
+            "node_trace": [],
+            "degraded_flags": [],
+            "halted": False,
+            "analysis_only_mode": True,
+            "defer_response_execution": True,
+            "generate_report": generate_report,
+            "disposition_policy": disposition_policy.value,
+            "event_status": (
+                stage_cursor.value if stage_cursor is not None else EventStatus.NEW.value
             ),
-        )
-
-        if not generate_report:
-            await self._persist_analysis_only_complete(event_id)
-            self._schedule_memory_after_analysis(event_id)
-            return AnalysisOnlyPipelineResult(
-                event_id=event_id,
-                triage_result=triage_result,
-                evidence_output=evidence_output,
-                rag_output=rag_output,
-                rag_degraded=rag_degraded,
-                risk_assessment=risk_assessment,
-                report=None,
-                final_verdict=final_verdict,
-                analysis_only_complete=True,
-                status=EventStatus.REPORTING,
-                disposition_policy=disposition_policy.value,
+            "raw_event_summary": persisted.alert_text or raw_event_summary,
+            "short_circuit": False,
+        }
+        if hint_entities is not None:
+            initial_state["hint_entities"] = (
+                hint_entities.model_dump(mode="json")
+                if hasattr(hint_entities, "model_dump")
+                else dict(hint_entities)
             )
-
-        if self._state_machine is not None and self._event_service is not None:
-            event = await self._event_service.get_event(event_id)
-            if event is None:
-                raise ShadowTraceError(
-                    f"event {event_id} disappeared during pipeline execution",
-                    error_code="event_not_found",
+        if event is not None:
+            initial_state["title"] = getattr(event, "title", "") or ""
+            event_type = getattr(event, "event_type", None)
+            if event_type is not None:
+                initial_state["event_type"] = (
+                    event_type.value if hasattr(event_type, "value") else str(event_type)
                 )
-
-            if event.disposition_policy == DispositionPolicy.REQUIRED:
-                logger.info(
-                    "AnalysisOnlyPipeline: event=%s requires disposition, staying at REPORTING",
-                    event_id,
+            severity = getattr(event, "severity", None)
+            if severity is not None:
+                initial_state["severity"] = (
+                    severity.value if hasattr(severity, "value") else str(severity)
                 )
-                await self._persist_analysis_only_complete(event_id)
-                self._schedule_memory_after_analysis(event_id)
-                return AnalysisOnlyPipelineResult(
-                    event_id=event_id,
-                    triage_result=triage_result,
-                    evidence_output=evidence_output,
-                    rag_output=rag_output,
-                    rag_degraded=rag_degraded,
-                    risk_assessment=risk_assessment,
-                    report=report,
-                    final_verdict=final_verdict,
-                    analysis_only_complete=True,
-                    status=EventStatus.REPORTING,
-                    disposition_policy="required",
-                )
+        if persisted.triage_result is not None:
+            initial_state["triage_result"] = persisted.triage_result.model_dump(mode="json")
+            initial_state["need_investigation"] = persisted.triage_result.need_investigation
+        if persisted.evidence_output is not None:
+            initial_state["evidence_output"] = persisted.evidence_output.model_dump(mode="json")
+        if persisted.fp_adjudication is not None:
+            initial_state["fp_adjudication"] = persisted.fp_adjudication
+        if persisted.rag_output is not None:
+            initial_state["rag_output"] = persisted.rag_output.model_dump(mode="json")
+            initial_state["rag_degraded"] = bool(persisted.rag_degraded)
+        if persisted.graph_output is not None:
+            initial_state["graph_output"] = persisted.graph_output.model_dump(mode="json")
+        if persisted.risk_assessment is not None:
+            initial_state["risk_assessment"] = persisted.risk_assessment.model_dump(mode="json")
+        if persisted.report is not None:
+            initial_state["report"] = persisted.report.model_dump(mode="json")
+            initial_state["report_generated"] = True
 
+        graph = self.compiled_graph
+        config: RunnableConfig = cast(RunnableConfig, {"configurable": {"thread_id": event_id}})
+        final_state = await invoke_investigation_graph(graph, initial_state, config)
+
+        triage_result = _parse_persisted(TriageResult, final_state.get("triage_result"))
+        if triage_result is None:
+            raise TypeError("TriageAgent must return TriageResult")
+        evidence_output = _parse_persisted(EvidenceOutput, final_state.get("evidence_output"))
+        rag_output = _parse_persisted(RAGOutput, final_state.get("rag_output"))
+        rag_degraded = bool(final_state.get("rag_degraded", False))
+        risk_assessment = _parse_persisted(RiskAssessment, final_state.get("risk_assessment"))
+        report = _parse_persisted(InvestigationReport, final_state.get("report"))
+        short_circuit = bool(final_state.get("short_circuit", False))
+        final_verdict = await _read_persisted_final_verdict(self._event_service, event_id)
+        if final_verdict is FinalVerdict.NONE and final_state.get("final_verdict"):
+            try:
+                final_verdict = FinalVerdict(str(final_state["final_verdict"]))
+            except ValueError:
+                pass
+
+        result_status: EventStatus | None = None
+        if final_state.get("event_status"):
+            try:
+                result_status = EventStatus(str(final_state["event_status"]))
+            except ValueError:
+                result_status = None
+
+        if self._context_store is not None:
             await self._persist_analysis_only_complete(event_id)
-            await _advance(
-                EventStatus.CLOSED,
-                context=TransitionContext(
-                    need_investigation=triage_result.need_investigation,
-                    recommendation=(
-                        (fp_adjudication or {}).get("recommendation")
-                        if isinstance(fp_adjudication, dict)
-                        else None
-                    ),
-                ),
-                reason=build_fp_close_reason(
-                    await self._read_false_positive_match(event_id),
-                    fp_adjudication=fp_adjudication,
-                    default="analysis_pipeline:complete_not_required",
-                ),
-            )
-            # ISSUE-208: analysis-only auto-close — schedule full CLOSED
-            # consolidation (history_case + fp_rule + profile).
+        if result_status is EventStatus.CLOSED:
             self._schedule_memory_after_close(event_id)
-            return AnalysisOnlyPipelineResult(
-                event_id=event_id,
-                triage_result=triage_result,
-                evidence_output=evidence_output,
-                rag_output=rag_output,
-                rag_degraded=rag_degraded,
-                risk_assessment=risk_assessment,
-                report=report,
-                final_verdict=final_verdict,
-                analysis_only_complete=True,
-                status=EventStatus.CLOSED,
-                disposition_policy="not_required",
-            )
+        elif result_status is EventStatus.REPORTING:
+            self._schedule_memory_after_analysis(event_id)
 
-        await self._persist_analysis_only_complete(event_id)
-        self._schedule_memory_after_analysis(event_id)
         return AnalysisOnlyPipelineResult(
             event_id=event_id,
             triage_result=triage_result,
@@ -736,9 +536,12 @@ class AnalysisOnlyPipeline:
             rag_output=rag_output,
             rag_degraded=rag_degraded,
             risk_assessment=risk_assessment,
-            report=report,
+            report=report if generate_report else None,
             final_verdict=final_verdict,
             analysis_only_complete=True,
+            status=result_status,
+            disposition_policy=disposition_policy.value,
+            short_circuit=short_circuit,
         )
 
     async def _transition(

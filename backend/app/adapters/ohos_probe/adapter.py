@@ -242,6 +242,7 @@ class OhosProbeDispositionAdapter(BaseDispositionAdapter):
     """DispositionAdapter backed by OpenHarmony EDR Probe NDJSON COMMAND & COMMAND_RECEIPT."""
 
     name: str = "ohos_edr_probe"
+    supported_source_products: tuple[str, ...] = ("ohos_edr_probe", "ohos_probe")
 
     def __init__(
         self,
@@ -276,7 +277,11 @@ class OhosProbeDispositionAdapter(BaseDispositionAdapter):
             supports_lookup_by_idempotency=True,
             supports_readback_confirmation=False,
             supports_entity_effect_readback=False,
+            close_strategy="local_verified_close",
         )
+
+    def supports_outbox_staging(self) -> bool:
+        return True
 
     def validate_command(self, command: DispositionCommand) -> None:
         if command.intent_kind is DispositionIntentKind.EVENT_STATUS_UPDATE:
@@ -401,7 +406,7 @@ __all__ = [
 
 
 
-def probe_capability_manifest():
+def probe_capability_manifest() -> Any:
     """仅声明适配器协议能力，具体目标另按当前设备实证复核。"""
     from app.adapters.ohos_probe.command import CATEGORY_ALLOWED_OPERATIONS
     from app.models.disposition import allowed_entity_target_types
@@ -430,6 +435,7 @@ def probe_capability_manifest():
         supports_lookup_by_idempotency=caps.supports_lookup_by_idempotency,
         supports_idempotency=caps.supports_idempotency,
         supports_concurrency_control=caps.supports_concurrency_token,
+        close_strategy=caps.close_strategy,
         allowed_execution_channels=[ExecutionChannel.DISPOSITION_ADAPTER],
         bindings=[CapabilityBindingEntry(intent_kind=submit, operation_code=op,
                                           state=caps.operations[op]) for op in sorted(operations)],

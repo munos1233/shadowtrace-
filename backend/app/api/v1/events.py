@@ -429,10 +429,11 @@ async def _load_side_effect_convergence_fields(
     }
 
 
-def _is_probe_event(event: Any) -> bool:
-    return getattr(getattr(event, "creation_source_ref", None), "source_product", None) in (
-        "ohos_edr_probe", "ohos_probe",
-    )
+def _uses_local_verified_close(event: Any) -> bool:
+    from app.services.writeback_close_gate import resolve_event_close_strategy
+
+    source_product = getattr(getattr(event, "creation_source_ref", None), "source_product", None)
+    return resolve_event_close_strategy(source_product) == "local_verified_close"
 
 
 async def _side_effect_fields_for_event(event: Any) -> SideEffectConvergenceResponseFields:
@@ -442,7 +443,7 @@ async def _side_effect_fields_for_event(event: Any) -> SideEffectConvergenceResp
             event.event_id,
             event_status=event.status,
             disposition_policy=event.disposition_policy,
-            skip_vendor_terminal=_is_probe_event(event),
+            skip_vendor_terminal=_uses_local_verified_close(event),
         )
     except Exception:
         logger.warning(
@@ -468,7 +469,7 @@ async def _side_effect_fields_for_close_response(
             event.event_id,
             event_status=event.status,
             disposition_policy=event.disposition_policy,
-            skip_vendor_terminal=_is_probe_event(event),
+            skip_vendor_terminal=_uses_local_verified_close(event),
         )
     except Exception:
         logger.warning(
@@ -510,7 +511,7 @@ async def _validate_side_effect_convergence_gate(
             event_id,
             current_revision=current_revision,
             disposition_policy=DispositionPolicy.REQUIRED,
-            skip_vendor_terminal=_is_probe_event(event),
+            skip_vendor_terminal=_uses_local_verified_close(event),
         )
     violation = check_gate_applicable_side_effect_convergence(summary)
     if violation is not None:
@@ -552,7 +553,7 @@ async def _validate_writeback_gate(
     ``writeback_pending`` / ``writeback_failed`` / ``writeback_conflict`` apply
     to the shared writeback predicate, not to outboxes still blocking convergence.
     """
-    if event.disposition_policy != DispositionPolicy.REQUIRED or _is_probe_event(event):
+    if event.disposition_policy != DispositionPolicy.REQUIRED or _uses_local_verified_close(event):
         return
 
     from app.api.v1.deps import _get_session_factory
@@ -1089,7 +1090,7 @@ def _guidance_fields(event: Any, settings: Any) -> dict[str, Any]:
         "analysis_only_complete": guidance.analysis_only_complete,
         "execution_substate": guidance.execution_substate,
         "response_phase_state": guidance.response_phase_state,
-        "next_recommended_action": ("close" if _is_probe_event(event) and event.status is EventStatus.REPORTING
+        "next_recommended_action": ("close" if _uses_local_verified_close(event) and event.status is EventStatus.REPORTING
                                     else guidance.next_recommended_action),
         "full_loop_available": guidance.full_loop_available,
         "phase_message": guidance.phase_message,
@@ -1717,7 +1718,7 @@ async def close_event(
     event = await event_service.get_event(event_id)
     if event is None:
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
-    if _is_probe_event(event) and not (body.reason or "").strip():
+    if _uses_local_verified_close(event) and not (body.reason or "").strip():
         raise ValidationError("探针事件结案需填写人工确认原因")
 
     current_status = event.status

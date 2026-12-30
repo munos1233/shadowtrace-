@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.contracts import CloseStrategy, resolve_close_strategy_for_source
 from app.core.errors import (
     WritebackConflictError,
     WritebackFailedError,
@@ -27,6 +28,32 @@ from app.models.workflow import (
     WritebackCloseGateReason,
     WritebackCloseGateViolation,
 )
+
+if TYPE_CHECKING:
+    from app.adapters.registry import DispositionAdapterRegistry
+
+
+def resolve_event_close_strategy(
+    source_product: str | None,
+    *,
+    disposition_registry: DispositionAdapterRegistry | None = None,
+) -> CloseStrategy:
+    """Resolve the close strategy declared for *source_product*.
+
+    Prefers the injected ``DispositionAdapterRegistry`` when available, falling
+    back to the process-wide ``AdapterPortRegistry`` and finally failing closed
+    to ``remote_status_writeback``.
+    """
+    if disposition_registry is not None:
+        adapter = disposition_registry.resolve_for_source_product(source_product)
+        if adapter is not None:
+            return adapter.close_strategy()
+    return resolve_close_strategy_for_source(source_product)
+
+
+def requires_remote_status_writeback(close_strategy: CloseStrategy) -> bool:
+    """True when closing requires vendor ``EVENT_STATUS_UPDATE`` confirmation."""
+    return close_strategy == "remote_status_writeback"
 
 
 def raise_api_writeback_gate_error(
@@ -265,5 +292,7 @@ __all__ = [
     "build_closed_gate_actions",
     "load_active_outboxes",
     "raise_api_writeback_gate_error",
+    "requires_remote_status_writeback",
+    "resolve_event_close_strategy",
     "worst_unconfirmed_outbox_status",
 ]

@@ -180,6 +180,15 @@
       "title": "Supports Fencing",
       "type": "boolean"
     },
+    "close_strategy": {
+      "default": "remote_status_writeback",
+      "enum": [
+        "remote_status_writeback",
+        "local_verified_close"
+      ],
+      "title": "Close Strategy",
+      "type": "string"
+    },
     "allowed_execution_channels": {
       "items": {
         "$ref": "#/$defs/ExecutionChannel"

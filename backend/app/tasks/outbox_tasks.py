@@ -12,13 +12,14 @@ OUTBOX_QUEUE = "investigation"
 
 
 async def _process_once_async() -> dict[str, Any]:
-    # Use the production dependency graph: successful delivery may need to
-    # persist degraded flags, resolve a manual hold, and enqueue graph resume.
+    # Use the production dependency graph inside an explicit loop scope so the
+    # RedisClient and all loop-bound services are deterministically closed before
+    # asyncio.run() exits.
     from app.api.v1 import deps
     from app.core.config import get_settings
+    from app.core.container import runtime_loop_scope
 
-    redis = deps._get_redis()
-    try:
+    async with runtime_loop_scope():
         settings = get_settings()
         rollback = await deps.get_rollback_service()
         repaired = await rollback.repair_completed_rollbacks(
@@ -32,9 +33,6 @@ async def _process_once_async() -> dict[str, Any]:
 
         await completed(deps._get_session_factory(), delivered)
         return {"delivered": delivered, "rollback_compensations_repaired": repaired}
-    finally:
-        await redis.aclose()
-        deps.reset_loop_bound_redis_resources()
 
 
 @celery_app.task(  # type: ignore[untyped-decorator]

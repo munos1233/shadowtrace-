@@ -64,7 +64,7 @@ from app.models.entities import (
     ProcessEntity,
 )
 from app.models.enums import EventType, Severity
-from app.services import parameter_view
+from app.adapters.contracts import get_parameter_view_port
 from app.services.classification import (
     classification_override_from_snapshot,
     human_override_event_type,
@@ -1077,7 +1077,7 @@ class TriageAgent(BaseAgent[TriageAgentInput, TriageResult]):
         if wm is None:
             return None
         try:
-            value = parameter_view.safe_snapshot(await wm.read(event_id, "source_snapshot"))
+            value = get_parameter_view_port().safe_snapshot(await wm.read(event_id, "source_snapshot"))
             return value if isinstance(value, dict) else None
         except GuardrailViolationError:
             logger.exception(

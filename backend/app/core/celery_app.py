@@ -155,6 +155,7 @@ celery_app.conf.update(
         "shadowtrace.dispatch_investigation_intents": {"queue": "investigation"},
         "shadowtrace.reconcile_investigation_intents": {"queue": "investigation"},
         "shadowtrace.consume_readonly_reviews": {"queue": "investigation"},
+        "shadowtrace.recheck_late_evidence": {"queue": "investigation"},
         "shadowtrace.dispatch_graph_resume_intents": {"queue": "investigation"},
         "shadowtrace.reconcile_graph_resume_intents": {"queue": "investigation"},
         "shadowtrace.process_disposition_outboxes": {"queue": "investigation"},

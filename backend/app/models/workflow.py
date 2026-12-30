@@ -24,12 +24,14 @@ from app.core.errors import (
     InvalidVerdictStatusCombinationError,
 )
 from app.models.enums import (
+    DEFAULT_CLOSE_STRATEGY,
     TERMINAL_SOURCE_DISPOSITIONS,
     ActionCategory,
     ActionExecutionPhase,
     ActionLevel,
     ActionStatus,
     CaseLabel,
+    CloseStrategy,
     ConfirmationEvidence,
     DispositionIntentKind,
     DispositionPolicy,
@@ -95,7 +97,7 @@ EVENT_COST_BUDGET_USD = 5.0
 PER_AGENT_TOKEN_CAP = 20_000
 # Per-model (prompt_per_1k_tokens, completion_per_1k_tokens) USD prices.
 # Catalog entries also record provider, aliases, version, currency and billing mode.
-MODEL_PRICE_CATALOG: dict[str, dict[str, object]] = {
+MODEL_PRICE_CATALOG: dict[str, dict[str, Any]] = {
     "mock-model": {
         "provider": "local",
         "aliases": ("mock", "mock-model"),
@@ -624,9 +626,17 @@ class TransitionContext(BaseModel):
     has_entity_side_effect_actions: bool = False
     # CLOSED gate projection
     report_exists: bool = False
-    # 由状态机依据真实来源与人工身份设置。探针没有外部事件关单接口。
-    local_probe_close: bool = False
+    # Derived from the disposition adapter's close_strategy contract.
+    close_strategy: CloseStrategy = DEFAULT_CLOSE_STRATEGY
+    # Deprecated compatibility input for legacy callers; prefer close_strategy.
+    local_probe_close: bool | None = None
     force_close: bool = False
+
+    def resolved_close_strategy(self) -> CloseStrategy:
+        """Resolve effective close strategy, honoring legacy ``local_probe_close``."""
+        if self.local_probe_close is not None:
+            return "local_verified_close" if self.local_probe_close else "remote_status_writeback"
+        return self.close_strategy
     applicable_required_actions: list[ClosedGateActionView] = Field(default_factory=list)
     terminal_event_writeback: TerminalEventWritebackView | None = None
     current_plan_revision: int | None = None
@@ -1009,7 +1019,7 @@ def validate_closed_gate(ctx: TransitionContext) -> None:
     if convergence_violation is not None:
         raise_side_effect_convergence_error(convergence_violation)
 
-    if ctx.local_probe_close:
+    if ctx.resolved_close_strategy() == "local_verified_close":
         return
 
     # disposition_policy=required — shared writeback predicate (ISSUE-171).

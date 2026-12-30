@@ -68,14 +68,17 @@ COPY --from=builder /docker-entrypoint.sh /docker-entrypoint.sh
 # expected by app.core.socketio_manager._SCHEMA_PATH (/contracts/...).
 COPY --from=builder /contracts /contracts
 
-ENV PATH="/app/.venv/bin:$PATH"
+ENV PATH="/app/.venv/bin:$PATH" \
+    UVICORN_WORKERS=1
 
 RUN groupadd -r shadowtrace && useradd -r -g shadowtrace shadowtrace \
     && mkdir -p /app/data/probe-state \
     && chown -R shadowtrace:shadowtrace /app /contracts
 USER shadowtrace
 
-EXPOSE 8000
+EXPOSE 8000 9527
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
-CMD ["python", "-m", "uvicorn", "app.main:socket_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--log-level", "info"]
+# Embedded OHOS probe TCP/TLS listener (:9527) is strictly single-active;
+# default UVICORN_WORKERS=1 prevents dual-process port contention and split session state.
+CMD ["sh", "-c", "exec python -m uvicorn app.main:socket_app --host 0.0.0.0 --port 8000 --workers \"${UVICORN_WORKERS:-1}\" --log-level info"]

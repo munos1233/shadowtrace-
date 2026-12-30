@@ -14,8 +14,8 @@ Each node wraps an Agent call, managing state transitions, lease renewal and
 error handling.  RAG, Graph, Storyline and ReAct are injected as capability
 switches (hooks) — they do not break the main pipeline when unavailable.
 
-Uses a lightweight dict-based graph runner that mirrors the langgraph
-``StateGraph`` pattern without requiring the external package at runtime.
+Uses the unified LangGraph ``StateGraph`` kernel from
+``app.orchestration.workflow_graph``.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
@@ -39,22 +39,12 @@ from app.core.errors import (
     InvestigationLeaseLostError,
     ShadowTraceError,
     ValidationError,
-    is_retryable,
 )
 from app.models.agent_io import (
-    PLAN_STEP_ASSIGNABLE_AGENTS,
-    CollectionStatus,
-    EvidenceAgentInput,
     EvidenceOutput,
-    ExecutionPlan,
-    GraphOutput,
     InvestigationResult,
     MemoryAgentInput,
     PlanStep,
-    RAGOutput,
-    RiskAgentInput,
-    RiskAssessment,
-    ScoringMode,
     SuperAgentInput,
     TriageAgentInput,
     TriageResult,
@@ -66,26 +56,20 @@ from app.models.enums import (
     EventType,
     FinalVerdict,
     Severity,
-    SuperAgentStatus,
     WritebackReadiness,
 )
-from app.models.ids import report_id_for_event
 from app.models.report import InvestigationReport
 from app.models.security_event import EventSummary
-from app.models.workflow import MAX_AGENT_RETRIES, TransitionContext
+from app.models.workflow import TransitionContext
 from app.orchestration.event_status_transition_retry import transition_with_bounded_retry
 from app.orchestration.lease import EventLease, generate_owner_id
 from app.orchestration.workflow_graph import (
     alert_text_from_snapshot,
-    planner_node,
-    rag_node,
     stored_event_type,
 )
 from app.services.analysis_only_complete_persistence import (
     persist_analysis_only_complete_authoritative,
 )
-from app.services.false_positive_matcher import build_fp_close_reason
-from app.services.report_input_builder import build_report_agent_input
 from app.services.working_memory import BoundWorkingMemory
 
 logger = logging.getLogger(__name__)
@@ -153,96 +137,6 @@ async def _run_orchestration_with_renewal_watch(
 @runtime_checkable
 class _AgentProtocol(Protocol):
     async def execute(self, input: Any) -> Any: ...
-
-
-# --------------------------------------------------------------------------- #
-# Lightweight graph runner (langgraph-compatible API subset)
-# --------------------------------------------------------------------------- #
-
-
-class _CompiledGraph:
-    """Runs a compiled graph sequentially from the entry point.
-
-    Nodes are ``async def node(state: dict) -> dict`` callables that
-    receive the current state and return a partial update.  Edges are
-    traversed depth-first from the entry point.  Conditional edges (from
-    ``add_conditional_edges``) are evaluated before unconditional edges.
-    """
-
-    def __init__(
-        self,
-        nodes: dict[str, Any],
-        edges: list[tuple[str, str]],
-        entry_point: str,
-        cond_edges: dict[str, tuple[Any, dict[Any, str]]] | None = None,
-    ) -> None:
-        self._nodes = nodes
-        self._adj: dict[str, str | None] = {}
-        for src, dst in edges:
-            self._adj[src] = dst
-        # Ensure every node has an entry in _adj so we never KeyError.
-        for name in nodes:
-            self._adj.setdefault(name, None)
-        self._entry_point = entry_point
-        self._cond_edges: dict[str, tuple[Any, dict[Any, str]]] = cond_edges or {}
-
-    async def ainvoke(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Run the graph.  Each node receives a snapshot and returns an update."""
-        current: str | None = self._entry_point
-        while current is not None:
-            if current not in self._nodes:
-                logger.error("Graph node %r not found; stopping", current)
-                break
-            node_fn = self._nodes[current]
-            update = await node_fn(state)
-            if update:
-                state.update(update)
-            # Conditional routing takes precedence over unconditional edges.
-            if current in self._cond_edges:
-                path_fn, path_map = self._cond_edges[current]
-                key = path_fn(state)
-                current = path_map.get(key)
-            else:
-                current = self._adj.get(current)
-        return state
-
-
-class _StateGraph:
-    """Minimal ``StateGraph``-alike builder with conditional-edge support."""
-
-    def __init__(self, schema: type) -> None:
-        self._nodes: dict[str, Any] = {}
-        self._edges: list[tuple[str, str]] = []
-        self._cond_edges: dict[str, tuple[Any, dict[Any, str]]] = {}
-        self._entry_point: str | None = None
-
-    def add_node(self, name: str, func: Any) -> None:
-        self._nodes[name] = func
-
-    def add_edge(self, from_node: str, to_node: str) -> None:
-        self._edges.append((from_node, to_node))
-
-    def add_conditional_edges(
-        self,
-        source: str,
-        path_fn: Any,
-        path_map: dict[Any, str],
-    ) -> None:
-        """Route *source* → ``path_map[path_fn(state)]`` after execution."""
-        self._cond_edges[source] = (path_fn, path_map)
-
-    def set_entry_point(self, name: str) -> None:
-        self._entry_point = name
-
-    def compile(self) -> _CompiledGraph:
-        if self._entry_point is None:
-            raise ValueError("entry_point must be set before compile()")
-        return _CompiledGraph(
-            self._nodes,
-            self._edges,
-            self._entry_point,
-            self._cond_edges if self._cond_edges else None,
-        )
 
 
 # --------------------------------------------------------------------------- #
@@ -445,29 +339,54 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
             # 3. Freeze source snapshot for this investigation run
             await self._freeze_source_snapshot(event_context)
 
-            # 4. Build and run graph
-            if self._investigation_graph is not None:
+            # 4. Run unified LangGraph workflow (always the sole orchestration kernel)
+            from app.orchestration.workflow_graph import (
+                _InMemoryContextStore,
+                build_analysis_only_graph,
+                build_initial_investigation_state,
+                invoke_investigation_graph,
+            )
+
+            using_injected_graph = self._investigation_graph is not None
+            if using_injected_graph:
                 if self.context_store is None:
                     raise RuntimeError(
                         "SuperAgent requires context_store when investigation_graph is wired"
                     )
-                from app.orchestration.workflow_graph import (
-                    build_initial_investigation_state,
-                    invoke_investigation_graph,
+                graph = self._investigation_graph
+                effective_context_store = self.context_store
+            else:
+                effective_context_store = (
+                    self.context_store
+                    if self.context_store is not None
+                    else _InMemoryContextStore({event_id: event_context})
+                )
+                graph = self._build_unified_graph(
+                    context_store=effective_context_store,
+                    build_graph=build_analysis_only_graph,
                 )
 
-                initial = await build_initial_investigation_state(
-                    event_id,
-                    context_store=self.context_store,
-                    defer_response_execution=not include_response_execution,
-                    generate_report=generate_report,
-                )
-                config = {"configurable": {"thread_id": event_id}}
-                await _run_orchestration_with_renewal_watch(
-                    invoke_investigation_graph(self._investigation_graph, initial, config),
-                    renewal_failed,
-                    event_id=event_id,
-                )
+            initial = await build_initial_investigation_state(
+                event_id,
+                context_store=effective_context_store,
+                defer_response_execution=not include_response_execution,
+                generate_report=generate_report,
+            )
+            if not using_injected_graph:
+                initial["analysis_only_mode"] = True
+            from typing import cast
+
+            from langchain_core.runnables import RunnableConfig
+
+            config: RunnableConfig = cast(
+                RunnableConfig, {"configurable": {"thread_id": event_id}}
+            )
+            final_state = await _run_orchestration_with_renewal_watch(
+                invoke_investigation_graph(graph, initial, config),
+                renewal_failed,
+                event_id=event_id,
+            )
+            if using_injected_graph:
                 from app.api.v1.deps import get_workflow_runtime
                 from app.orchestration.graph_resume import (
                     maybe_catchup_approval_resume_same_lease,
@@ -483,35 +402,22 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
                     get_super_agent=_self_agent,
                     get_workflow_runtime=get_workflow_runtime,
                 )
-            else:
-                graph = self._build_graph()
-                state: dict[str, Any] = {
-                    "event_context": event_context,
-                    "super_agent_status": SuperAgentStatus.PLANNING,
-                    "error": None,
-                }
-                final_state = await _run_orchestration_with_renewal_watch(
-                    graph.ainvoke(state),
-                    renewal_failed,
-                    event_id=event_id,
-                )
 
             # 5. Persist final EventContext state so downstream consumers
             #    (API response, frontend, ReportAgent fallback) see latest data.
-            if self._investigation_graph is not None:
-                ec = await self._load_event_context(event_id)
-                ec = await self._finalize_analysis_artifacts(ec)
-            else:
-                ec = final_state.get("event_context", event_context)
+            ec = await self._load_event_context(event_id)
+            if not using_injected_graph:
+                self._merge_final_state_into_context(ec, final_state)
+            ec = await self._finalize_analysis_artifacts(ec)
             await self._run_quality_evaluation_step(ec)
             await self._persist_event_context(ec)
             if not include_response_execution:
                 await self._persist_analysis_only_complete(event_id)
                 await self._schedule_memory_after_analysis(event_id, ec)
-            # Graph-owned close_node already spawns consolidation; do not race
-            # a second MemoryAgent execute before memory_output is persisted.
+            # Graph-owned close_node already spawns consolidation when wired with
+            # memory_agent; avoid racing a second MemoryAgent execute.
             if (
-                self._investigation_graph is None
+                not using_injected_graph
                 and ec.event is not None
                 and ec.event.status is EventStatus.CLOSED
             ):
@@ -628,568 +534,74 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         return AgentOutput(agent_name="super_agent", success=True, data=typed_data)
 
     # ------------------------------------------------------------------ #
-    # Graph construction
+    # Unified LangGraph kernel construction
     # ------------------------------------------------------------------ #
 
-    def _build_graph(self) -> _CompiledGraph:
-        """Assemble the investigation state graph.
-
-        Nodes
-        -----
-        triage → [conditional] → planner → execute_plan_steps → report
-        triage → [conditional] → close_node (fast-close when
-        need_investigation=false + disposition_policy=not_required)
-        """
-        builder: _StateGraph = _StateGraph(dict)
-        builder.add_node("triage", self._triage_node)
-        builder.add_node("close_node", self._close_node)
-        builder.add_node("planner", self._planner_node)
-        builder.add_node("execute_plan_steps", self._execute_plan_steps_node)
-        builder.add_node("report", self._report_node)
-
-        builder.set_entry_point("triage")
-        builder.add_conditional_edges(
-            "triage",
-            _route_after_triage,
-            {True: "close_node", False: "planner"},
-        )
-        builder.add_edge("planner", "execute_plan_steps")
-        builder.add_edge("execute_plan_steps", "report")
-
-        return builder.compile()
-
-    # ------------------------------------------------------------------ #
-    # Graph nodes
-    # ------------------------------------------------------------------ #
-
-    async def _triage_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Run TriageAgent and persist the result."""
-        ec: EventContext = state["event_context"]
-        event_id = _event_id_from_context(ec)
-
-        await self._transition(event_id, EventStatus.TRIAGING, ec=ec)
-        state["super_agent_status"] = SuperAgentStatus.EXECUTING
-        await self._record_agent_step(event_id, "triage_agent")
-
-        triage_input = await self._build_triage_input(event_id, ec)
-
-        triage_result: TriageResult = await self._execute_with_agent_retries(
-            event_id,
-            "triage_agent",
-            lambda: self.triage_agent.execute(triage_input),  # type: ignore[union-attr]
-        )
-        if not isinstance(triage_result, TriageResult):
-            raise TypeError("TriageAgent must return TriageResult")
-
-        ec.triage_result = triage_result.model_dump(mode="json")
-
-        if not triage_result.need_investigation:
-            # Per ISSUE-048 routing: fast-close requires BOTH
-            # need_investigation=false AND disposition_policy=not_required.
-            # When disposition is still required the event stays on the main
-            # pipeline so writeback/external sync can proceed.
-            policy = _disposition_policy_from_context(ec)
-            if policy == DispositionPolicy.NOT_REQUIRED:
-                logger.info(
-                    "SuperAgent: triage says no investigation needed for event=%s "
-                    "(policy=%s) — fast-closing",
-                    event_id,
-                    policy.value,
-                )
-                state["_investigation_skipped"] = True
-            else:
-                logger.warning(
-                    "SuperAgent: triage says no investigation needed for event=%s "
-                    "but disposition_policy=%s — cannot fast-close; "
-                    "keeping on main pipeline",
-                    event_id,
-                    policy.value,
-                )
-
-        await self._check_convergence_stop(event_id, "triage_agent")
-
-        state["event_context"] = ec
-        return state
-
-    async def _close_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Fast-close path: report then CLOSED when no investigation is needed."""
-        ec: EventContext = state["event_context"]
-        event_id = _event_id_from_context(ec)
-
-        triage = _triage_from_context(
-            ec,
-            need_investigation=False,
-            reasoning="triage unavailable",
-            default_severity=Severity.LOW,
-        )
-
-        placeholder_evidence = EvidenceOutput(
-            evidence_list=[],
-            conflicts=[],
-            gaps=[],
-            success_sources=[],
-            failed_sources=[],
-            overall_confidence=0.0,
-            collection_status=CollectionStatus.COMPLETED,
-        )
-        placeholder_risk = RiskAssessment(
-            risk_score=0,
-            severity=triage.severity,
-            confidence=0.9,
-            risk_factors=[],
-            possible_false_positive=True,
-            scoring_mode=ScoringMode.RULE_ONLY,
-        )
-        # ISSUE-205: route through the shared builder so any already-persisted
-        # response plan / verification result is backfilled and a never-run
-        # phase is reported as 「本调查未执行…」 rather than a silent placeholder.
-        report_input = await build_report_agent_input(
-            event_id,
-            evidence_output=placeholder_evidence,
-            risk_assessment=placeholder_risk,
-            event_context=ec,
-            context_store=self.context_store,
-            session_factory=self.session_factory,
-        )
-        report: InvestigationReport | None = await self._execute_with_agent_retries(
-            event_id,
-            "report_agent",
-            lambda: self.report_agent.execute(report_input),  # type: ignore[union-attr]
-        )
-        if report is not None:
-            if not isinstance(report, InvestigationReport):
-                raise TypeError("ReportAgent must return InvestigationReport or None")
-            ec.report = report
-            if not report.report_id:
-                report.report_id = report_id_for_event(event_id)
-
-        # ISSUE-266: persist analysis_only_complete before CLOSED so the frozen
-        # snapshot cannot capture a false journal/overlay race.
-        await self._persist_analysis_only_complete(event_id)
-        await self._transition(
-            event_id,
-            EventStatus.CLOSED,
-            reason=build_fp_close_reason(
-                ec.false_positive_match,
-                fp_adjudication=ec.fp_adjudication,
-                default="super_agent:short_circuit_closed",
-            ),
-            ec=ec,
-            context=TransitionContext(
-                need_investigation=False,
-                recommendation="low_risk_no_investigation",
-            ),
-        )
-        state["super_agent_status"] = SuperAgentStatus.FINISHED
-        state["event_context"] = ec
-        logger.info(
-            "SuperAgent: fast-close for event=%s (need_investigation=false)",
-            event_id,
-        )
-        return state
-
-    async def _planner_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Generate execution plan via PlannerAgent.
-
-        Does **not** advance ``EventStatus`` — that is the responsibility of
-        each plan-step executor (evidence → COLLECTING_EVIDENCE → ANALYZING,
-        risk → SCORING, report → REPORTING).
-
-        Skipped when triage determined no investigation is needed.
-        """
-        if state.get("_investigation_skipped"):
-            return state
-
-        ec: EventContext = state["event_context"]
-        event_id = _event_id_from_context(ec)
-
-        await self._record_agent_step(event_id, "planner_agent")
-
-        plan: ExecutionPlan = await planner_node(ec, self.planner_agent)  # type: ignore[arg-type]
-        ec.execution_plan = plan.model_dump(mode="json")
-
-        await self._check_convergence_stop(event_id, "planner_agent")
-
-        state["event_context"] = ec
-        return state
-
-    async def _execute_plan_steps_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Walk through ``ExecutionPlan.steps`` and execute each one in order."""
-        ec: EventContext = state["event_context"]
-        event_id = _event_id_from_context(ec)
-
-        # When triage determines no investigation is needed, skip all plan steps.
-        if state.get("_investigation_skipped"):
-            logger.info(
-                "SuperAgent: investigation skipped for event=%s (need_investigation=false)",
-                event_id,
-            )
-            state["event_context"] = ec
-            return state
-
-        plan_data = ec.execution_plan
-        if plan_data is None:
-            logger.warning("SuperAgent: no execution plan found for event=%s", event_id)
-            state["event_context"] = ec
-            return state
-
-        plan = ExecutionPlan.model_validate(plan_data)
-
-        evidence_executed = False
-        for step in plan.steps:
-            if step.assigned_agent in _DEFERRED_PLAN_AGENTS:
-                continue
-            if step.assigned_agent == "evidence_agent":
-                if evidence_executed:
-                    continue
-                evidence_executed = True
-            await self._execute_single_step(ec, step)
-
-        state["event_context"] = ec
-        return state
-
-    async def _report_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Generate investigation report via ReportAgent.
-
-        Defence-in-depth: when the investigation was skipped by triage AND
-        the graph somehow reached this node (e.g. future conditional-edge
-        reconfiguration), produce a minimal report rather than crashing on
-        missing evidence / risk data.
-        """
-        if state.get("_investigation_skipped"):
-            logger.info(
-                "SuperAgent: _report_node reached with _investigation_skipped "
-                "set — generating minimal report"
-            )
-
-        ec: EventContext = state["event_context"]
-        event_id = _event_id_from_context(ec)
-
-        current_status = _current_status_from_context(ec)
-        if current_status not in (EventStatus.REPORTING, EventStatus.CLOSED, EventStatus.FAILED):
-            await self._transition(event_id, EventStatus.REPORTING, ec=ec)
-        await self._record_agent_step(event_id, "report_agent")
-
-        evidence_data = ec.evidence_output
-        evidence_output = (
-            EvidenceOutput.model_validate(evidence_data)
-            if evidence_data is not None
-            else EvidenceOutput(
-                evidence_list=[],
-                conflicts=[],
-                gaps=[],
-                success_sources=[],
-                failed_sources=[],
-                overall_confidence=0.0,
-                collection_status="degraded",  # type: ignore[arg-type]
-            )
-        )
-
-        risk_data = ec.risk_assessment
-        risk_assessment = (
-            RiskAssessment.model_validate(risk_data)
-            if risk_data is not None
-            else RiskAssessment(
-                risk_score=0,
-                severity="low",  # type: ignore[arg-type]
-                confidence=0.0,
-                scoring_mode="rule_only",  # type: ignore[arg-type]
-            )
-        )
-
-        # ISSUE-205: shared builder backfills response_plan / verification_result
-        # from EventContext (then context store) instead of leaving the
-        # disposition and verification chapters as silent placeholders.
-        report_input = await build_report_agent_input(
-            event_id,
-            evidence_output=evidence_output,
-            risk_assessment=risk_assessment,
-            event_context=ec,
-            context_store=self.context_store,
-            session_factory=self.session_factory,
-        )
-
-        report: InvestigationReport | None = await self._execute_with_agent_retries(
-            event_id,
-            "report_agent",
-            lambda: self.report_agent.execute(report_input),  # type: ignore[union-attr]
-        )
-        if report is not None:
-            if not isinstance(report, InvestigationReport):
-                raise TypeError("ReportAgent must return InvestigationReport or None")
-            ec.report = report
-            if not report.report_id:
-                report.report_id = report_id_for_event(event_id)
-
-        # P1 post-hook: generate storyline for frontend timeline consumption.
-        # Per ISSUE-051, StorylineService runs after report_node so the
-        # ReportAgent attack_storyline chapter always uses evidence-timeline
-        # fallback; the generated storyline is for the frontend timeline tab.
-        await self._run_storyline_step(ec)
-
-        await self._check_convergence_stop(event_id, "report_agent")
-
-        policy = _disposition_policy_from_context(ec)
-        if ec.event is not None and policy == DispositionPolicy.NOT_REQUIRED:
-            triage_data = ec.triage_result
-            need_inv: bool | None = None
-            if triage_data is not None:
-                need_inv = TriageResult.model_validate(triage_data).need_investigation
-            # ISSUE-266: same pre-CLOSED persist contract as close_node / graph.
-            await self._persist_analysis_only_complete(event_id)
-            await self._transition(
-                event_id,
-                EventStatus.CLOSED,
-                reason=build_fp_close_reason(
-                    ec.false_positive_match,
-                    fp_adjudication=ec.fp_adjudication,
-                    default="super_agent:complete_not_required",
-                ),
-                ec=ec,
-                context=TransitionContext(need_investigation=need_inv),
-            )
-
-        state["event_context"] = ec
-        state["super_agent_status"] = SuperAgentStatus.FINISHED
-        return state
-
-    # ------------------------------------------------------------------ #
-    # Plan-step dispatch
-    # ------------------------------------------------------------------ #
-
-    async def _execute_with_agent_retries(
+    def _build_unified_graph(
         self,
-        event_id: str,
-        agent_name: str,
-        factory: Callable[[], Awaitable[_AgentResult]],
-    ) -> _AgentResult:
-        """Retry transient agent failures up to ``MAX_AGENT_RETRIES`` times."""
-        last_error: Exception | None = None
-        max_attempts = MAX_AGENT_RETRIES + 1
-        for attempt in range(max_attempts):
-            try:
-                return await factory()
-            except SoftTimeLimitExceeded:
-                # ISSUE-314: never retry after Celery soft-limit (do not rely on classify).
-                raise
-            except Exception as exc:
-                last_error = exc
-                if not is_retryable(exc) or attempt >= MAX_AGENT_RETRIES:
-                    raise
-                logger.warning(
-                    "SuperAgent: %s attempt %d/%d failed for event=%s; retrying",
-                    agent_name,
-                    attempt + 1,
-                    max_attempts,
-                    event_id,
-                    exc_info=True,
-                )
-        assert last_error is not None
-        raise last_error
+        *,
+        context_store: Any,
+        build_graph: Callable[..., Any],
+    ) -> Any:
+        """Compile a real LangGraph ``StateGraph`` from injected dependencies."""
+        agents: dict[str, Any] = {
+            "triage_agent": self.triage_agent,
+            "planner_agent": self.planner_agent,
+            "evidence_agent": self.evidence_agent,
+            "risk_agent": self.risk_agent,
+            "report_agent": self.report_agent,
+        }
+        if self.rag_agent is not None:
+            agents["rag_agent"] = self.rag_agent
+        if self.graph_agent is not None:
+            agents["graph_agent"] = self.graph_agent
+        if self.memory_agent is not None:
+            agents["memory_agent"] = self.memory_agent
+        services: dict[str, Any] = {
+            "event_service": self.event_service,
+            "context_store": context_store,
+            "session_factory": self.session_factory,
+            "working_memory": self.working_memory,
+            "degraded_flags": self._degraded_flags,
+            "convergence_guard": self.convergence_guard,
+            "trace_service": self.trace_service,
+            "react_enabled": self.react_enabled,
+            "react_executor_factory": self.react_executor_factory,
+            "llm_client": self.react_llm_client,
+        }
+        return build_graph(agents, services)
 
-    async def _execute_single_step(self, ec: EventContext, step: PlanStep) -> None:
-        """Dispatch a single PlanStep to the assigned agent.
-
-        ConvergenceGuard integration (ISSUE-052): each agent step records a
-        ``"agent_retry"`` step and checks ``should_stop`` afterwards.
-        """
-        event_id = _event_id_from_context(ec)
-        agent_name = step.assigned_agent
-        logger.info(
-            "SuperAgent: executing step %d agent=%s for event=%s",
-            step.step_order,
-            agent_name,
-            event_id,
-        )
-
-        if agent_name not in PLAN_STEP_ASSIGNABLE_AGENTS:
-            await self._fail_non_executable_plan_step(event_id, agent_name, step.step_order)
-
-        await self._record_agent_step(event_id, agent_name)
-
-        match agent_name:
-            case "evidence_agent":
-                await self._run_evidence_step(ec, step)
-            case "rag_agent":
-                await self._run_rag_step(ec)
-            case "risk_agent":
-                await self._run_risk_step(ec)
-            case "report_agent":
-                pass  # handled by dedicated report_node
-            case "response_agent":
-                pass  # deferred to workflow response_node / execute_plan_steps skip
-            case "graph_agent":
-                await self._run_graph_step(ec, step)
-            case "storyline_service":
-                await self._run_storyline_step(ec)
-            case "react":
-                await self._run_react_step(ec, step)
-
-        await self._check_convergence_stop(event_id, agent_name)
-
-    async def _fail_non_executable_plan_step(
-        self,
-        event_id: str,
-        agent_name: str,
-        step_order: int,
+    @staticmethod
+    def _merge_final_state_into_context(
+        ec: EventContext,
+        final_state: Mapping[str, Any],
     ) -> None:
-        """Fail closed when a plan step targets a non-executable agent (ISSUE-305)."""
-        logger.warning(
-            "SuperAgent: non-executable agent %r in plan step %d for event=%s — step failed",
-            agent_name,
-            step_order,
-            event_id,
-        )
-        degraded = getattr(self, "_degraded_flags", None)
-        if degraded is not None:
+        """Mirror LangGraph final state outputs back onto *ec*."""
+        for key in (
+            "triage_result",
+            "execution_plan",
+            "evidence_output",
+            "fp_adjudication",
+            "rag_output",
+            "graph_output",
+            "risk_assessment",
+        ):
+            value = final_state.get(key)
+            if value is not None:
+                setattr(ec, key, value)
+        raw_report = final_state.get("report")
+        if isinstance(raw_report, dict):
             try:
-                await degraded.set_flag(
-                    event_id,
-                    "plan_step_not_executable",
-                    True,
-                    writer=_SUPER_AGENT_OPERATOR,
-                )
+                ec.report = InvestigationReport.model_validate(raw_report)
             except Exception:
-                logger.exception(
-                    "SuperAgent: failed to persist plan_step_not_executable flag event=%s",
-                    event_id,
+                logger.debug("SuperAgent: report hydration failed", exc_info=True)
+        if ec.event is not None and final_state.get("event_status"):
+            try:
+                ec.event = ec.event.model_copy(
+                    update={"status": EventStatus(str(final_state["event_status"]))}
                 )
-        raise ShadowTraceError(
-            f"plan step {step_order} assigned to non-executable agent {agent_name!r}",
-            error_code="plan_step_not_executable",
-            details={
-                "event_id": event_id,
-                "assigned_agent": agent_name,
-                "step_order": step_order,
-            },
-        )
-
-    async def _run_evidence_step(self, ec: EventContext, step: PlanStep) -> None:
-        event_id = _event_id_from_context(ec)
-        # Transition to COLLECTING_EVIDENCE only once (first evidence step in plan).
-        current_status = _current_status_from_context(ec)
-        if current_status in (EventStatus.NEW, EventStatus.TRIAGING):
-            await self._transition(event_id, EventStatus.COLLECTING_EVIDENCE, ec=ec)
-
-        triage = _triage_from_context(
-            ec,
-            need_investigation=True,
-            reasoning="triage unavailable",
-            default_severity=Severity.MEDIUM,
-        )
-
-        evidence_input = EvidenceAgentInput(
-            event_id=event_id,
-            triage_result=triage,
-            alert_text=_alert_text_from_event_context(ec),
-            plan_step_goal=step.step_goal,
-            required_tools=step.required_tools,
-            execution_plan=(ec.execution_plan if isinstance(ec.execution_plan, dict) else None),
-        )
-        evidence_output = await self._execute_with_agent_retries(
-            event_id,
-            "evidence_agent",
-            lambda: self.evidence_agent.execute(evidence_input),  # type: ignore[union-attr]
-        )
-        if not isinstance(evidence_output, EvidenceOutput):
-            raise TypeError("EvidenceAgent must return EvidenceOutput")
-        ec.evidence_output = evidence_output.model_dump(mode="json")
-        current_status = _current_status_from_context(ec)
-        if current_status not in (
-            EventStatus.ANALYZING,
-            EventStatus.SCORING,
-            EventStatus.REPORTING,
-            EventStatus.CLOSED,
-            EventStatus.FAILED,
-        ):
-            await self._transition(event_id, EventStatus.ANALYZING, ec=ec)
-
-    async def _run_rag_step(self, ec: EventContext) -> None:
-        """RAG enhancement — failure is non-blocking (降级策略)."""
-        if self.rag_agent is None:
-            return
-        event_id = _event_id_from_context(ec)
-        triage_data = ec.triage_result
-        evidence_data = ec.evidence_output
-        if triage_data is None or evidence_data is None:
-            logger.warning(
-                "SuperAgent: skipping RAG for event=%s — missing triage or evidence",
-                event_id,
-            )
-            return
-        try:
-            triage = TriageResult.model_validate(triage_data)
-            evidence = EvidenceOutput.model_validate(evidence_data)
-            rag_out: RAGOutput | None = await rag_node(
-                ec,
-                self.rag_agent,
-                triage_result=triage,
-                evidence_output=evidence,
-            )
-            if rag_out is not None:
-                ec.rag_output = rag_out.model_dump(mode="json")
-        except SoftTimeLimitExceeded:
-            # ISSUE-314: must bubble to task/intent owner; never swallow.
-            raise
-        except Exception:
-            logger.warning(
-                "SuperAgent: RAG failed for event=%s — continuing without RAG",
-                event_id,
-                exc_info=True,
-            )
-
-    async def _run_risk_step(self, ec: EventContext) -> None:
-        event_id = _event_id_from_context(ec)
-        current_status = _current_status_from_context(ec)
-        if current_status not in (
-            EventStatus.SCORING,
-            EventStatus.REPORTING,
-            EventStatus.CLOSED,
-            EventStatus.FAILED,
-        ):
-            await self._transition(event_id, EventStatus.SCORING, ec=ec)
-
-        evidence_data = ec.evidence_output
-        rag_data = ec.rag_output
-        graph_data = ec.graph_output
-
-        triage = _triage_from_context(
-            ec,
-            need_investigation=True,
-            reasoning="triage unavailable",
-            default_severity=Severity.MEDIUM,
-        )
-        evidence = (
-            EvidenceOutput.model_validate(evidence_data)
-            if evidence_data is not None
-            else EvidenceOutput(
-                evidence_list=[],
-                conflicts=[],
-                gaps=[],
-                success_sources=[],
-                failed_sources=[],
-                overall_confidence=0.0,
-                collection_status="degraded",  # type: ignore[arg-type]
-            )
-        )
-        rag = RAGOutput.model_validate(rag_data) if rag_data is not None else None
-        graph = GraphOutput.model_validate(graph_data) if graph_data is not None else None
-
-        risk_input = RiskAgentInput(
-            event_id=event_id,
-            triage_result=triage,
-            evidence_output=evidence,
-            rag_output=rag,
-            graph_output=graph,
-        )
-        risk_assessment: RiskAssessment = await self._execute_with_agent_retries(
-            event_id,
-            "risk_agent",
-            lambda: self.risk_agent.execute(risk_input),  # type: ignore[union-attr]
-        )
-        if not isinstance(risk_assessment, RiskAssessment):
-            raise TypeError("RiskAgent must return RiskAssessment")
-        ec.risk_assessment = risk_assessment.model_dump(mode="json")
+            except ValueError:
+                pass
 
     async def _run_graph_step(self, ec: EventContext, step: PlanStep) -> None:
         """Optional GraphAgent step (P1 capability switch)."""
@@ -1558,7 +970,11 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         Does not mark the event FAILED. The task owner still chooses recovery
         or a terminal status.
         """
-        ec = event_context if event_context is not None and event_context.event is not None else None
+        ec = (
+            event_context
+            if event_context is not None and event_context.event is not None
+            else None
+        )
         if self.context_store is not None:
             getter = getattr(self.context_store, "get_full_context", None)
             if getter is not None:
@@ -1589,7 +1005,11 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         event_context: EventContext | None,
     ) -> None:
         """Write the context that existed when the run failed."""
-        ec = event_context if event_context is not None and event_context.event is not None else None
+        ec = (
+            event_context
+            if event_context is not None and event_context.event is not None
+            else None
+        )
         if self._investigation_graph is not None and self.context_store is not None:
             getter = getattr(self.context_store, "get_full_context", None)
             if getter is not None:
@@ -1833,7 +1253,10 @@ def _triage_from_context(
     event_type = ec.event.event_type if ec.event is not None else None
     if event_type is None and isinstance(ec.source_snapshot, dict):
         event_type = stored_event_type(
-            {"source_snapshot": ec.source_snapshot, "event_id": ec.event.event_id if ec.event else ""}
+            {
+                "source_snapshot": ec.source_snapshot,
+                "event_id": ec.event.event_id if ec.event else "",
+            }
         )
     if event_type is None:
         logger.warning(
@@ -1960,19 +1383,6 @@ def _disposition_policy_from_context(ec: EventContext) -> DispositionPolicy:
     if ec.event is not None:
         return ec.event.disposition_policy
     return DispositionPolicy.NOT_REQUIRED
-
-
-def _route_after_triage(state: dict[str, Any]) -> bool:
-    """Conditional routing predicate for ``_build_graph``.
-
-    Returns ``True`` when the event should fast-close (``close_node``),
-    ``False`` to proceed with the full analysis pipeline (``planner``).
-
-    The ``_investigation_skipped`` flag is only set by ``_triage_node``
-    after verifying that **both** ``need_investigation=false`` AND
-    ``disposition_policy=not_required`` per ISSUE-048 routing rules.
-    """
-    return bool(state.get("_investigation_skipped", False))
 
 
 __all__ = ["SuperAgent"]

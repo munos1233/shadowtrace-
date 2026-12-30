@@ -140,13 +140,24 @@ async def live() -> dict[str, str]:
 
 @router.get("/ready")
 @router.get("/health")
-async def ready(settings: Annotated[Settings, Depends(get_settings)], response: Response) -> dict[str, str]:
+async def ready(
+    settings: Annotated[Settings, Depends(get_settings)], response: Response
+) -> dict[str, str]:
     from app.adapters.ohos_probe.server import get_ohos_probe_server
 
-    listener = get_ohos_probe_server()
-    ok = (await check_postgres(settings.database_url) == "ok"
-          and await check_redis(settings.redis_url) == "ok"
-          and (not settings.ohos_probe_enabled or listener.is_running))
+    probe_required = settings.ohos_probe_enabled and settings.service_role in {
+        "all",
+        "probe_gateway",
+    }
+    listener_ok = True
+    if probe_required:
+        listener = get_ohos_probe_server()
+        listener_ok = listener.is_running
+    ok = (
+        await check_postgres(settings.database_url) == "ok"
+        and await check_redis(settings.redis_url) == "ok"
+        and listener_ok
+    )
     response.status_code = 200 if ok else 503
     return {"status": "ok" if ok else "unavailable"}
 
@@ -239,8 +250,17 @@ async def health(
         host=settings.ohos_probe_bind_host,
         port=settings.ohos_probe_bind_port,
     )
+    probe_owned_locally = settings.ohos_probe_enabled and settings.service_role in {
+        "all",
+        "probe_gateway",
+    }
     if not settings.ohos_probe_enabled:
-        probe_listener = {"status": "disabled"}
+        probe_listener: dict[str, Any] = {"status": "disabled"}
+    elif not probe_owned_locally:
+        probe_listener = {
+            "status": "external_gateway",
+            "service_role": settings.service_role,
+        }
     elif probe_server.bind_error:
         probe_listener = {
             "status": "error",

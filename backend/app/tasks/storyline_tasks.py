@@ -25,12 +25,14 @@ def _release_loop_resources() -> None:
 
 async def _refine_storyline(event_id: str) -> None:
     from app.api.v1.deps import _get_context_store, _get_investigation_stack
+    from app.core.container import runtime_loop_scope
 
-    stack = await _get_investigation_stack()
-    context_store = _get_context_store()
-    context = await context_store.get_full_context(event_id)
-    service = stack["storyline_service"]
-    await service.generate(context.model_dump(mode="json"), defer_llm=False)
+    async with runtime_loop_scope():
+        stack = await _get_investigation_stack()
+        context_store = _get_context_store()
+        context = await context_store.get_full_context(event_id)
+        service = stack["storyline_service"]
+        await service.generate(context.model_dump(mode="json"), defer_llm=False)
 
 
 @celery_app.task(  # type: ignore[untyped-decorator]
