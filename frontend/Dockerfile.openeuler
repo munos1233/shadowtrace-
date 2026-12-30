@@ -1,0 +1,41 @@
+FROM openeuler/openeuler:24.03-lts@sha256:ace677f48c79ae6bc17046cb8c2940b38f7050afc752c8463e1553b9e7b60974 AS build
+ARG TARGETARCH
+RUN --mount=type=cache,id=oe2403-${TARGETARCH},target=/var/cache/dnf,sharing=locked \
+    sed -i '/^metalink=/d; s|^gpgkey=.*|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler|' /etc/yum.repos.d/*.repo && \
+    dnf install -y --disablerepo='*' --enablerepo=OS,update,everything \
+        --setopt=install_weak_deps=False --setopt=max_parallel_downloads=8 xz libatomic libstdc++ curl ca-certificates
+# 按目标平台选择同一版本的 Node，在安装包管理器之前校验摘要。
+RUN case "$TARGETARCH" in \
+        arm64) arch=arm64; sha=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 ;; \
+        amd64) arch=x64; sha=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 ;; \
+        *) exit 64 ;; \
+    esac && \
+    curl -fsSL --retry 4 "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-$arch.tar.xz" -o /tmp/node.tar.xz && \
+    echo "$sha  /tmp/node.tar.xz" | sha256sum -c - && \
+    tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local && \
+    npm install -g pnpm@9.15.9 --no-audit --no-fund
+WORKDIR /app
+COPY package.json pnpm-lock.yaml ./
+RUN --mount=type=cache,id=oe-pnpm-${TARGETARCH},target=/pnpm \
+    pnpm install --store-dir /pnpm --frozen-lockfile
+COPY . .
+ENV VITE_API_BASE_URL=/api/v1 VITE_SOCKET_URL="" \
+    VITE_EVENT_CHAT_ENABLED=false VITE_PROBE_SCOPED=true
+RUN VITE_DEV_AUTH_TOKEN='' pnpm build && node scripts/verify-no-dev-auth-token-in-build.mjs dist
+
+FROM openeuler/openeuler:24.03-lts@sha256:ace677f48c79ae6bc17046cb8c2940b38f7050afc752c8463e1553b9e7b60974
+ARG TARGETARCH
+RUN --mount=type=cache,id=oe2403-${TARGETARCH},target=/var/cache/dnf,sharing=locked \
+    sed -i '/^metalink=/d; s|^gpgkey=.*|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler|' /etc/yum.repos.d/*.repo && \
+    dnf install -y --disablerepo='*' --enablerepo=OS,update,everything \
+        --setopt=install_weak_deps=False --setopt=max_parallel_downloads=8 nginx gettext ca-certificates curl && \
+    nginx -V 2>&1 | grep -q -- '--with-http_auth_request_module' && \
+    mkdir -p /etc/nginx/templates /etc/nginx/conf.d /etc/ssl/certs && \
+    ln -sf /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt && \
+    test -s /etc/ssl/certs/ca-certificates.crt && command -v envsubst
+COPY --from=build /app/dist/ /usr/share/nginx/html/
+COPY openeuler/nginx.conf /etc/nginx/nginx.conf
+COPY --chmod=755 openeuler/entrypoint.sh /docker-entrypoint.sh
+EXPOSE 80
+ENTRYPOINT ["/docker-entrypoint.sh"]
+CMD ["nginx", "-g", "daemon off;"]

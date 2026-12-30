@@ -1,80 +1,52 @@
-# ---------------------------------------------------------------------------
-# ShadowTrace backend — openEuler 24.03 LTS multi-stage image
-#
-# Build context: project root (scripts/, data/, contracts/ accessible).
-#   docker build -f backend/Dockerfile.openeuler .
-#
-# Preserves the exact runtime filesystem layout of backend/Dockerfile
-# (/app flat app tree, /contracts, /docker-entrypoint.sh, non-root shadowtrace)
-# and pins UVICORN_WORKERS=1 for the single-active OHOS probe listener (:9527).
-# ---------------------------------------------------------------------------
-
-FROM openeuler/openeuler:24.03-lts AS builder
-
+FROM openeuler/openeuler:24.03-lts@sha256:ace677f48c79ae6bc17046cb8c2940b38f7050afc752c8463e1553b9e7b60974 AS runtime
+# 固定软件源和镜像内发行公钥。保留 RPM 签名校验。
+ARG TARGETARCH
+RUN --mount=type=cache,id=oe2403-${TARGETARCH},target=/var/cache/dnf,sharing=locked \
+    sed -i '/^metalink=/d; s|^gpgkey=.*|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler|' /etc/yum.repos.d/*.repo && \
+    dnf install -y --disablerepo='*' --enablerepo=OS,update,everything \
+        --setopt=install_weak_deps=False --setopt=max_parallel_downloads=8 python3 openssl curl ca-certificates shadow && \
+    openssl version && groupadd -g 10001 shadowtrace && useradd -u 10001 -M -g shadowtrace shadowtrace
 WORKDIR /app
 
-RUN dnf install -y --setopt=install_weak_deps=False \
-        python3 \
-        python3-devel \
-        gcc \
-        curl \
-        ca-certificates \
-    && dnf clean all \
-    && rm -rf /var/cache/dnf
-
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=never \
-    UV_PYTHON=/usr/bin/python3 \
-    PATH="/app/.venv/bin:$PATH"
-
+FROM runtime AS tooling
+# 清单按目标平台选择 uv。生产镜像不携带构建工具或 wheelhouse。
+COPY --from=ghcr.io/astral-sh/uv:0.9.30@sha256:538e0b39736e7feae937a65983e49d2ab75e1559d35041f9878b7b7e51de91e4 /uv /usr/local/bin/uv
+ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/bin/python3 UV_HTTP_TIMEOUT=120
 COPY backend/pyproject.toml backend/uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+# 联网备料只下载当前架构的锁定 wheel，不在业务镜像中安装 pip。
+FROM tooling AS download
+RUN uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.txt >/dev/null && \
+    uv run --no-project --with pip python -m pip download --only-binary=:all: \
+        --require-hashes -r /tmp/requirements.txt -d /wheels
+FROM scratch AS wheelhouse
+COPY --from=download /wheels/ /
 
+FROM tooling AS builder
+ARG OE_OFFLINE_WHEELS=0
+RUN --mount=type=bind,source=backend/wheelhouse,target=/wheelhouse \
+    --mount=type=cache,target=/root/.cache/uv \
+    case "$OE_OFFLINE_WHEELS" in \
+      0) uv sync --frozen --no-dev --no-install-project --no-build ;; \
+      1) uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.txt >/dev/null && \
+         uv venv && uv pip install --python /app/.venv/bin/python --no-cache --offline --no-index --no-build --require-hashes \
+           --find-links=/wheelhouse -r /tmp/requirements.txt ;; \
+      *) exit 2 ;; \
+    esac && .venv/bin/python -c 'import asyncpg, uvicorn, pgvector, orjson'
+
+FROM runtime
+COPY --from=builder /app /app
 COPY backend/app ./app
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./alembic.ini
-COPY backend/docker-entrypoint.sh /docker-entrypoint.sh
+COPY --chmod=755 backend/docker-entrypoint.sh /docker-entrypoint.sh
 COPY contracts /contracts
 COPY backend/scripts ./backend/scripts
 COPY backend/.python-version ./backend/.python-version
 COPY scripts/ ./scripts/
 COPY data/ ./data/
-
-RUN uv sync --frozen --no-dev \
-    && chmod +x /docker-entrypoint.sh
-
-# ---------------------------------------------------------------------------
-# Runtime
-# ---------------------------------------------------------------------------
-
-FROM openeuler/openeuler:24.03-lts
-
-WORKDIR /app
-
-RUN dnf install -y --setopt=install_weak_deps=False \
-        python3 \
-        curl \
-        ca-certificates \
-        shadow-utils \
-    && dnf clean all \
-    && rm -rf /var/cache/dnf
-
-COPY --from=builder /app /app
-COPY --from=builder /docker-entrypoint.sh /docker-entrypoint.sh
-COPY --from=builder /contracts /contracts
-
-ENV PATH="/app/.venv/bin:$PATH" \
-    UVICORN_WORKERS=1
-
-RUN groupadd -r shadowtrace && useradd -r -g shadowtrace shadowtrace \
-    && mkdir -p /app/data/probe-state \
-    && chown -R shadowtrace:shadowtrace /app /contracts
+ENV PATH="/app/.venv/bin:$PATH" UVICORN_WORKERS=1 PYTHONDONTWRITEBYTECODE=1
+RUN install -d -o shadowtrace -g shadowtrace -m 0750 /app/data/probe-state
 USER shadowtrace
-
 EXPOSE 8000 9527
-
 ENTRYPOINT ["/docker-entrypoint.sh"]
-CMD ["sh", "-c", "exec python -m uvicorn app.main:socket_app --host 0.0.0.0 --port 8000 --workers \"${UVICORN_WORKERS:-1}\" --log-level info"]
+CMD ["sh", "-ec", "test \"${UVICORN_WORKERS:-1}\" = 1 || exit 64; exec python -m uvicorn app.main:socket_app --host 0.0.0.0 --port 8000 --workers 1 --no-proxy-headers"]

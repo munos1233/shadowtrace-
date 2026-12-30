@@ -1,0 +1,13 @@
+# 可选受信审计。仅后端可读目录。
+services:
+  backend:
+    environment:
+      SOC_TRUSTED_AUDIT_FILE: /run/audit/issuers.json
+    volumes:
+      - type: bind
+        source: ${SOC_AUDIT_DIRECTORY:?Set SOC_AUDIT_DIRECTORY}
+        target: /run/audit
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: Z

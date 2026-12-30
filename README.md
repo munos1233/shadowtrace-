@@ -45,17 +45,16 @@ make down-v
 
 > 默认 `infra/docker-compose.yml` 保持安全默认值 `OHOS_PROBE_TLS_MODE=tls`（需通过挂载提供 `OHOS_PROBE_TLS_CERT` 与 `OHOS_PROBE_TLS_KEY`）。本地无证书回环联调时，可显式设置 `OHOS_PROBE_TLS_MODE=loopback-plain`（仅允许绑定 `127.0.0.1`，非回环地址与生产环境均 fail-closed 拒绝）。
 
-### 2. openEuler 24.03 LTS 兼容构建与 SELinux 覆盖
+### 2. openEuler 24.03 LTS 生产部署
+
+本分支提供后端、前端、PostgreSQL 16 + pgvector、Redis 7 四类 openEuler 镜像。部署前阅读 [openEuler 部署与验收](docs/openeuler.md)，准备独立站点配置和 TLS 身份。
 
 ```bash
-# 使用独立的 backend/Dockerfile.openeuler 构建，并为只读卷挂载补充 :ro,Z SELinux 标签
-docker compose \
-  -f infra/docker-compose.yml \
-  -f infra/docker-compose.openeuler.override.yml \
-  up -d --build
+source backend/.venv/bin/activate
+bash scripts/openeuler.sh check
+bash scripts/openeuler.sh config /etc/shadowtrace/site.env
+bash scripts/openeuler.sh up /etc/shadowtrace/site.env
 ```
-
-多容器共享只读文件（如生产环境多服务共享的 `SOC_ACCESS_POLICY`）请参考 [infra/docker-compose.openeuler.override.yml](infra/docker-compose.openeuler.override.yml) 中关于 `:ro,Z` 与 `:ro,z` 的说明。生产部署与发行验收请见 [infra/production.md](infra/production.md)。
 
 ---
 
