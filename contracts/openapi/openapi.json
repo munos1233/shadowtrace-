@@ -2976,6 +2976,81 @@
         }
       }
     },
+    "/api/v1/actions/effect-review": {
+      "get": {
+        "tags": [
+          "actions"
+        ],
+        "summary": "List Effect Reviews",
+        "description": "按当前受理记录列出已超期的独立效果读回，不提供重发入口。",
+        "operationId": "list_effect_reviews_api_v1_actions_effect_review_get",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 2147483647,
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 20,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectReviewPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/approvals/pending": {
       "get": {
         "tags": [
@@ -5419,6 +5494,18 @@
             "type": "string",
             "title": "Target"
           },
+          "target_evidence": {
+            "type": "string",
+            "enum": [
+              "entity_match",
+              "manual_unlinked"
+            ],
+            "title": "Target Evidence"
+          },
+          "investigation_version": {
+            "type": "integer",
+            "title": "Investigation Version"
+          },
           "impact_users": {
             "items": {
               "type": "integer"
@@ -5457,6 +5544,8 @@
           "operation_code",
           "target_type",
           "target",
+          "target_evidence",
+          "investigation_version",
           "validity_seconds",
           "expected_outcome",
           "reversibility",
@@ -8411,6 +8500,130 @@
           "entity_id"
         ],
         "title": "DomainEntity"
+      },
+      "EffectReviewItem": {
+        "properties": {
+          "action_id": {
+            "type": "string",
+            "title": "Action Id"
+          },
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "target_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Type"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "accepted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Accepted At"
+          },
+          "review_since": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Review Since"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "effect_verification_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effect Verification Status"
+          },
+          "writeback_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Writeback Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action_id",
+          "event_id",
+          "job_id",
+          "tool_name",
+          "target_type",
+          "target",
+          "accepted_at",
+          "review_since",
+          "status",
+          "effect_verification_status",
+          "writeback_status"
+        ],
+        "title": "EffectReviewItem"
+      },
+      "EffectReviewPage": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "page": {
+            "type": "integer",
+            "title": "Page",
+            "default": 1
+          },
+          "page_size": {
+            "type": "integer",
+            "title": "Page Size",
+            "default": 20
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EffectReviewItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "EffectReviewPage"
       },
       "EntitySet": {
         "properties": {
@@ -11539,6 +11752,30 @@
               }
             ],
             "title": "Approval Id"
+          },
+          "entity_accepted_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Accepted At"
+          },
+          "effect_review_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effect Review Since"
           }
         },
         "additionalProperties": false,
@@ -12140,6 +12377,30 @@
               }
             ],
             "title": "Approval Id"
+          },
+          "entity_accepted_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Accepted At"
+          },
+          "effect_review_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effect Review Since"
           },
           "deadline": {
             "anyOf": [

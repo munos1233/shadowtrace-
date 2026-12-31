@@ -45,6 +45,13 @@ BEGIN
 END
 $$
 """
+# 保留旧迁移使用的函数体。轮询时间和游标变化不影响证据时钟。
+EVIDENCE_CLOCK_0084 = EVIDENCE_CLOCK.replace(
+    "IF (NEW.severity",
+    """IF (NEW.evidence_digest IS DISTINCT FROM OLD.evidence_digest
+       OR NEW.primary_conflict IS DISTINCT FROM OLD.primary_conflict
+       OR NEW.severity""",
+)
 EVIDENCE_TRIGGER = """
 CREATE TRIGGER soc_evidence_version BEFORE UPDATE ON security_event
 FOR EACH ROW EXECUTE FUNCTION soc_evidence_clock()

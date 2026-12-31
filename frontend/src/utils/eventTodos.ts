@@ -10,6 +10,7 @@ export type EventTodoKind =
   | "report_pending"
   | "memory_review"
   | "writeback_resolve"
+  | "effect_review"
   | "side_effects_pending"
   | "close_blocked"
   | "close_ready"
@@ -61,7 +62,7 @@ export function hasWaitingApproval(actions: Action[]): boolean {
 }
 
 export function unknownActions(actions: Action[]): Action[] {
-  return actions.filter((action) => action.status === "unknown");
+  return actions.filter((action) => action.status === "unknown" && !action.effect_review_since);
 }
 
 export function unknownWritebacks(writebacks: EventWriteback[]): EventWriteback[] {
@@ -157,6 +158,17 @@ export function buildEventTodos(input: BuildEventTodosInput): EventTodoItem[] {
     });
   }
 
+  if (actions.some(action => action.effect_review_since && action.status === "unknown")) {
+    todos.push({
+      id: "effect-review",
+      kind: "effect_review",
+      label: "实体效果读回超期",
+      description: "外部已受理，执行结果未知。请在审批中心复核，后台只查单。",
+      tabKey: "actions",
+      externalHref: `/approvals?event_id=${encodeURIComponent(detail.event.event_id)}`,
+      priority: 39,
+    });
+  }
   if (needsWritebackResolve(detail, actions, writebacks)) {
     todos.push({
       id: "writeback-resolve",

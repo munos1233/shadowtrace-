@@ -84,7 +84,7 @@
         "部署仅允许分析"
       ],
       "evidence_version": 1,
-      "policy_version": "59f64b3df8c9465e1008199eae29e0a98a43bb81975184f862582871ee1284fc",
+      "policy_version": "74a83cabeba3b7ba9ce97b3c7f937a4cea0dc3c760f47faac8e531c733bf9c33",
       "active_task": null
     },
     "accepted": {
@@ -201,7 +201,7 @@
         "部署仅允许分析"
       ],
       "evidence_version": 1,
-      "policy_version": "526f7f3afbcd024b8078b72b41d7c1c13e32a18437a4ac831af24784df11c1f8",
+      "policy_version": "a0a53a77970de5cfea17cab4ccd00b34d24112aee17924d3e422d8a19c22f998",
       "active_task": null
     },
     "accepted": {

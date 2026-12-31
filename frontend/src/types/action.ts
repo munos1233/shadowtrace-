@@ -27,6 +27,9 @@ export interface Action {
   writeback_applicable?: boolean;
   writeback_readiness?: string;
   writeback_status?: string | null;
+  entity_accepted_at?: string | null;
+  effect_review_since?: string | null;
+  effect_verification_status?: string | null;
   disposition_source_ref?: Record<string, unknown> | null;
   executed_at?: string | null;
   updated_at: string | null;

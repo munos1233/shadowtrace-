@@ -335,6 +335,8 @@ export interface ActionDraftPreview {
   operation_code: string;
   target_type: string;
   target: string;
+  target_evidence: "entity_match" | "manual_unlinked";
+  investigation_version: number;
   impact_users: number[];
   validity_seconds: number;
   current_readback: Record<string, unknown>;

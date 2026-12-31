@@ -1460,6 +1460,15 @@ async def _investigation_capability(
         if row is not None:
             value = capability(row, principal, settings)
             if value.can_review_evidence:
+                if value.response_operations:
+                    from app.services.event_evidence import response_source
+
+                    if await response_source(db, row) is None:
+                        value.response_operations = []
+                        value.auto_response_enabled = False
+                        value.can_propose_response = False
+                        value.analysis_mode = "analysis_only"
+                        value.disabled_reasons.append("主来源与当前发布证据不一致，需重新核对")
                 if with_progress:
                     value.active_task = await read_progress(
                         db, principal, settings, active_http_event=event_id
@@ -2528,12 +2537,26 @@ async def get_actions(
             decisions = {
                 (r.action_id, r.plan_revision): r.approval_id for r in current if not r.decided_at
             }
-    items = [
-        s.ListedAction(
-            **item.model_dump(), approval_id=decisions.get((item.action_id, item.plan_revision))
+    from app.services.effect_review import listed_acceptance
+
+    claimed = [item.action_id for item in actions if item.execution_job_id]
+    acceptance = {}
+    if claimed:
+        async with _get_session_factory()() as session:
+            acceptance = await listed_acceptance(session, event_id, claimed)
+    items = []
+    for item in actions:
+        accepted, review = acceptance.get(
+            (item.action_id, item.execution_job_id or "", item.status.value), (None, None)
         )
-        for item in actions
-    ]
+        items.append(
+            s.ListedAction(
+                **item.model_dump(),
+                approval_id=decisions.get((item.action_id, item.plan_revision)),
+                entity_accepted_at=accepted,
+                effect_review_since=review,
+            )
+        )
 
     return s.ActionListResponse(total=total, page=page, page_size=page_size, items=items)
 

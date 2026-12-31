@@ -69,10 +69,6 @@ def evidence_issue(data: dict[str, Any]) -> str | None:
     """适配器可提供更严格的限制，不能用自报的肯定标志覆盖反证。"""
     if any(data.get(key) is not None and data[key] is not False for key in SOURCE_CLOSED_FLAGS):
         return "source_closed"
-    if data.get("audit_only") not in (None, False) or any(
-        key in data and data[key] is not True for key in ("explicit_alert", "auto_investigate")
-    ):
-        return "telemetry_only"
     if (
         any(data.get(key) in weak for key, weak in WEAK_VALUES.items())
         or data.get("evidence_complete", True) is not True
@@ -81,4 +77,39 @@ def evidence_issue(data: dict[str, Any]) -> str | None:
         )
     ):
         return "weak_attribution"
+    if data.get("audit_only") not in (None, False) or any(
+        key in data and data[key] is not True for key in ("explicit_alert", "auto_investigate")
+    ):
+        return "telemetry_only"
     return None
+
+
+def signal_issue(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return "evidence_unavailable"
+    # 事件快照可能带 normalized 外层，来源记录已解包。只检查契约定义的层级。
+    normalized = value.get("normalized")
+    nested = normalized.get("attributes") if isinstance(normalized, dict) else None
+    # 同一证据中，明确撤回优先于归因反证，二者都不能被普通遥测标记遮盖。
+    result = None
+    for row in (value, normalized, value.get("attributes"), nested):
+        if not isinstance(row, dict):
+            continue
+        issue = evidence_issue(row)
+        if issue == "source_closed":
+            return issue
+        if issue == "weak_attribution" or not result:
+            result = issue
+        for key in ("policy_evidence", "probe_policy_evidence"):
+            if key in row:
+                proof = row[key]
+                if (
+                    not isinstance(proof, dict)
+                    or proof.get("complete") is not True
+                    or proof.get("independent_process", True) is not True
+                    # 新旧原因字段可以并存，任何一项明确反证都必须保留。
+                    or evidence_issue(proof)
+                    or proof.get("reason") in WEAK_VALUES["evidence_reason"]
+                ):
+                    result = "weak_attribution"
+    return result

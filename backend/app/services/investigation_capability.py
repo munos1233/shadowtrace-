@@ -13,6 +13,7 @@ from app.db.models import SecurityEvent
 from app.models.enums import EventStatus
 from app.services.action_approval_policy import APPROVAL_POLICY_VERSION
 from app.services.analysis_admission import model_issue, pipeline_issue, price_binding
+from app.services.event_evidence import current_reference
 from app.services.investigation_guidance import full_loop_available
 from app.services.investigation_progress import TaskResponse, may_read_event
 
@@ -42,7 +43,8 @@ class InvestigationCapability(BaseModel):
 def capability(
     event: SecurityEvent, actor: Principal, settings: Settings
 ) -> InvestigationCapability:
-    ref = event.creation_source_ref or {}
+    current = current_reference(event)
+    ref = current or event.creation_source_ref or {}
     mode = settings.orchestration_mode.strip().lower()
     tenant = ref.get("source_tenant_id")
     in_scope = may_read_event(actor, settings, tenant)
@@ -61,6 +63,7 @@ def capability(
     operations = (
         view.operations()
         if in_scope
+        and current is not None
         and not event.closed_at
         and actor.has_any_role(["analyst", "approver", "disposition_operator", "admin"])
         else []
@@ -79,6 +82,8 @@ def capability(
         reasons.append("当前配置不满足模拟分析管线要求。真实来源请配置 graph 并使用只读调查")
     if event.status != EventStatus.NEW.value or event.closed_at:
         reasons.append("事件已进入调查或终态")
+    if event.primary_conflict:
+        reasons.append("主来源存在冲突，需人工核对")
     if not full_loop_available(mode):
         reasons.append("部署仅允许分析")
     elif not operations:

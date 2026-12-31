@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.adapters import extension, factory, sdk
 from app.core import config
 from app.core.auth import Principal
+from app.core.errors import InvestigationInProgressError
 from app.db import models as m
 from app.ingestion.source_ingester import SourceIngester
 from app.models.enums import EventType, Severity
@@ -261,8 +262,8 @@ async def test_correction_supersedes_queued_evidence_without_reopening(desk):
     async with desk.db() as db:
         source = (await db.scalars(select(m.SourceObject))).one()
         assert source.current_state_version == 2 and source.normalized["withdrawn"]
-    assert await _enqueue(desk.intents, original.intent_id) is None
-    await _skipped(desk, original)
+    assert await desk.intents._claim_intent(original.intent_id) is None
+    await _skipped(desk, original, "source_closed")
     desk.intents.schedule_dispatch.assert_called_once()
 
 
@@ -315,11 +316,7 @@ async def test_worker_fails_closed_after_enqueue(desk, monkeypatch, change):
     await _skipped(desk, row, reason)
 
 
-@pytest.mark.asyncio
-async def test_manual_review_supersedes_automatic_intent_and_stays_idempotent(desk):
-    await desk.poll()
-    row = await _pending(desk)
-    desk.settings.auto_investigate_enabled = False
+async def _manual_args(desk, row):
     actor = Principal(subject="analyst1", roles=["analyst"], tenant_id="lab")
     async with desk.db() as db:
         event = await db.get(m.SecurityEvent, row.event_id)
@@ -331,7 +328,7 @@ async def test_manual_review_supersedes_automatic_intent_and_stays_idempotent(de
         include_response_execution=False,
         generate_report=True,
     )
-    args = dict(
+    return dict(
         **fields,
         requested_by=actor.subject,
         request_idempotency_key="operator-1",
@@ -339,6 +336,14 @@ async def test_manual_review_supersedes_automatic_intent_and_stays_idempotent(de
         preview=preview,
         principal=actor,
     )
+
+
+@pytest.mark.asyncio
+async def test_manual_review_supersedes_automatic_intent_and_stays_idempotent(desk):
+    await desk.poll()
+    row = await _pending(desk)
+    desk.settings.auto_investigate_enabled = False
+    args = await _manual_args(desk, row)
     first = await desk.intents.create_or_replay_http_intent(**args)
     second = await desk.intents.create_or_replay_http_intent(**args)
     assert first.created and not second.created and second.intent_id == first.intent_id
@@ -348,6 +353,93 @@ async def test_manual_review_supersedes_automatic_intent_and_stays_idempotent(de
     target = await _enqueue(desk.intents, first.intent_id)
     admission = await desk.intents.mark_started(first.intent_id, broker_task_id=target.task_id)
     assert admission is IntentDeliveryAdmission.ACCEPTED
+
+
+async def _correct_incident(desk, severity="high"):
+    ref = desk.item.reference
+    ref.source_updated_at += timedelta(seconds=1)
+    ref.source_concurrency_token = "v2"
+    desk.item.normalized = desk.item.normalized | {"severity": severity, "account": "bob"}
+    await desk.poll()
+    await desk.poll()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage,severity",
+    [("pending", "high"), ("claimed", "high"), ("enqueued", "high"), ("enqueued", "low")],
+)
+async def test_outdated_manual_preview_releases_new_version_admission(desk, stage, severity):
+    await desk.poll()
+    row = await _pending(desk)
+    manual = await desk.intents.create_or_replay_http_intent(**await _manual_args(desk, row))
+    if stage == "claimed":
+        assert await desk.intents._claim_intent(manual.intent_id)
+    if stage == "enqueued":
+        assert await _enqueue(desk.intents, manual.intent_id)
+    await _correct_incident(desk, severity)
+    async with desk.db() as db:
+        expired = await db.get(m.InvestigationIntent, manual.intent_id)
+        assert (
+            expired.status == "skipped" and expired.skip_reason == "investigation_preview_changed"
+        )
+        assert expired.admission_version == 1
+        pending = (
+            await db.scalars(
+                select(m.InvestigationIntent).where(m.InvestigationIntent.status != "skipped")
+            )
+        ).all()
+        if severity == "high":
+            (fresh,) = pending
+            assert fresh.status == "pending" and fresh.admission_version == 2
+            assert fresh.intent_kind == "auto_investigate" and not fresh.generate_report
+            assert not fresh.include_response_execution and not fresh.requested_by
+        else:
+            assert not pending
+    assert (
+        await desk.intents.mark_started(manual.intent_id, broker_task_id=manual.task_id)
+        is IntentDeliveryAdmission.ALREADY_TERMINAL
+    )
+    assert desk.intents.schedule_dispatch.call_count == 1 + int(severity == "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_started_work_defers_new_publication_until_pure_investigation_retry(desk, manual):
+    await desk.poll()
+    row = await _pending(desk)
+    if manual:
+        row = await desk.intents.create_or_replay_http_intent(**await _manual_args(desk, row))
+    first = await _enqueue(desk.intents, row.intent_id)
+    assert (
+        await desk.intents.mark_started(row.intent_id, broker_task_id=first.task_id)
+        is IntentDeliveryAdmission.ACCEPTED
+    )
+    await _correct_incident(desk)
+    desk.intents.schedule_dispatch.assert_called_once()
+    if not manual:
+        with pytest.raises(InvestigationInProgressError):
+            await desk.intents.create_or_replay_http_intent(**await _manual_args(desk, row))
+    assert not await desk.intents._claim_batch(limit=10)
+    # 已接手的任务交还后，重启进程只允许当前版本重新准入。
+    worker = InvestigationIntentService(desk.db, settings=desk.settings)
+    assert await worker.mark_retry(row.intent_id, broker_task_id=first.task_id, error="worker_lost")
+    assert await _enqueue(worker, row.intent_id) is None
+    async with desk.db() as db:
+        old = await db.get(m.InvestigationIntent, row.intent_id)
+        assert old.status == "skipped"
+        fresh = (
+            await db.scalars(
+                select(m.InvestigationIntent).where(m.InvestigationIntent.status == "pending")
+            )
+        ).one()
+        assert fresh.admission_version == 2 and not fresh.include_response_execution
+    target = await _enqueue(worker, fresh.intent_id)
+    assert target and target.task_id != first.task_id and not target.resume_from_checkpoint
+    assert (
+        await worker.mark_started(fresh.intent_id, broker_task_id=target.task_id)
+        is IntentDeliveryAdmission.ACCEPTED
+    )
 
 
 @pytest.fixture
@@ -445,7 +537,9 @@ async def test_aged_alert_must_not_mix_old_high_priority_with_revised_low_source
     async with ctx.db() as db:
         event = await db.get(m.SecurityEvent, first.event_id)
         source = await db.get(m.SourceObject, first.source_record_id)
-        assert event.severity == "high" and source.normalized["severity"] == "low"
+        assert event.severity == source.normalized["severity"] == "low"
+        assert event.published_source_version == source.current_state_version
+        assert event.investigation_version == 2
         assert source.current_state_version == 2
         assert not await db.scalar(select(m.InvestigationIntent))
         logs = await _logs(db, first.event_id)

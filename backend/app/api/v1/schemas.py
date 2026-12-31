@@ -191,6 +191,8 @@ class ActionDraftPreview(BaseModel):
     operation_code: str
     target_type: str
     target: str
+    target_evidence: Literal["entity_match", "manual_unlinked"]
+    investigation_version: int
     impact_users: list[int] = Field(default_factory=list)
     validity_seconds: int
     current_readback: dict[str, Any] = Field(default_factory=dict)
@@ -588,6 +590,8 @@ class DecisionTraceResponse(BaseModel):
 
 class ListedAction(Action):
     approval_id: str | None = None
+    entity_accepted_at: datetime | None = None
+    effect_review_since: datetime | None = None
 
 
 class ActionListResponse(PageMeta):

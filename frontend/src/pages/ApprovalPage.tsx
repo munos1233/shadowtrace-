@@ -11,6 +11,7 @@ import {
   type ApprovalDecisionBody,
 } from "../stores/approvalStore";
 import ApprovalCard from "../components/approval/ApprovalCard";
+import EffectReviewQueue from "../components/approval/EffectReviewQueue";
 import ApprovalActionModal from "../components/approval/ApprovalActionModal";
 import { ApiError } from "../services/apiClient";
 import { isApprovalUiDisabled } from "../config/auth";
@@ -157,6 +158,7 @@ export default function ApprovalPage() {
       <Button type="link" disabled={queue.loading} onClick={() => void loadPendingApprovals()}>
         刷新
       </Button>
+      <EffectReviewQueue eventId={eventFilter} />
 
       {eventFilter && (
         <Alert

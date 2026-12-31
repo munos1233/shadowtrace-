@@ -501,6 +501,10 @@ class Settings(BaseSettings):
         ge=30.0,
         le=3600.0,
     )
+    # 受理后的效果读回时限独立于执行租约。超期只进入复核，不重新下发。
+    entity_effect_timeout_seconds: int = Field(
+        default=900, ge=1, le=604800, alias="ENTITY_EFFECT_TIMEOUT_SECONDS"
+    )
     action_execution_max_attempts: int = Field(
         default=5,
         alias="ACTION_EXECUTION_MAX_ATTEMPTS",

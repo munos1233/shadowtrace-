@@ -35,6 +35,7 @@ import { usableChannel } from "../utils/adapterChannel";
 import AdapterStatus from "../components/event/AdapterStatus";
 import EventOperationalInsights from "../components/event/EventOperationalInsights";
 import ActionWritebackStatus from "../components/event/ActionWritebackStatus";
+import { ActionOutcome } from "../components/event/ActionOutcome";
 import EventTodoBar from "../components/event/EventTodoBar";
 import InvestigationPhaseBanner from "../components/event/InvestigationPhaseBanner";
 import EntityList from "../components/event/EntityList";
@@ -228,7 +229,10 @@ function ActionsPanel({
         ),
     },
     { title: "执行主体", dataIndex: "execution_owner", render: (value) => value || "暂无数据" },
-    { title: "状态", dataIndex: "status", render: (value) => <Tag>{value}</Tag> },
+    {
+      title: "受理、执行和效果", dataIndex: "status", width: 200,
+      render: (_, action) => <ActionOutcome action={action} />,
+    },
     {
       title: "写回义务",
       key: "writeback_obligation",
@@ -317,7 +321,7 @@ function ActionsPanel({
       columns={columns}
       pagination={{ pageSize: 10, hideOnSinglePage: true }}
       locale={{ emptyText: "暂无数据" }}
-      scroll={{ x: 1300 }}
+      scroll={{ x: 1500 }}
     />
   );
 

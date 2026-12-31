@@ -10,7 +10,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, text
 
-from app.db.investigation_schema import EVIDENCE_CLOCK
+from app.db.investigation_schema import EVIDENCE_CLOCK_0084
 
 
 def release_target(config: Config) -> str:
@@ -60,8 +60,14 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("observation_id, queued_at, rebuild, covered_revision", "correlation_entry"),
         ("source_tenant_id, sampled_at, completed_at, stats", "correlation_progress"),
         ("observation_id, source_tenant_id, queued_at", "shadow_retry"),
-        ("investigation_version", "security_event"),
-        ("admission_fingerprint, task_mode, requested_tenant_id", "investigation_intent"),
+        (
+            "investigation_version, published_source_version, evidence_digest, primary_conflict",
+            "security_event",
+        ),
+        (
+            "admission_version, admission_fingerprint, task_mode, requested_tenant_id",
+            "investigation_intent",
+        ),
         ("auto_checked_at", "source_event_link"),
         ("incident_id, observation_id", "incident_background"),
         (
@@ -79,6 +85,8 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("sequence_weak_member", "ix_weak_page"),
         ("sequence_weak_member", "ix_weak_changed"),
         ("source_object", "ix_ops_source_object"),
+        ("source_object", "ix_source_object_lookup"),
+        ("source_object", "ix_supporting_parent"),
         ("behavior_observation", "ix_ops_behavior_observation"),
         ("cross_domain_incident", "ix_ops_cross_domain_incident"),
     ):
@@ -101,6 +109,17 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     """)
     ):
         raise ValueError("案件研判去重索引缺失或无效")
+
+    if not connection.scalar(
+        text("""
+        SELECT indisvalid AND indisready AND indisunique AND indnkeyatts=1
+            AND pg_get_indexdef(indexrelid,1,true)='event_id'
+            AND pg_get_expr(indpred,indrelid) = '((role)::text = ''primary''::text)'
+        FROM pg_index WHERE indrelid='source_event_link'::regclass
+          AND indexrelid=to_regclass('uq_current_primary')
+    """)
+    ):
+        raise ValueError("事件当前主来源唯一索引缺失或无效")
 
     for name in (
         "ix_audit_session_window",
@@ -127,7 +146,7 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
               AND tgtype=19 AND prosrc=:clock
         )
     """),
-        {"clock": EVIDENCE_CLOCK.split("$$")[1]},
+        {"clock": EVIDENCE_CLOCK_0084.split("$$")[1]},
     ):
         raise ValueError("调查证据版本触发器缺失、停用或未升级")
 

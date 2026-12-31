@@ -51,6 +51,7 @@ const TAB_LINK_LABEL: Record<string, string> = {
 function todoColor(kind: EventTodoItem["kind"]): "success" | "warning" | "info" {
   switch (kind) {
     case "approval_pending":
+    case "effect_review":
     case "writeback_resolve":
     case "close_blocked":
     case "side_effects_pending":
@@ -65,6 +66,7 @@ function todoColor(kind: EventTodoItem["kind"]): "success" | "warning" | "info" 
 function externalLinkLabel(kind: EventTodoItem["kind"]): string {
   switch (kind) {
     case "approval_pending":
+    case "effect_review":
       return "前往审批中心";
     case "memory_review":
       return "前往知识审核";

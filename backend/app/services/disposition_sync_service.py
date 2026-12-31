@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -71,6 +72,7 @@ from app.models.workflow import (
     delivery_status_eligible_for_operator_retry_pause,
     is_operator_retry_terminal_success,
     operator_retry_writeback_status_blocked,
+    validate_action_status_transition,
     validate_job_status_transition,
     validate_outbox_delivery_transition,
     validate_writeback_status_transition,
@@ -83,6 +85,7 @@ from app.services.context_service import (
 )
 from app.services.disposition_command_factory import DispositionCommandFactory
 from app.services.disposition_guard_context import resolve_approved_action_ids
+from app.services.effect_review import EFFECT_TIMEOUT, mark_overdue, waiting_for_effect
 from app.services.execution_job_persistence import (
     job_from_row,
     load_target_results_for_job,
@@ -366,7 +369,11 @@ async def _outbox_binding_current(
 ) -> bool:
     from app.services.action_draft_service import source_revision_digest
     from app.services.action_mapper import action_from_orm
-    from app.services.approval_engine import _latest_approval, approved_for_dispatch
+    from app.services.approval_engine import (
+        _latest_approval,
+        approval_evidence_issue,
+        approved_for_dispatch,
+    )
 
     row = await session.get(orm.Action, outbox.action_id)
     if row is None or outbox.superseded_by_disposition_id is not None:
@@ -381,7 +388,14 @@ async def _outbox_binding_current(
         if row.provider_name and row.provider_name != disposition_provider_name(get_settings()):
             return False
         latest = await _latest_approval(session, row)
-        return approved_for_dispatch(action_from_orm(row), latest)
+        action = action_from_orm(row)
+        if (
+            submitting
+            and latest is not None
+            and await approval_evidence_issue(session, action, latest)
+        ):
+            return False
+        return approved_for_dispatch(action, latest)
     action = action_from_orm(row)
     approval = await _latest_approval(session, row)
     if (
@@ -427,6 +441,10 @@ async def _outbox_binding_current(
             return False
     if not submitting:
         return True
+    if await approval_evidence_issue(session, action, approval):
+        return False
+    if (approval.detail or {})["approval_evidence"]["source_record_id"] != outbox.source_record_id:
+        return False
     event = await session.get(orm.SecurityEvent, outbox.event_id, with_for_update=True)
     source = await session.get(orm.SourceObject, outbox.source_record_id, with_for_update=True)
     if (
@@ -459,6 +477,60 @@ async def _outbox_binding_current(
         and detail.get("source_revision") == source_revision_digest(source)
         and approval.operator == command.operator_id
     )
+
+
+async def _expire_undelivered_review(
+    session: AsyncSession, row: orm.Action, outbox: orm.DispositionOutbox
+) -> str | None:
+    """调用方已锁定事件、出站行、任务和动作。仅取消尚未提交的本地任务。"""
+    from app.services.action_mapper import action_from_orm
+    from app.services.approval_engine import (
+        _latest_approval,
+        approval_evidence_issue,
+        expire_approval,
+    )
+
+    if (
+        row.execution_owner != ExecutionOwner.XDR_MANAGED.value
+        or outbox.delivered_at is not None
+        or outbox.latest_writeback_status not in {None, WritebackStatus.PENDING.value}
+    ):
+        return None
+    approval = await _latest_approval(session, row)
+    if approval is None:
+        return None
+    action = action_from_orm(row)
+    issue = await approval_evidence_issue(session, action, approval)
+    if not issue:
+        return None
+    if await _latest_receipt_sequence(session, outbox.writeback_id) is not None:
+        return None
+    now = datetime.now(UTC)
+    expire_approval(approval, issue, now)
+    row.writeback_block_reason = issue
+    if action.status is ActionStatus.EXECUTING and row.execution_job_id:
+        job = await session.get(orm.ActionExecutionJob, row.execution_job_id)
+        if (
+            job is not None
+            and job.action_id == row.action_id
+            and job.event_id == row.event_id
+            and not job.provider_job_id
+            and job.status in (ExecutionJobStatus.QUEUED.value, ExecutionJobStatus.RUNNING.value)
+        ):
+            validate_job_status_transition(
+                ExecutionJobStatus(job.status), ExecutionJobStatus.CANCELLED
+            )
+            validate_action_status_transition(
+                action.action_category, action.status, ActionStatus.FAILED
+            )
+            job.status = ExecutionJobStatus.CANCELLED.value
+            job.provider_message = issue
+            job.claimed_by = None
+            job.lease_expires_at = None
+            job.finished_at = job.updated_at = now
+            row.status = ActionStatus.FAILED.value
+            row.updated_at = now
+    return issue
 
 
 def verified_sdk_effect(
@@ -512,7 +584,9 @@ def verified_sdk_effect(
     row = active[0]
     target = job.target_results[0]
     try:
-        effect = EntityEffectCompletion.model_validate(job.raw_result.get("effect_completion"))
+        effect = EntityEffectCompletion.model_validate(
+            job.raw_result.get("effect_completion"), strict=True
+        )
         command = DispositionCommand.model_validate(row.command_payload)
         kind, subject, applied = parse_entity_effect_target(
             effect.entity_action_code, effect.canonical_target
@@ -544,6 +618,7 @@ def verified_sdk_effect(
         == effect.canonical_target
         == getattr(command.operation_params, "canonical_target", None)
         and target.artifact_id == effect.provider_record_id
+        and type(target.raw_result.get("observed_version")) is int
         and target.raw_result.get("observed_version") == effect.observed_version
         and target.raw_result.get("disposition_id") == row.disposition_id
         and target.raw_result.get("writeback_id") == row.writeback_id
@@ -1825,14 +1900,18 @@ class DispositionSyncService:
                             action_row.status,
                             action_row.superseded_by_revision,
                         )
+                        issue = await _expire_undelivered_review(session, action_row, outbox)
                         self._block_outbox_for_writeback_fence(
                             outbox,
                             now=datetime.now(UTC),
-                            error_detail=(
+                            error_detail=issue
+                            or (
                                 "approval revoked before delivery: "
                                 f"action status={action_row.status}"
                             ),
                         )
+                        if issue:
+                            outbox.last_error_code = issue
                         return
                 # ISSUE-224: enqueue validated against resolve_approved_action_ids;
                 # delivery-time guard re-validates source_locator, message_code,
@@ -2198,7 +2277,13 @@ class DispositionSyncService:
             }
         )
         if (
-            current is ExecutionJobStatus.RUNNING
+            (
+                current is ExecutionJobStatus.RUNNING
+                or (
+                    current is ExecutionJobStatus.QUEUED
+                    and command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
+                )
+            )
             and receipt.status is WritebackStatus.ACCEPTED
             and mapped.status is ExecutionJobStatus.QUEUED
         ):
@@ -2244,13 +2329,20 @@ class DispositionSyncService:
 
     async def reconcile_pending_entity_effects(self, *, limit: int = 10) -> int:
         """Poll independently-applied provider effects for delivered entity commands."""
+        now = datetime.now(UTC)
+        timeout = timedelta(seconds=get_settings().entity_effect_timeout_seconds)
         async with self._session_factory() as session, session.begin():
             pending_projection = orm.ActionExecutionJob.raw_result[
                 "effect_projection_pending"
             ].as_boolean()
             rows = list(
-                await session.scalars(
-                    select(orm.DispositionOutbox)
+                await session.execute(
+                    select(
+                        orm.DispositionOutbox,
+                        orm.ActionExecutionJob.job_id,
+                        orm.ActionExecutionJob.status,
+                    )
+                    .select_from(orm.DispositionOutbox)
                     .join(
                         orm.Action,
                         orm.Action.action_id == orm.DispositionOutbox.action_id,
@@ -2275,6 +2367,7 @@ class DispositionSyncService:
                                 ]
                             ),
                             pending_projection.is_(True),
+                            waiting_for_effect(),
                         ),
                     )
                     .order_by(orm.DispositionOutbox.updated_at, orm.DispositionOutbox.outbox_id)
@@ -2283,9 +2376,25 @@ class DispositionSyncService:
                 )
             )
             # 一批长期离线的目标不能阻塞其余已受理动作的读回。
-            outbox_ids = [row.outbox_id for row in rows]
-            for row in rows:
-                row.updated_at = datetime.now(UTC)
+            outbox_ids = [row.outbox_id for row, _, _ in rows]
+            overdue = [
+                (row.outbox_id, row.action_id, job_id)
+                for row, job_id, status in rows
+                if status in {ExecutionJobStatus.RUNNING.value, ExecutionJobStatus.QUEUED.value}
+                and (row.delivered_at or row.created_at) + timeout <= now
+            ]
+            for row, _, _ in rows:
+                row.updated_at = now
+        # 先释放批量轮询锁，再按作业、动作、发件箱的顺序锁定并复核。
+        # 即使外部查单服务暂时不可用，本地也会按期进入复核。
+        for outbox_id, action_id, job_id in overdue:
+            try:
+                async with self._session_factory() as session, session.begin():
+                    await mark_overdue(
+                        session, outbox_id, action_id, job_id, now=now, timeout=timeout
+                    )
+            except Exception:
+                logger.exception("failed to mark overdue effect outbox=%s", outbox_id)
         reconciled = 0
         for outbox_id in outbox_ids:
             try:
@@ -2348,12 +2457,13 @@ class DispositionSyncService:
             action_id = action.action_id
             job_id = action.execution_job_id
         try:
-            completion = await self._maybe_complete_entity_effect(
-                action,
-                command,
-                receipt,
-                adapter,
-            )
+            async with asyncio.timeout(min(30, get_settings().entity_effect_timeout_seconds)):
+                completion = await self._maybe_complete_entity_effect(
+                    action,
+                    command,
+                    receipt,
+                    adapter,
+                )
         except (DependencyUnavailableError, TimeoutError, OSError, ValueError) as exc:
             logger.warning(
                 "entity effect readback unavailable; will retry outbox=%s error=%s",
@@ -2381,8 +2491,9 @@ class DispositionSyncService:
         projection: ActionExecutionJob | None = None
         async with self._session_factory() as session:
             async with session.begin():
+                locked_job = None
                 if job_id:
-                    await session.get(
+                    locked_job = await session.get(
                         orm.ActionExecutionJob,
                         job_id,
                         with_for_update=True,
@@ -2400,6 +2511,9 @@ class DispositionSyncService:
                 if (
                     locked_action is None
                     or locked_outbox is None
+                    or locked_job is None
+                    or locked_job.action_id != action_id
+                    or locked_job.event_id != locked_action.event_id
                     or locked_action.execution_job_id != job_id
                     or locked_outbox.writeback_id != receipt.writeback_id
                     or locked_outbox.delivery_status != OutboxDeliveryStatus.DELIVERED.value
@@ -2410,6 +2524,14 @@ class DispositionSyncService:
                     or not await _outbox_binding_current(
                         session, locked_outbox, command, accepted=receipt_row
                     )
+                ):
+                    return False
+                # 只允许尚未完成或由超期转入人工复核的任务更新实体事实。
+                # 重放投影可以恢复缓存，但不能重复计为一次新的执行。
+                replay = locked_job.status in _TERMINAL_JOB_STATUSES
+                if locked_job.status == ExecutionJobStatus.UNKNOWN.value and (
+                    locked_job.provider_code != EFFECT_TIMEOUT
+                    or locked_action.status != ActionStatus.UNKNOWN.value
                 ):
                     return False
                 if completion.verified:
@@ -2443,7 +2565,11 @@ class DispositionSyncService:
                         projection.job_id,
                         with_for_update=True,
                     )
-                    if row is not None:
+                    if (
+                        row is not None
+                        and row.status == projection.status.value
+                        and row.attempt == projection.attempt
+                    ):
                         raw_result = dict(row.raw_result or {})
                         raw_result["effect_projection_pending"] = False
                         row.raw_result = sanitize_raw_result(raw_result)
@@ -2454,7 +2580,7 @@ class DispositionSyncService:
                 projection.job_id,
             )
             return False
-        return completion.verified
+        return completion.verified and not replay
 
     async def _publish_entity_effect_projection(
         self,
@@ -2633,6 +2759,7 @@ class DispositionSyncService:
                 ActionStatus.UNKNOWN,
             )
             action.status = ActionStatus.UNKNOWN.value
+            action.effect_verification_status = "unverifiable"
             action.updated_at = now
         row.claimed_by = None
         row.lease_expires_at = None
@@ -2699,6 +2826,12 @@ class DispositionSyncService:
                 )
                 return job_from_row(row, target_results=targets)
             return None
+        prior = ActionStatus(action.status)
+        if prior is ActionStatus.UNKNOWN:
+            if current is not ExecutionJobStatus.UNKNOWN or row.provider_code != EFFECT_TIMEOUT:
+                return None
+        elif prior is not ActionStatus.EXECUTING:
+            return None
         now = datetime.now(UTC)
         target_result = TargetExecutionResult(
             canonical_target=completion.canonical_target,
@@ -2753,17 +2886,27 @@ class DispositionSyncService:
         row.raw_result = (
             combined if "effect_completion" in combined else sanitize_raw_result(evidence)
         )
-        if ActionStatus(action.status) is ActionStatus.EXECUTING:
-            from app.models.enums import ActionCategory
-            from app.models.workflow import validate_action_status_transition
+        from app.models.enums import ActionCategory
+        from app.models.workflow import validate_action_status_transition
 
-            validate_action_status_transition(
-                ActionCategory(action.action_category),
-                ActionStatus.EXECUTING,
-                ActionStatus.SUCCESS,
+        validate_action_status_transition(
+            ActionCategory(action.action_category), prior, ActionStatus.SUCCESS
+        )
+        action.status = ActionStatus.SUCCESS.value
+        action.executed_at = now
+        action.updated_at = now
+        # 效果来源于校验过的独立观察。外部命令受理绝不能冒充来源写回确认。
+        action.effect_verification_status = "verified"
+        if prior is ActionStatus.UNKNOWN:
+            session.add(
+                orm.EventAuditLog(
+                    event_id=action.event_id,
+                    from_status=prior.value,
+                    to_status=action.status,
+                    operator="DispositionSyncService",
+                    reason=f"late_effect_verified:{action.action_id}:{job_id}",
+                )
             )
-            action.status = ActionStatus.SUCCESS.value
-            action.executed_at = now
         job_projection = ActionExecutionJob(
             job_id=job_id,
             event_id=outbox.event_id,

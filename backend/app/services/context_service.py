@@ -907,6 +907,30 @@ class EventContextStore:
             row = await session.get(orm.EventContextFieldVersion, (event_id, key))
             return int(row.current_version) if row is not None else None
 
+    async def sync_source_publication(self, event_id: str) -> bool:
+        """仅把已提交的发布写入缓存，不在提交后重新分配版本或重写旧证据。"""
+        journal, clock = orm.EventContextJournal, orm.EventContextFieldVersion
+        async with self._session_factory() as session:
+            pairs = await session.execute(
+                select(journal.field_name, journal.value, journal.version)
+                .join(
+                    clock,
+                    (journal.event_id == clock.event_id)
+                    & (journal.field_name == clock.field_name)
+                    & (journal.version == clock.current_version),
+                )
+                .where(
+                    journal.event_id == event_id,
+                    journal.field_name.in_(("event", "source_snapshot")),
+                )
+            )
+            fields: dict[str, Any] = {}
+            for name, value, version in pairs:
+                fields[name] = self._unwrap_journal_value(value)
+                fields[version_field(name)] = version
+        self._clear_degraded_cache(event_id)
+        return bool(fields) and await self._redis_set_fields(event_id, fields, log_entry=None)
+
     async def get_versioned_field(self, event_id: str, key: str) -> tuple[Any, int]:
         """Read a field value and its authoritative version in one DB statement."""
         if key not in CONTEXT_FIELD_NAMES:

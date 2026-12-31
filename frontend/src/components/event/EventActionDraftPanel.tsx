@@ -13,6 +13,7 @@ import AdapterStatus from "./AdapterStatus";
 
 const rejectionLabels: Record<string, string> = {
   preview_changed: "对象或申请内容已变化，请重新预览",
+  unlinked_target_reason_required: "手填目标尚无本案证据关联，请填写业务依据后重新预览",
   no_permission: "当前账号缺少处置权限",
   operation_not_supported: "当前来源不支持该操作",
   operation_not_allowed: "当前来源未授权该操作",
@@ -60,6 +61,7 @@ function DraftForm({ eventId, connectorId, onCreated }: DraftProps) {
   const [submitting, setSubmitting] = useState(false);
   const active = useRef(false);
   const [form] = Form.useForm<{ target: string; reason?: string }>();
+  const unlinked = preview?.value.target_evidence === "manual_unlinked";
   const catalog = capability ? operationCatalog(capability) : [];
   const selected = operation ? catalog.find(item => operationKey(item) === operation) : catalog[0];
 
@@ -183,16 +185,25 @@ function DraftForm({ eventId, connectorId, onCreated }: DraftProps) {
           </Form.Item>
           {preview && (
             <Alert
-              type="info" showIcon style={{ marginBottom: 10 }}
+              type={unlinked ? "warning" : "info"} showIcon style={{ marginBottom: 10 }}
               message={preview.value.expected_outcome}
               description={<Space direction="vertical" size={2}>
                 <span>来源 {connectorId} · {preview.value.operation_code} · {preview.value.target}</span>
+                {preview.value.investigation_version != null && (
+                  <span>证据版本 {preview.value.investigation_version}</span>
+                )}
+                {unlinked && <strong>手填目标，尚无本案证据关联。提交前请核对业务依据。</strong>}
+                {preview.value.target_evidence === "entity_match" && <span>目标与本案实体字段匹配</span>}
+                {preview.value.current_readback?.status === "not_queried" && (
+                  <span>尚未查询当前状态，影响范围未知。</span>
+                )}
                 <span>{preview.value.recovery_plan}</span>
                 <span>申请人 {preview.value.requester} · 有效期 {preview.value.validity_seconds} 秒</span>
               </Space>}
             />
           )}
-          <Button type="primary" loading={submitting} onClick={() => void submit()}>
+          <Button type="primary" loading={submitting} onClick={() => void submit()}
+            disabled={unlinked && !form.getFieldValue("reason")?.trim()}>
             {preview ? "确认提交审批" : "预览草案"}
           </Button>
         </Form>

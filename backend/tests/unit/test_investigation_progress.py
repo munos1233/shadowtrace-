@@ -15,8 +15,10 @@ from app.core.auth import Principal, get_principal
 from app.core.config import Settings, get_settings
 from app.db import models as orm
 from app.main import app
+from app.services import event_service
 from app.services import investigation_intent_service as intents
 from app.services.event_service import EventService
+from tests.unit.test_auto_admission import _mock_item
 
 FIXTURE = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/investigation.json"
 
@@ -43,28 +45,18 @@ async def _setup(db, monkeypatch, mode):
     )
     actor = Principal(subject="analyst", tenant_id="lab", roles=["analyst"])
     event_id = "evt-mode-" + mode
-    async with db() as session, session.begin():
-        session.add(
-            orm.SecurityEvent(
-                event_id=event_id,
-                status="new",
-                title="Investigation test",
-                event_type="account_anomaly",
-                severity="high",
-                source_type="mock_xdr",
-                creation_source_ref={
-                    "source_tenant_id": "lab",
-                    "source_product": "mock_xdr",
-                    "source_kind": "incident",
-                    "source_object_id": event_id,
-                    "connector_id": "lab-source",
-                },
-            )
-        )
     store = AsyncMock()
     store.get_full_context.return_value = {}
     store.get.return_value = None
     svc = EventService(db, store, degraded_flags=MagicMock())
+    # 保留完整操作目录契约，使用真实的入库、主来源及证据发布流程构造样本。
+    monkeypatch.setattr(event_service, "get_settings", lambda: cfg)
+    monkeypatch.setattr(event_service, "new_event_id", lambda identity, occurred: event_id)
+    source = _mock_item(event_id)
+    source.reference.connector_id = "lab-source"
+    source.title = "Investigation test"
+    result = await svc.ingest_source_object(source)
+    assert result.event_id == event_id
     ledger = intents.InvestigationIntentService(db, settings=cfg)
     for target, provider in (
         (get_principal, lambda: actor),
@@ -150,6 +142,14 @@ async def test_live_api_progress_contract(audit_db, monkeypatch):
                     assert (await c.get("/api/v1" + task_url)).status_code == 404
                 entries[status] = progress
             assert (await _read(c, path + "/investigation-capability"))["active_task"] is None
+            # 历史事件仅有创建出处或未回填证据时，同一 API 仍可读，处置目录必须关闭。
+            async with audit_db() as db, db.begin():
+                historical = await db.get(orm.SecurityEvent, eid)
+                historical.evidence_digest = historical.published_source_version = None
+            historical_view = await _read(c, path + "/investigation-capability")
+            assert historical_view["can_review_evidence"]
+            assert not historical_view["response_operations"]
+            assert not historical_view["can_propose_response"]
             cfg.task_mode = "background" if mode == "celery" else "celery"
             assert (await _read(c, reader))["task_mode"] == mode
             actor.tenant_id = "another"

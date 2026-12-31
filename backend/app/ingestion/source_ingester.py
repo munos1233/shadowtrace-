@@ -36,6 +36,7 @@ from app.models.source import (
     SourceReference,
 )
 from app.services.behavior_observation_projection import BehaviorObservationProjection
+from app.services.event_publication import lock_source_families
 from app.services.event_service import (
     EventService,
     IngestableSource,
@@ -781,6 +782,8 @@ class SourceIngester:
         projected = _supporting_projection(item)
         async with self._session_factory() as session:
             async with session.begin():
+                if ref.parent_source_object_id:
+                    await lock_source_families(session, ref, ref.parent_source_object_id)
                 await self._ensure_connector_for_ref(
                     session,
                     ref,
@@ -813,16 +816,24 @@ class SourceIngester:
                     ):
                         idempotent = True
                     else:
+                        # 更正和撤回可以省略父 ID，不能借修订改变原父对象的归属。
+                        if existing.parent_source_object_id and ref.parent_source_object_id not in (
+                            None,
+                            existing.parent_source_object_id,
+                        ):
+                            raise ValueError("supporting_parent_conflict")
+                        existing.parent_source_object_id = (
+                            existing.parent_source_object_id or ref.parent_source_object_id
+                        )
                         existing.current_source_status_raw = ref.source_status_raw
                         existing.current_source_disposition = ref.source_disposition.value
                         existing.current_concurrency_token = ref.source_concurrency_token
                         existing.current_source_updated_at = ref.source_updated_at
                         existing.current_state_version += 1
                         existing.source_sync_state = "synced"
-                        if projected:
-                            existing.normalized = projected
+                        existing.normalized = projected
                         await session.flush()
-                        idempotent = True
+                        idempotent = False
                 else:
                     session.add(
                         orm.SourceObject(
@@ -854,9 +865,17 @@ class SourceIngester:
                     await session.flush()
                     idempotent = False
 
-        # Supporting object is now committed: re-enrich the parent event's entities
-        # via the adapter-recorded parent_source_object_id back-reference.
-        await self._events.refresh_events_for_supporting_ref(ref)
+                if existing is not None:
+                    ref = ref.model_copy(
+                        update={"parent_source_object_id": existing.parent_source_object_id}
+                    )
+                publication = (
+                    await self._events.publish_supporting_in_session(session, ref)
+                    if ref.parent_source_object_id and not idempotent
+                    else None
+                )
+        if publication is not None:
+            await self._events.finish_supporting_publication(publication)
         behavior_failed = not await self._project_behavior_observation(record_id)
         return idempotent, behavior_failed
 

@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Query
+from pydantic import BaseModel
 from sqlalchemy import and_, func, select, true, tuple_
 
 from app.api.v1 import schemas as s
@@ -24,6 +25,7 @@ from app.db import models as orm
 from app.models.enums import ActionStatus
 from app.services.action_mapper import action_from_orm
 from app.services.approval_engine import ApprovalOutcome, approval_status_label
+from app.services.effect_review import waiting_for_effect
 
 router = APIRouter(tags=["actions"])
 
@@ -38,6 +40,89 @@ class PendingApproval(s.ListedAction):
 
 class PendingApprovalPage(s.PageMeta):
     items: list[PendingApproval]
+
+
+class EffectReviewItem(BaseModel):
+    action_id: str
+    event_id: str
+    job_id: str
+    tool_name: str
+    target_type: str | None
+    target: str | None
+    accepted_at: datetime
+    review_since: datetime
+    status: str
+    effect_verification_status: str | None
+    writeback_status: str | None
+
+
+class EffectReviewPage(s.PageMeta):
+    items: list[EffectReviewItem]
+
+
+@router.get("/actions/effect-review", response_model=EffectReviewPage)
+async def list_effect_reviews(
+    principal: ReadPrincipal,
+    page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    event_id: Annotated[str | None, Query(min_length=1)] = None,
+) -> EffectReviewPage:
+    """按当前受理记录列出已超期的独立效果读回，不提供重发入口。"""
+    tenant = principal.tenant_id
+    if not tenant:
+        return EffectReviewPage(items=[], total=0, page=page, page_size=page_size)
+    action, job, box = orm.Action, orm.ActionExecutionJob, orm.DispositionOutbox
+    query = (
+        select(
+            action.action_id,
+            action.event_id,
+            job.job_id,
+            action.tool_name,
+            action.target_type,
+            action.target,
+            func.coalesce(box.delivered_at, box.created_at).label("accepted_at"),
+            job.updated_at.label("review_since"),
+            action.status,
+            action.effect_verification_status,
+            action.writeback_status,
+        )
+        .select_from(action)
+        .join(job, job.job_id == action.execution_job_id)
+        .join(box, box.action_id == action.action_id)
+        .join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id)
+        .where(
+            waiting_for_effect(),
+            action.disposition_source_ref["source_tenant_id"].astext == tenant,
+            orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext == tenant,
+        )
+    )
+    if event_id is not None:
+        query = query.where(action.event_id == event_id)
+    pending = query.cte("pending_effect_reviews")
+    count = select(func.count().label("total")).select_from(pending).subquery()
+    batch = (
+        select(pending)
+        .order_by(pending.c.review_since, pending.c.action_id)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .subquery()
+    )
+    stmt = (
+        select(count.c.total, batch)
+        .select_from(count)
+        .outerjoin(batch, true())
+        .order_by(batch.c.review_since, batch.c.action_id)
+    )
+    from app.api.v1 import deps
+
+    async with deps._get_session_factory()() as session:
+        rows = (await session.execute(stmt)).mappings().all()
+    return EffectReviewPage(
+        items=[EffectReviewItem.model_validate(row) for row in rows if row["action_id"]],
+        total=rows[0]["total"],
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/approvals/pending", response_model=PendingApprovalPage)

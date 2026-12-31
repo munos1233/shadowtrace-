@@ -526,19 +526,49 @@ async def test_sdk_command_uses_frozen_keys_at_delivery_and_readback(
         provider_name=live.provider_name,
         idempotency_key=key or "act-1:xdr",
     )
-    monkeypatch.setattr(
-        approvals, "_latest_approval", AsyncMock(return_value=_approved_record(live))
-    )
+    from app.models.ids import canonical_source_identity
+    from app.services.action_draft_service import approval_evidence
+    from app.services.event_evidence import IDENTITY
+    from app.services.event_service import stable_source_record_id
+
+    ref = command.source_locator.model_dump(mode="json")
+    identity = canonical_source_identity(**{k: ref[k] for k in IDENTITY})
+    outbox.source_record_id = stable_source_record_id(identity=identity)
     session = AsyncMock()
+    event = SimpleNamespace(
+        event_id=live.event_id,
+        closed_at=None,
+        disposition_source_ref=None,
+        current_primary_source_record_id=outbox.source_record_id,
+        creation_source_ref=ref,
+        source_reference_snapshots=[ref],
+        raw_alert_snapshot={},
+        primary_conflict=False,
+        published_source_version=1,
+        evidence_digest="published",
+        investigation_version=1,
+    )
+    source = SimpleNamespace(
+        source_record_id=outbox.source_record_id,
+        current_state_version=1,
+        current_concurrency_token="version-a",
+        current_source_disposition="pending",
+        normalized={},
+        **ref,
+    )
+    session.scalar.return_value = source
+    record = _approved_record(live)
+    record.detail.update(
+        approval_evidence=approval_evidence(event, source),
+        action_sha256=approvals._action_digest(live),
+        reason_sha256=approvals._reason_digest(live),
+    )
+    monkeypatch.setattr(approvals, "_latest_approval", AsyncMock(return_value=record))
     rows = {
         live.action_id: live,
         "job": job,
-        live.event_id: SimpleNamespace(
-            closed_at=None, disposition_source_ref=None, current_primary_source_record_id="source"
-        ),
-        "source": SimpleNamespace(
-            current_concurrency_token="version-a", **command.source_locator.model_dump()
-        ),
+        live.event_id: event,
+        outbox.source_record_id: source,
     }
     session.get.side_effect = lambda model, identity, **kwargs: rows[identity]
     for submitting in (True, False):

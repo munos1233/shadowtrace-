@@ -64,6 +64,26 @@ describe("逐事件操作目录", () => {
     });
   });
 
+  it("手填目标缺少业务依据时不能确认，补充依据后重新冻结预览", async () => {
+    api.draft.mockResolvedValue({ data: {
+      ...reply, preview: { ...reply.preview, target_evidence: "manual_unlinked",
+        investigation_version: 2, current_readback: { status: "not_queried" } },
+    } });
+    const done = mount();
+    await openPreview();
+    expect(await screen.findByText(/手填目标，尚无本案证据关联/)).toBeInTheDocument();
+    expect(screen.getByText("证据版本 2")).toBeInTheDocument();
+    expect(screen.getByText(/影响范围未知/)).toBeInTheDocument();
+    expect(screen.getByRole("button", {name: "确认提交审批"})).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("依据"), {target: {value: "外部工单已核实"}});
+    expect(screen.queryByText("确认提交审批")).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name: "预览草案"}));
+    fireEvent.click(await screen.findByRole("button", {name: "确认提交审批"}));
+    await waitFor(() => expect(done).toHaveBeenCalledOnce());
+    expect(api.draft.mock.calls[2][1].reason).toBe("外部工单已核实");
+    expect(api.draft.mock.calls[2][1].request_id).toBe(api.draft.mock.calls[1][1].request_id);
+  });
+
   it.each([
     { configured: false }, { online: false }, { simulated: undefined },
     { response_operations: [] }, { response_operations: [...catalog.response_operations, ...catalog.response_operations] },

@@ -32,7 +32,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
-from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
+from app.db.investigation_schema import EVIDENCE_CLOCK_0084, EVIDENCE_TRIGGER
 
 # timezone-aware timestamp used across every table.
 _TS = DateTime(timezone=True)
@@ -86,11 +86,14 @@ class SecurityEvent(Base):
     # optimistic lock; atomically incremented on every controlled mutable update.
     row_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     investigation_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    published_source_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    evidence_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    primary_conflict: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 def _install_evidence_clock(target: Any, connection: Connection, **kwargs: Any) -> None:
     if connection.dialect.name == "postgresql":
-        for statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
+        for statement in (EVIDENCE_CLOCK_0084, EVIDENCE_TRIGGER):
             connection.execute(text(statement))
 
 
@@ -106,6 +109,14 @@ class SourceObject(Base):
 
     __tablename__ = "source_object"
     __table_args__ = (
+        Index("ix_source_object_lookup", "source_product", "source_tenant_id", "source_object_id"),
+        Index(
+            "ix_supporting_parent",
+            "source_product",
+            "source_tenant_id",
+            "parent_source_object_id",
+            postgresql_where=text("parent_source_object_id IS NOT NULL"),
+        ),
         Index(
             "ix_trusted_audit_health",
             "source_tenant_id",
@@ -231,6 +242,9 @@ class SourceEventLink(Base):
             "created_at",
             "id",
             postgresql_where=text("role='provisional'"),
+        ),
+        Index(
+            "uq_current_primary", "event_id", unique=True, postgresql_where=text("role='primary'")
         ),
         UniqueConstraint("source_record_id", "event_id", name="uq_source_event_link_pair"),
     )
@@ -1427,6 +1441,7 @@ class InvestigationIntent(Base):
     """PostgreSQL durable auto-investigate intent/outbox (ISSUE-108 / #612)."""
 
     __tablename__ = "investigation_intent"
+    admission_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     admission_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     task_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     requested_tenant_id: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -371,7 +371,7 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
         # Denormalize phase-1 effect outcomes onto Action rows so SOC stats /
         # rollback_service can read effect_verification_status without digging
         # into EventContext (ISSUE-085 Should-Fix).
-        await self._persist_effect_verification_statuses(phase1_results)
+        await self._persist_effect_verification_statuses(phase1_results, actions=actions)
 
         # 3. Phase 2 — terminal writeback activation & verification.
         (
@@ -2104,6 +2104,8 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
     async def _persist_effect_verification_statuses(
         self,
         results: list[VerificationActionResult],
+        *,
+        actions: list[Action] | None = None,
     ) -> None:
         """Write per-action ``effect_status`` onto ``Action.effect_verification_status``.
 
@@ -2143,14 +2145,22 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
             return
 
         now = datetime.now(UTC)
+        originals = {action.action_id: action for action in actions or ()}
         try:
             async with self._session_factory() as session:
                 async with session.begin():
                     for action_id, status in updates.items():
+                        stmt = update(orm.Action).where(orm.Action.action_id == action_id)
+                        original = originals.get(action_id)
+                        if original is not None and original.execution_job_id:
+                            # 验证期间可能已有独立迟到读回，同一作业旧状态不能覆盖新证据。
+                            stmt = stmt.where(
+                                orm.Action.execution_job_id == original.execution_job_id,
+                                orm.Action.status == original.status.value,
+                                orm.Action.updated_at == original.updated_at,
+                            )
                         await session.execute(
-                            update(orm.Action)
-                            .where(orm.Action.action_id == action_id)
-                            .values(
+                            stmt.values(
                                 effect_verification_status=status,
                                 updated_at=now,
                             )

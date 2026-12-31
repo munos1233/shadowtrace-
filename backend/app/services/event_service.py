@@ -16,7 +16,7 @@ from typing import Any, Protocol, cast
 import orjson
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -45,6 +45,7 @@ from app.models.enums import (
     EventType,
     FinalVerdict,
     Severity,
+    SourceDisposition,
     SourceObjectKind,
 )
 from app.models.ids import canonical_source_identity, new_action_id, new_event_id
@@ -81,9 +82,13 @@ from app.services.context_service import (
     event_summary_from_security_event,
 )
 from app.services.degraded_flag_service import DegradedFlagService
-from app.services.entity_validator import validate_entity_set
+from app.services.event_publication import (
+    lock_source_families,
+    owner,
+    parent_candidates,
+    project_facts,
+)
 from app.services.evidence_projection import EvidenceQueryScope
-from app.services.source_entity_enricher import enrich_entities_from_source
 from app.services.source_policy_resolver import (
     SourcePolicyResolver,
     connector_policy_from_row,
@@ -295,6 +300,7 @@ class _CreateBundle:
     idempotent: bool = False
     merged_event_ids: tuple[str, ...] = ()
     intent_ids: tuple[str, ...] = ()
+    affected: tuple[_CreateBundle, ...] = ()
     source_object_id: str | None = None
     source_revision: int | None = None
     link_role: str | None = None
@@ -318,33 +324,6 @@ def locator_from_reference(ref: SourceReference) -> SourceObjectLocator:
 
 def _ref_dump(ref: SourceReference) -> dict[str, Any]:
     return ref.model_dump(mode="json")
-
-
-def _ref_from_source_object(obj: orm.SourceObject) -> SourceReference:
-    """Reconstruct the identity ``SourceReference`` for a persisted SourceObject row."""
-    return SourceReference(
-        source_kind=SourceObjectKind(obj.source_kind),
-        source_product=obj.source_product,
-        source_tenant_id=obj.source_tenant_id,
-        connector_id=obj.connector_id,
-        source_object_id=obj.source_object_id,
-        source_object_type=obj.source_object_type,
-        parent_source_object_id=obj.parent_source_object_id,
-    )
-
-
-def _entities_from_source_ref(
-    ref: SourceReference,
-    normalized: dict[str, Any],
-) -> dict[str, Any]:
-    """Project validated structured source fields into SecurityEvent.entities JSON."""
-    if not normalized:
-        return {}
-    enrichment = enrich_entities_from_source([(ref, parameter_view.safe_fields(normalized))])
-    validated = validate_entity_set(enrichment.entity_set, provenance="source")
-    if validated.entity_set == EntitySet():
-        return {}
-    return validated.entity_set.model_dump(mode="json")
 
 
 def _normalized_baseline_from_dict(
@@ -636,6 +615,8 @@ class EventService:
                     intent_id=bundle.intent_ids[0] if len(bundle.intent_ids) == 1 else None,
                     trigger="ingest",
                 )
+        for affected in bundle.affected:
+            await self.finish_supporting_publication(affected)
         for merged_event_id in bundle.merged_event_ids:
             await self._store.delete_cached_context(merged_event_id)
         return _ingest_result_from_bundle(bundle)
@@ -659,6 +640,8 @@ class EventService:
                 intent_id=bundle.intent_ids[0] if len(bundle.intent_ids) == 1 else None,
                 trigger="ingest",
             )
+        for affected in bundle.affected:
+            await self.finish_supporting_publication(affected)
         for merged_event_id in bundle.merged_event_ids:
             await self._store.delete_cached_context(merged_event_id)
         return _security_event_from_row(bundle.event)
@@ -1038,7 +1021,10 @@ class EventService:
         return EvidenceQueryScope(
             source_tenant_id=tenant_id,
             connector_ids=connector_ids,
-            source_object_id=(event.creation_source_ref.source_object_id or "").strip() or None,
+            source_object_id=(
+                event.disposition_source_ref or event.creation_source_ref
+            ).source_object_id.strip()
+            or None,
             source_product=event.creation_source_ref.source_product,
         )
 
@@ -1811,9 +1797,22 @@ class EventService:
                 )
                 await session.flush()
                 await session.refresh(row)
+                if previous_type != new_type:
+                    from app.services.approval_engine import expire_pending_reviews
+
+                    await expire_pending_reviews(session, event_id)
+                intent_ids = (
+                    await self._admit_publication(session, row)
+                    if previous_type != new_type and not reinvestigate
+                    else ()
+                )
                 result = _security_event_from_row(row)
                 summary = event_summary_from_security_event(row)
 
+        if intent_ids and self._investigation_intent is not None:
+            self._investigation_intent.schedule_dispatch(
+                event_id=event_id, intent_id=intent_ids[0], trigger="ingest"
+            )
         await self._sync_event_summary_after_mutation(
             event_id,
             committed_version=result.row_version,
@@ -2501,19 +2500,22 @@ class EventService:
         ``event_created`` is published only for created/promoted paths — never for
         context-repair / idempotent losers — to avoid duplicate bus events.
         """
-        summary = event_summary_from_security_event(row)
-        init_result = await self._store.init_context(row.event_id, summary)
-        initialized_now = init_result.initialized
-        redis_ok = init_result.redis_ok
-        if not initialized_now and force_context_refresh:
-            set_result = await self._store.set(row.event_id, "event", summary)
-            redis_ok = redis_ok and set_result.redis_ok
+        if row.evidence_digest:
+            redis_ok = await self._store.sync_source_publication(row.event_id)
+        else:
+            summary = event_summary_from_security_event(row)
+            init_result = await self._store.init_context(row.event_id, summary)
+            initialized_now = init_result.initialized
+            redis_ok = init_result.redis_ok
+            if not initialized_now and force_context_refresh:
+                set_result = await self._store.set(row.event_id, "event", summary)
+                redis_ok = redis_ok and set_result.redis_ok
 
-        snapshot_result = await self._ensure_source_snapshot(
-            row,
-            overwrite=force_context_refresh,
-        )
-        redis_ok = redis_ok and snapshot_result
+            snapshot_result = await self._ensure_source_snapshot(
+                row,
+                overwrite=force_context_refresh,
+            )
+            redis_ok = redis_ok and snapshot_result
 
         if not redis_ok:
             logger.warning(
@@ -2692,12 +2694,15 @@ class EventService:
 
         async with self._session_factory() as session:
             async with session.begin():
-                await self._ensure_connector(session, source)
-                obj, source_state = await self._upsert_source_object(
-                    session, source, source_record_id
+                await lock_source_families(
+                    session,
+                    ref,
+                    ref.source_object_id,
+                    source.incident_ref.source_object_id if source.incident_ref else "",
+                    *(a.source_object_id for a in source.related_alert_refs),
                 )
-
-                # Idempotent: same source object already linked.
+                await self._ensure_connector(session, source)
+                # 与审批、投递一致的锁序，避免先锁来源再等待事件。
                 existing_link = await session.scalar(
                     select(orm.SourceEventLink)
                     .where(orm.SourceEventLink.source_record_id == source_record_id)
@@ -2710,69 +2715,152 @@ class EventService:
                         orm.SourceEventLink.id,
                     )
                 )
+                linked = (
+                    await session.get(
+                        orm.SecurityEvent, existing_link.event_id, with_for_update=True
+                    )
+                    if existing_link is not None
+                    else None
+                )
+                obj, source_state = await self._upsert_source_object(
+                    session, source, source_record_id
+                )
                 if existing_link is not None:
-                    event = await session.get(orm.SecurityEvent, existing_link.event_id)
-                    assert event is not None
+                    assert linked is not None
+                    changed = source_state == "update" and await self.republish_in_session(
+                        session,
+                        linked,
+                        incoming=source,
+                        primary_changed=(
+                            linked.current_primary_source_record_id == source_record_id
+                        ),
+                    )
+                    intent_ids = await self._admit_publication(session, linked) if changed else ()
                     return _CreateBundle(
-                        event=event,
+                        event=linked,
                         source_record_id=source_record_id,
                         created=False,
-                        # 已绑定告警仍可收到新的执行反证。只刷新证据，不重复建警或派任务。
-                        idempotent=not (
-                            source_state == "update"
-                            and (source.normalized or {}).get("exec_revision")
-                        ),
+                        idempotent=not changed,
+                        intent_ids=intent_ids,
                         source_object_id=ref.source_object_id,
                         source_revision=int(obj.current_state_version),
                         link_role=existing_link.role,
                     )
 
-                # Related Alert/Log/Asset with verified incident_ref → link to parent event.
-                if source.incident_ref is not None and ref.source_kind in (
-                    SourceObjectKind.ALERT,
-                    SourceObjectKind.LOG,
-                    SourceObjectKind.ASSET,
-                ):
-                    parent_bundle = await self._link_related_source_to_incident_event(
-                        session, source, obj, source_record_id
-                    )
-                    if parent_bundle is not None:
-                        return parent_bundle
-
-                # Incident with verified related alerts → promote provisional children.
-                if ref.source_kind is SourceObjectKind.INCIDENT and source.related_alert_refs:
-                    promoted = await self._promote_or_relate_alerts(
-                        session, source, obj, source_record_id, occurred
-                    )
-                    if promoted is not None:
-                        return promoted
-
-                # Fresh event (provisional for orphan alert; primary for incident/other).
-                event = await self._create_new_event(
+                bundle = await self._link_new_source(
                     session, source, obj, source_record_id, occurred
                 )
-                link_role = (
-                    LINK_ROLE_PROVISIONAL
-                    if ref.source_kind is SourceObjectKind.ALERT
-                    else LINK_ROLE_PRIMARY
+                if source_state == "insert" and ref.source_kind in (
+                    SourceObjectKind.ALERT,
+                    SourceObjectKind.INCIDENT,
+                ):
+                    bundle.affected = await self._recheck_other_owners(session, ref, bundle)
+                return bundle
+
+    async def _recheck_other_owners(
+        self,
+        session: AsyncSession,
+        ref: SourceReference,
+        bundle: _CreateBundle,
+    ) -> tuple[_CreateBundle, ...]:
+        """新到同名父对象可能消除原先唯一的跨连接器归属。"""
+        if bundle.event is None:
+            return ()
+        source, link = orm.SourceObject, orm.SourceEventLink
+        query = (
+            select(link.event_id)
+            .join(source, source.source_record_id == link.source_record_id)
+            .where(
+                source.source_product == ref.source_product,
+                source.source_tenant_id == ref.source_tenant_id,
+                source.source_object_id == ref.source_object_id,
+                source.source_kind.in_(
+                    [SourceObjectKind.INCIDENT.value, SourceObjectKind.ALERT.value]
+                ),
+                source.source_record_id != bundle.source_record_id,
+                link.event_id != bundle.event.event_id,
+            )
+            .distinct()
+            .order_by(link.event_id)
+        )
+        affected: list[_CreateBundle] = []
+        for event_id in await session.scalars(query):
+            event = await session.get(orm.SecurityEvent, event_id, with_for_update=True)
+            if event is not None and await self.republish_in_session(
+                session, event, primary_changed=False
+            ):
+                session.add(
+                    orm.DataQualityError(
+                        event_id=event_id,
+                        stage="event_publication",
+                        error_category="supporting_parent_conflict",
+                        field_name="parent_source_object_id",
+                        detail={"status": "pending_review", "incoming": bundle.source_record_id},
+                    )
                 )
-                intent_id = await self._attach_auto_investigate_intent(
-                    session,
-                    event,
-                    source,
-                    link_role=link_role,
-                    created_or_promoted=True,
+                affected.append(
+                    _CreateBundle(
+                        event=event,
+                        source_record_id=bundle.source_record_id,
+                        created=False,
+                        intent_ids=await self._admit_publication(session, event),
+                    )
                 )
-                return _CreateBundle(
-                    event=event,
-                    source_record_id=source_record_id,
-                    created=True,
-                    promoted=False,
-                    intent_ids=(intent_id,) if intent_id else (),
-                    source_object_id=ref.source_object_id,
-                    source_revision=int(obj.current_state_version),
-                    link_role=link_role,
-                )
+        return tuple(affected)
+
+    async def _link_new_source(
+        self,
+        session: AsyncSession,
+        source: IngestableSource,
+        obj: orm.SourceObject,
+        source_record_id: str,
+        occurred: datetime,
+    ) -> _CreateBundle:
+        ref = source.reference
+        # Related Alert/Log/Asset with verified incident_ref → link to parent event.
+        if source.incident_ref is not None and ref.source_kind in (
+            SourceObjectKind.ALERT,
+            SourceObjectKind.LOG,
+            SourceObjectKind.ASSET,
+        ):
+            parent_bundle = await self._link_related_source_to_incident_event(
+                session, source, obj, source_record_id
+            )
+            if parent_bundle is not None:
+                return parent_bundle
+
+        # Incident with verified related alerts → promote provisional children.
+        if ref.source_kind is SourceObjectKind.INCIDENT and source.related_alert_refs:
+            promoted = await self._promote_or_relate_alerts(
+                session, source, obj, source_record_id, occurred
+            )
+            if promoted is not None:
+                return promoted
+
+        # Fresh event (provisional for orphan alert; primary for incident/other).
+        event = await self._create_new_event(session, source, obj, source_record_id, occurred)
+        link_role = (
+            LINK_ROLE_PROVISIONAL
+            if ref.source_kind is SourceObjectKind.ALERT
+            else LINK_ROLE_PRIMARY
+        )
+        intent_id = await self._attach_auto_investigate_intent(
+            session,
+            event,
+            source,
+            link_role=link_role,
+            created_or_promoted=True,
+        )
+        return _CreateBundle(
+            event=event,
+            source_record_id=source_record_id,
+            created=True,
+            promoted=False,
+            intent_ids=(intent_id,) if intent_id else (),
+            source_object_id=ref.source_object_id,
+            source_revision=int(obj.current_state_version),
+            link_role=link_role,
+        )
 
     async def _ensure_connector(
         self, session: AsyncSession, source: IngestableSource
@@ -2898,8 +2986,7 @@ class EventService:
             existing.current_concurrency_token = ref.source_concurrency_token
             existing.current_source_updated_at = ref.source_updated_at
             existing.current_state_version += 1
-            if source.normalized:
-                existing.normalized = source.normalized
+            existing.normalized = source.normalized
             await session.flush()
             return existing, "update"
 
@@ -3032,24 +3119,6 @@ class EventService:
         event_type = source.event_type or EventType.OTHER
         severity = source.severity or Severity.LOW
         raw_alert_ids = [ref.source_object_id] if ref.source_kind is SourceObjectKind.ALERT else []
-        raw_alert_snapshot: dict[str, Any] | None = None
-        normalized = source.normalized or {}
-        fp_meta: dict[str, Any] = {}
-        fp_rule = normalized.get("fp_rule")
-        if isinstance(fp_rule, str) and fp_rule:
-            fp_meta["fp_rule"] = fp_rule
-        scenario_id = normalized.get("scenario")
-        if isinstance(scenario_id, str) and scenario_id:
-            fp_meta["scenario"] = scenario_id
-        normalized_baseline = _normalized_baseline_from_dict(
-            normalized,
-            event_type=event_type.value,
-        )
-        if fp_meta or normalized_baseline:
-            raw_alert_snapshot = dict(fp_meta)
-            if normalized_baseline:
-                raw_alert_snapshot["normalized"] = normalized_baseline
-
         row = orm.SecurityEvent(
             event_id=event_id,
             event_type=event_type.value,
@@ -3058,17 +3127,17 @@ class EventService:
             status=EventStatus.NEW.value,
             severity=severity.value,
             final_verdict=FinalVerdict.NONE.value,
-            entities=_entities_from_source_ref(ref, source.normalized or {}),
+            entities={},
             creation_source_ref=_ref_dump(ref),
             source_reference_snapshots=[_ref_dump(ref)],
             current_primary_source_record_id=source_record_id,
             disposition_source_ref=disposition_ref,
             disposition_policy=policy.value,
             raw_alert_ids=raw_alert_ids,
-            raw_alert_snapshot=raw_alert_snapshot,
             source_type=source.source_type or ref.source_product,
             occurred_at=occurred,
         )
+        await project_facts(session, row, obj, self._baseline(obj, event_type.value))
         session.add(row)
         session.add(
             orm.SourceEventLink(
@@ -3089,6 +3158,7 @@ class EventService:
         )
         await session.flush()
         await session.refresh(row)
+        await self._publish_context(session, row)
         return row
 
     async def _find_source_by_ref(
@@ -3125,7 +3195,7 @@ class EventService:
         )
         if parent_link is None:
             return None
-        event = await session.get(orm.SecurityEvent, parent_link.event_id)
+        event = await session.get(orm.SecurityEvent, parent_link.event_id, with_for_update=True)
         if event is None:
             return None
 
@@ -3137,10 +3207,6 @@ class EventService:
             if source.reference.source_object_id not in alert_ids:
                 alert_ids.append(source.reference.source_object_id)
                 event.raw_alert_ids = alert_ids
-        event.row_version = int(event.row_version or 1) + 1
-
-        await self._refresh_event_entities_from_sources(session, event)
-
         session.add(
             orm.SourceEventLink(
                 source_record_id=related_record_id,
@@ -3158,9 +3224,9 @@ class EventService:
                 reason="related_source_linked_to_incident_event",
             )
         )
-        await session.flush()
-        await session.refresh(event)
+        changed = await self.republish_in_session(session, event, primary_changed=False)
         return _CreateBundle(
+            intent_ids=await self._admit_publication(session, event) if changed else (),
             event=event,
             source_record_id=related_record_id,
             created=False,
@@ -3236,7 +3302,6 @@ class EventService:
         target.raw_alert_ids = list(
             dict.fromkeys([*(target.raw_alert_ids or []), *(secondary.raw_alert_ids or [])])
         )
-        await self._refresh_event_entities_from_sources(session, target)
 
         links = (
             await session.scalars(
@@ -3300,7 +3365,7 @@ class EventService:
         provisional_events: list[orm.SecurityEvent] = []
         seen_source_records: set[str] = set()
         seen_event_ids: set[str] = set()
-        for alert_ref in source.related_alert_refs:
+        for alert_ref in sorted(source.related_alert_refs, key=lambda r: r.identity):
             alert_obj = await self._find_source_by_ref(session, alert_ref)
             if alert_obj is None or alert_obj.source_record_id in seen_source_records:
                 continue
@@ -3312,10 +3377,32 @@ class EventService:
             )
             if link is None:
                 continue
-            event = await session.get(orm.SecurityEvent, link.event_id)
+            event = await session.get(orm.SecurityEvent, link.event_id, with_for_update=True)
             if event is None:
                 continue
-            if link.role == LINK_ROLE_PROVISIONAL and event.event_id not in seen_event_ids:
+            if (
+                link.role != LINK_ROLE_PROVISIONAL
+                or link.promotion_status != PROMOTION_NONE
+                or event.current_primary_source_record_id != alert_obj.source_record_id
+                or event.primary_conflict
+            ):
+                # 该告警已归属另一主事件。新 Incident 仍可独立入库，不转移原有证据。
+                session.add(
+                    orm.DataQualityError(
+                        event_id=event.event_id,
+                        stage="event_publication",
+                        error_category="primary_source_conflict",
+                        field_name="current_primary_source_record_id",
+                        detail={
+                            "status": "pending_review",
+                            "alert": alert_obj.source_record_id,
+                            "retained": event.current_primary_source_record_id,
+                            "incoming": incident_record_id,
+                        },
+                    )
+                )
+                continue
+            if event.event_id not in seen_event_ids:
                 seen_event_ids.add(event.event_id)
                 provisional_events.append(event)
 
@@ -3365,81 +3452,69 @@ class EventService:
                 intent_ids=(intent_id,) if intent_id else (),
             )
 
-        merged_event_ids: list[str] = []
-        for secondary in mergeable:
-            merged_event_ids.append(secondary.event_id)
-            await self._merge_provisional_event(
-                session,
-                target=target,
-                secondary=secondary,
+        # 先释放临时主关系；后续所有关联和事件变化一次性发布。
+        await session.execute(
+            update(orm.SourceEventLink)
+            .where(
+                orm.SourceEventLink.event_id == target.event_id,
+                orm.SourceEventLink.role == LINK_ROLE_PROVISIONAL,
             )
-
-        # Atomic promotion: keep event_id / creation_source_ref; append Incident snapshot.
-        snapshots = list(target.source_reference_snapshots or [])
-        snapshots.append(_ref_dump(source.reference))
-        target.source_reference_snapshots = snapshots
-        target.current_primary_source_record_id = incident_record_id
-        target.disposition_source_ref = locator_from_reference(source.reference).model_dump(
-            mode="json"
+            .values(role=LINK_ROLE_RELATED, promotion_status=PROMOTION_PROMOTED)
         )
-        policy = await self._resolve_policy(session, source)
-        target.disposition_policy = policy.value
-        if source.title:
-            target.title = source.title
-        target.row_version = int(target.row_version or 1) + 1
-
-        await self._refresh_event_entities_from_sources(session, target)
-
-        session.add(
-            orm.SourceEventLink(
-                source_record_id=incident_record_id,
-                event_id=target.event_id,
-                role=LINK_ROLE_PRIMARY,
-                promotion_status=PROMOTION_PROMOTED,
-            )
-        )
-        # Flip original provisional alert link promotion marker.
-        alert_links = (
-            await session.scalars(
-                select(orm.SourceEventLink).where(
-                    orm.SourceEventLink.event_id == target.event_id,
-                    orm.SourceEventLink.role == LINK_ROLE_PROVISIONAL,
+        await session.flush()
+        with session.no_autoflush:
+            merged_event_ids: list[str] = []
+            for secondary in mergeable:
+                merged_event_ids.append(secondary.event_id)
+                await self._merge_provisional_event(
+                    session,
+                    target=target,
+                    secondary=secondary,
                 )
-            )
-        ).all()
-        for link in alert_links:
-            link.promotion_status = PROMOTION_PROMOTED
 
-        for other in blocked:
+            target.source_reference_snapshots = [
+                *(target.source_reference_snapshots or []),
+                _ref_dump(source.reference),
+            ]
+            target.current_primary_source_record_id = incident_record_id
+            target.disposition_policy = (await self._resolve_policy(session, source)).value
             session.add(
                 orm.SourceEventLink(
                     source_record_id=incident_record_id,
-                    event_id=other.event_id,
-                    role=LINK_ROLE_RELATED,
-                    promotion_status=PROMOTION_NONE,
+                    event_id=target.event_id,
+                    role=LINK_ROLE_PRIMARY,
+                    promotion_status=PROMOTION_PROMOTED,
                 )
             )
+            for other in blocked:
+                session.add(
+                    orm.SourceEventLink(
+                        source_record_id=incident_record_id,
+                        event_id=other.event_id,
+                        role=LINK_ROLE_RELATED,
+                        promotion_status=PROMOTION_NONE,
+                    )
+                )
+                session.add(
+                    orm.EventAuditLog(
+                        event_id=other.event_id,
+                        from_status=other.status,
+                        to_status=other.status,
+                        operator="EventService",
+                        reason=f"related_not_merged:{target.event_id}",
+                    )
+                )
+
             session.add(
                 orm.EventAuditLog(
-                    event_id=other.event_id,
-                    from_status=other.status,
-                    to_status=other.status,
+                    event_id=target.event_id,
+                    from_status=target.status,
+                    to_status=target.status,
                     operator="EventService",
-                    reason=f"related_not_merged:{target.event_id}",
+                    reason="promoted_to_incident",
                 )
             )
-
-        session.add(
-            orm.EventAuditLog(
-                event_id=target.event_id,
-                from_status=target.status,
-                to_status=target.status,
-                operator="EventService",
-                reason="promoted_to_incident",
-            )
-        )
-        await session.flush()
-        await session.refresh(target)
+        await self.republish_in_session(session, target, incoming=source)
         intent_id = await self._attach_auto_investigate_intent(
             session,
             target,
@@ -3456,200 +3531,204 @@ class EventService:
             intent_ids=(intent_id,) if intent_id else (),
         )
 
-    async def _refresh_event_entities_from_sources(
+    @staticmethod
+    def _baseline(primary: orm.SourceObject, event_type: str) -> dict[str, Any]:
+        normalized = primary.normalized or {}
+        snapshot: dict[str, Any] = {}
+        for key in ("fp_rule", "scenario"):
+            if isinstance(normalized.get(key), str) and normalized[key]:
+                snapshot[key] = normalized[key]
+        baseline = _normalized_baseline_from_dict(normalized, event_type=event_type)
+        if baseline:
+            snapshot["normalized"] = baseline
+        return snapshot
+
+    @staticmethod
+    async def _publish_context(session: AsyncSession, event: orm.SecurityEvent) -> None:
+        # 事件、模型输入及来源快照同一事务发布。提交后只同步缓存。
+        for field, value in (
+            ("event", event_summary_from_security_event(event)),
+            ("source_snapshot", _source_snapshot_from_row(event)),
+        ):
+            await append_context_journal_in_session(session, event.event_id, field, value)
+
+    async def republish_in_session(
         self,
         session: AsyncSession,
         event: orm.SecurityEvent,
-    ) -> None:
-        """Project linked SourceObject normalized fields into ``SecurityEvent.entities``.
-
-        Incident/alert refs come from ``creation_source_ref`` + ``source_reference_snapshots``.
-        Supporting objects (asset/log) are folded in via the adapter-recorded
-        ``parent_source_object_id`` back-reference so their structured host/account/process
-        fields enrich entities without polluting the incident/alert snapshot set or creating
-        a synthetic link. Associations are read, never inferred.
-        """
-        refs: list[SourceReference] = []
-        creation = event.creation_source_ref
-        if isinstance(creation, dict):
-            refs.append(SourceReference.model_validate(creation))
-        for item in event.source_reference_snapshots or []:
-            if isinstance(item, dict):
-                refs.append(SourceReference.model_validate(item))
-
-        seen: set[tuple[str, str, str, str, str]] = set()
-        sources: list[tuple[SourceReference, dict[str, Any]]] = []
-        for ref in refs:
-            if ref.identity in seen:
-                continue
-            seen.add(ref.identity)
-            obj = await self._find_source_by_ref(session, ref)
-            if obj is not None and obj.normalized:
-                sources.append((ref, parameter_view.safe_fields(dict(obj.normalized))))
-
-        for child_ref, child_normalized in await self._supporting_sources_for_refs(session, refs):
-            if child_ref.identity in seen:
-                continue
-            seen.add(child_ref.identity)
-            sources.append((child_ref, child_normalized))
-
-        if not sources:
-            return
-
-        enrichment = enrich_entities_from_source(sources)
-        validated = validate_entity_set(enrichment.entity_set, provenance="source")
-        if validated.entity_set == EntitySet():
-            return
-
-        event.entities = validated.entity_set.model_dump(mode="json")
-
-    @staticmethod
-    async def _supporting_sources_for_refs(
-        session: AsyncSession,
-        refs: list[SourceReference],
-    ) -> list[tuple[SourceReference, dict[str, Any]]]:
-        """Resolve asset/log SourceObjects that declare one of ``refs`` as their parent.
-
-        Supporting objects (assets, logs) carry the structured host/account/process fields
-        that enrich entities but are ingested standalone. The adapter records their
-        ``parent_source_object_id`` back to the owning incident/alert; we read that
-        relationship rather than inferring one. Child objects may use a different
-        connector than the parent (e.g. log-only vs disposition connectors).
-        """
-        parent_ids = {
-            ref.source_object_id
-            for ref in refs
-            if ref.source_kind in (SourceObjectKind.INCIDENT, SourceObjectKind.ALERT)
-        }
-        if not parent_ids:
-            return []
-        products = {ref.source_product for ref in refs}
-        tenants = {ref.source_tenant_id for ref in refs}
-        children = (
-            await session.scalars(
-                select(orm.SourceObject).where(
-                    orm.SourceObject.parent_source_object_id.in_(parent_ids),
-                    orm.SourceObject.source_product.in_(products),
-                    orm.SourceObject.source_tenant_id.in_(tenants),
-                    orm.SourceObject.source_kind.in_(
-                        [SourceObjectKind.LOG.value, SourceObjectKind.ASSET.value]
-                    ),
-                )
+        *,
+        incoming: IngestableSource | None = None,
+        primary_changed: bool = True,
+        preview: bool = False,
+    ) -> bool:
+        """调用方持有事件行锁。仅重建事实，历史修复不得触发派送。"""
+        if not event.current_primary_source_record_id or event.primary_conflict:
+            return False
+        with session.no_autoflush:
+            primary = await session.get(orm.SourceObject, event.current_primary_source_record_id)
+            if primary is None:
+                return False
+            origin = SourceReference.model_validate(event.creation_source_ref)
+            if origin.identity[:3] != (
+                primary.source_product,
+                primary.source_tenant_id,
+                primary.connector_id,
+            ):
+                return False
+            current = SourceReference(
+                source_kind=SourceObjectKind(primary.source_kind),
+                source_product=primary.source_product,
+                source_tenant_id=primary.source_tenant_id,
+                connector_id=primary.connector_id,
+                source_object_id=primary.source_object_id,
+                source_object_type=primary.source_object_type,
+                parent_source_object_id=primary.parent_source_object_id,
+                source_status_raw=primary.source_status_raw,
+                source_disposition=SourceDisposition(primary.source_disposition),
+                source_updated_at=primary.source_updated_at,
+                source_concurrency_token=primary.source_concurrency_token,
+                schema_version=primary.schema_version,
+                ingested_at=primary.ingested_at,
+                raw_payload_hash=primary.raw_payload_hash,
             )
-        ).all()
-        resolved: list[tuple[SourceReference, dict[str, Any]]] = []
-        for obj in children:
-            if obj.normalized:
-                resolved.append(
-                    (_ref_from_source_object(obj), parameter_view.safe_fields(dict(obj.normalized)))
+            refs = list(event.source_reference_snapshots or [])
+            if event.creation_source_ref not in refs:
+                refs.insert(0, event.creation_source_ref)
+            if not any(
+                SourceReference.model_validate(ref).identity == current.identity for ref in refs
+            ):
+                refs.append(_ref_dump(current))
+            event.source_reference_snapshots = refs
+            if current.source_kind in (SourceObjectKind.INCIDENT, SourceObjectKind.ALERT):
+                event.disposition_source_ref = locator_from_reference(current).model_dump(
+                    mode="json"
                 )
-        return resolved
-
-    @staticmethod
-    async def _resolve_linked_parent_for_supporting_ref(
-        session: AsyncSession,
-        ref: SourceReference,
-        parent_id: str,
-    ) -> tuple[orm.SourceObject, orm.SourceEventLink] | None:
-        """Resolve a parent incident/alert when ``parent_id`` repeats across connectors.
-
-        Supporting logs/assets may reference a parent by ``source_object_id`` alone while
-        using a different ``connector_id``. When multiple parent rows share that id within
-        the same product/tenant, prefer the candidate that already has an event link, with
-        PRIMARY links winning over PROVISIONAL/related roles.
-        """
-        candidates = (
-            await session.scalars(
-                select(orm.SourceObject)
-                .where(
-                    orm.SourceObject.source_product == ref.source_product,
-                    orm.SourceObject.source_tenant_id == ref.source_tenant_id,
-                    orm.SourceObject.source_object_id == parent_id,
-                    orm.SourceObject.source_kind.in_(
-                        [SourceObjectKind.ALERT.value, SourceObjectKind.INCIDENT.value]
-                    ),
-                )
-                .order_by(orm.SourceObject.source_record_id)
+            normalized = primary.normalized or {}
+            if primary_changed and (
+                incoming is not None
+                or event.published_source_version != primary.current_state_version
+            ):
+                # 原始创建出处不变，当前主记录决定有效等级与默认分类。手工更正有优先权。
+                severity = incoming.severity if incoming else normalized.get("severity")
+                event_type = incoming.event_type if incoming else normalized.get("event_type")
+                if isinstance(severity, str) and severity in Severity._value2member_map_:
+                    event.severity = str(severity)
+                if (
+                    isinstance(event_type, str)
+                    and event_type in EventType._value2member_map_
+                    and not snapshot_has_human_classification_override(event.event_context_snapshot)
+                ):
+                    event.event_type = str(event_type)
+                title = incoming.title if incoming else normalized.get("title")
+                description = incoming.description if incoming else normalized.get("description")
+                if isinstance(title, str) and title:
+                    event.title = title
+                if isinstance(description, str):
+                    event.description = description
+            await project_facts(session, event, primary, self._baseline(primary, event.event_type))
+            # 并发令牌单独保留用于查单。仅水位前进时不触发新的调查或审批轮次。
+            changed = any(
+                field.key != "published_source_version" and field.history.has_changes()
+                for field in inspect(event).attrs
             )
-        ).all()
-        if not candidates:
+            if preview:
+                return changed
+            moved = inspect(event).attrs.published_source_version.history.has_changes()
+            if changed:
+                event.row_version = int(event.row_version or 1) + 1
+                session.add(
+                    orm.EventAuditLog(
+                        event_id=event.event_id,
+                        from_status=event.status,
+                        to_status=event.status,
+                        operator="EventService",
+                        reason=f"source_evidence_published:{primary.source_record_id}:{primary.current_state_version}",
+                    )
+                )
+        await session.flush()
+        if changed or moved:
+            await session.refresh(event)
+        if changed:
+            from app.services.approval_engine import expire_pending_reviews
+
+            await expire_pending_reviews(session, event.event_id)
+            await self._publish_context(session, event)
+        return changed
+
+    async def _admit_publication(
+        self, session: AsyncSession, event: orm.SecurityEvent
+    ) -> tuple[str, ...]:
+        if self._investigation_intent is None:
+            return ()
+        intent_id = await self._investigation_intent.admit_publication(session, event)
+        return (intent_id,) if intent_id else ()
+
+    async def publish_supporting_in_session(
+        self, session: AsyncSession, ref: SourceReference
+    ) -> _CreateBundle | None:
+        """支持来源与事件在同一事务提交，进程重启后也能重放新版本的任务。"""
+        if not ref.parent_source_object_id:
             return None
-
-        best: tuple[orm.SourceObject, orm.SourceEventLink] | None = None
-        best_rank: tuple[int, str, int] | None = None
-        for obj in candidates:
-            link = await session.scalar(
-                select(orm.SourceEventLink)
-                .where(orm.SourceEventLink.source_record_id == obj.source_record_id)
-                .order_by(
-                    case(
-                        (orm.SourceEventLink.role == LINK_ROLE_PRIMARY, 0),
-                        (orm.SourceEventLink.role == LINK_ROLE_PROVISIONAL, 1),
-                        else_=2,
-                    ),
-                    orm.SourceEventLink.id,
+        candidates = (
+            await parent_candidates(
+                session, (ref.source_product, ref.source_tenant_id), {ref.parent_source_object_id}
+            )
+        ).get(ref.parent_source_object_id, {})
+        selected = owner(candidates, ref.connector_id)
+        if not selected:
+            if candidates:
+                session.add(
+                    orm.DataQualityError(
+                        stage="event_publication",
+                        error_category="supporting_parent_conflict",
+                        field_name="parent_source_object_id",
+                        detail={
+                            "status": "pending_review",
+                            "child": ref.source_object_id,
+                            "connector": ref.connector_id,
+                            "candidate_count": len(candidates),
+                        },
+                    )
                 )
+            return None
+        link = orm.SourceEventLink
+        event = await session.scalar(
+            select(orm.SecurityEvent)
+            .join(link, link.event_id == orm.SecurityEvent.event_id)
+            .where(link.source_record_id == selected)
+            .order_by(
+                case((orm.SecurityEvent.current_primary_source_record_id == selected, 0), else_=1),
+                link.id,
             )
-            if link is None:
-                continue
-            role_rank = (
-                0
-                if link.role == LINK_ROLE_PRIMARY
-                else 1
-                if link.role == LINK_ROLE_PROVISIONAL
-                else 2
+            .limit(1)
+            .with_for_update(of=orm.SecurityEvent)
+        )
+        if event is None or not await self.republish_in_session(
+            session, event, primary_changed=False
+        ):
+            return None
+        return _CreateBundle(
+            event=event,
+            source_record_id=selected,
+            created=False,
+            intent_ids=await self._admit_publication(session, event),
+        )
+
+    async def finish_supporting_publication(self, bundle: _CreateBundle | None) -> None:
+        if bundle is None or bundle.event is None:
+            return
+        await self._post_create_side_effects(
+            bundle.event, force_context_refresh=True, publish_event=False
+        )
+        if bundle.intent_ids and self._investigation_intent is not None:
+            self._investigation_intent.schedule_dispatch(
+                event_id=bundle.event.event_id, intent_id=bundle.intent_ids[0], trigger="ingest"
             )
-            rank = (role_rank, obj.source_record_id, int(link.id or 0))
-            if best_rank is None or rank < best_rank:
-                best_rank = rank
-                best = (obj, link)
-        return best
 
     async def refresh_events_for_supporting_ref(self, ref: SourceReference) -> None:
-        """Re-enrich the parent event once a supporting object (asset/log) is ingested.
-
-        Supporting objects are persisted on their own poll pass with no direct event
-        link. When the object declares a verified ``parent_source_object_id`` we resolve
-        the parent incident/alert's event and recompute its source-derived entities so the
-        supporting fields fold in. No link or snapshot is created — enrichment reads the
-        parent relationship the adapter already recorded (never inferred).
-        """
-        parent_id = ref.parent_source_object_id
-        if parent_id is None:
-            return
-        refreshed: orm.SecurityEvent | None = None
-        async with self._session_factory() as session:
-            async with session.begin():
-                resolved = await self._resolve_linked_parent_for_supporting_ref(
-                    session, ref, parent_id
-                )
-                if resolved is None:
-                    return
-                _parent_obj, parent_link = resolved
-                event = await session.get(orm.SecurityEvent, parent_link.event_id)
-                if event is None:
-                    return
-                before = event.entities
-                await self._refresh_event_entities_from_sources(session, event)
-                if event.entities != before:
-                    event.row_version = int(event.row_version or 1) + 1
-                    session.add(
-                        orm.EventAuditLog(
-                            event_id=event.event_id,
-                            from_status=event.status,
-                            to_status=event.status,
-                            operator="EventService",
-                            reason="supporting_source_entities_refreshed",
-                        )
-                    )
-                    refreshed = event
-            # Session stays open (expire_on_commit=False) so the committed row remains
-            # attached while we refresh derived context/redis state.
-            if refreshed is not None:
-                await session.refresh(refreshed)
-                await self._post_create_side_effects(
-                    refreshed, force_context_refresh=True, publish_event=False
-                )
+        async with self._session_factory() as session, session.begin():
+            bundle = await self.publish_supporting_in_session(session, ref)
+        await self.finish_supporting_publication(bundle)
 
     async def _add_related_link_if_missing(
         self, session: AsyncSession, source_record_id: str, event_id: str

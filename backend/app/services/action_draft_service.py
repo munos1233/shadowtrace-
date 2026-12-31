@@ -8,7 +8,11 @@ import logging
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import models as orm
+from app.models.disposition import SourceObjectLocator
+from app.services.event_evidence import IDENTITY, response_source
 from app.tools.specs import baseline_tool_index
 
 logger = logging.getLogger(__name__)
@@ -41,6 +45,50 @@ def source_revision_digest(source: Any) -> str:
             source.source_object_type,
         ]
     )
+
+
+_TARGET_FIELDS = {
+    "account": ("accounts", "username"),
+    "host": ("hosts", "hostname"),
+    "domain": ("domains", "fqdn"),
+    "ip": ("ips", "address"),
+    "file": ("files", "path"),
+    "process": ("processes", "name"),
+}
+
+
+def _target_linked(event: orm.SecurityEvent, kind: str, target: str) -> bool:
+    # 只标注实体字段精确命中，内部 entity_id 和任意原始载荷不作为业务目标。
+    if kind not in _TARGET_FIELDS or not isinstance(event.entities, dict):
+        return False
+    group, field = _TARGET_FIELDS[kind]
+    items = event.entities.get(group)
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get(field) == target for item in items
+    )
+
+
+async def published_source(
+    session: AsyncSession, event: orm.SecurityEvent
+) -> tuple[orm.SourceObject, SourceObjectLocator] | None:
+    """调用者持有事件锁。仅使用已发布到该事件的当前主来源。"""
+    source = await response_source(session, event, lock=True)
+    if source is None:
+        return None
+    locator = SourceObjectLocator.model_validate(
+        {key: getattr(source, key) for key in (*IDENTITY, "source_object_type")}
+    )
+    return source, locator
+
+
+def approval_evidence(event: orm.SecurityEvent, source: orm.SourceObject) -> dict[str, Any]:
+    # 只冻结可比对的标识与版本，不把原始证据、令牌或现场敏感数据带入审批。
+    return {
+        "event_id": event.event_id,
+        "investigation_version": event.investigation_version,
+        "source_record_id": source.source_record_id,
+        "source_revision": source_revision_digest(source),
+    }
 
 
 class ActionDraftService:
@@ -78,8 +126,7 @@ class ActionDraftService:
             derive_stable_action_id,
         )
         from app.core.config import get_settings
-        from app.db import models as orm
-        from app.models.disposition import SourceObjectLocator, allowed_entity_target_types
+        from app.models.disposition import allowed_entity_target_types
         from app.models.enums import (
             ActionCategory,
             ActionExecutionPhase,
@@ -110,42 +157,23 @@ class ActionDraftService:
             event = await session.get(orm.SecurityEvent, event_id, with_for_update=True)
             if event is None or event.closed_at is not None:
                 raise DraftRejectedError("no_evidence")
-            ref = event.creation_source_ref if isinstance(event.creation_source_ref, dict) else {}
-            if not principal.tenant_id or ref.get("source_tenant_id") != principal.tenant_id:
+            origin = event.creation_source_ref or {}
+            if not principal.tenant_id or origin.get("source_tenant_id") != principal.tenant_id:
                 raise DraftRejectedError("no_permission")
-            if not device_id or device_id != ref.get("connector_id"):
+            current = await published_source(session, event)
+            if current is None:
+                raise DraftRejectedError("no_evidence")
+            source, locator = current
+            ref = locator.model_dump(mode="json")
+            if not device_id or device_id != locator.connector_id:
                 raise DraftRejectedError("source_mismatch")
             if not supports_response(settings, ref, operation_code, target_type):
                 raise DraftRejectedError("operation_not_supported")
             binding = adapter_binding(settings, ref)
             if not binding:
                 raise DraftRejectedError("operation_not_supported")
-            source_id = event.current_primary_source_record_id
-            source = (
-                await session.get(orm.SourceObject, source_id, with_for_update=True)
-                if source_id
-                else None
-            )
-            keys = (
-                "source_product",
-                "source_tenant_id",
-                "connector_id",
-                "source_kind",
-                "source_object_id",
-            )
-            if source is None or any(getattr(source, k) != ref.get(k) for k in keys):
-                raise DraftRejectedError("no_evidence")
-            locator = SourceObjectLocator.model_validate(
-                {k: ref.get(k) for k in (*keys, "source_object_type")}
-            )
-            if (
-                registered
-                and event.disposition_source_ref
-                and any(
-                    getattr(locator, key) != event.disposition_source_ref.get(key) for key in keys
-                )
-            ):
-                raise DraftRejectedError("source_mismatch")
+            linked = _target_linked(event, target_type, target)
+            evidence = approval_evidence(event, source)
             revision = int(
                 await session.scalar(
                     select(func.max(orm.Action.plan_revision)).where(
@@ -161,9 +189,11 @@ class ActionDraftService:
                 "operation_code": operation_code,
                 "target_type": target_type,
                 "target": target,
+                "target_evidence": "entity_match" if linked else "manual_unlinked",
+                "investigation_version": event.investigation_version,
                 "impact_users": [],
                 "validity_seconds": int(get_settings().approval_timeout_minutes) * 60,
-                "current_readback": {},
+                "current_readback": {"status": "not_queried"},
                 "expected_outcome": meta.description or operation_code,
                 "reversibility": "approval_required_restore"
                 if meta.rollback_supported
@@ -177,13 +207,11 @@ class ActionDraftService:
             if registered and meta.rollback_supported:
                 preview["reversibility"] = "manual_recovery"
                 preview["recovery_plan"] = "当前适配器未声明自动回滚，请先确认人工恢复流程。"
-            source_revision = source_revision_digest(source)
             preview["preview_hash"] = _hash(
                 [
                     event_id,
                     revision,
-                    event.investigation_version,
-                    source_revision,
+                    evidence,
                     binding,
                     locator.model_dump(mode="json"),
                     request_id,
@@ -218,6 +246,8 @@ class ActionDraftService:
                 raise DraftRejectedError("preview_changed")
             if existing is not None:
                 return {"action_id": action_id, "preview": preview, "idempotent": True}
+            if not linked and not (reason or "").strip():
+                raise DraftValidationError("unlinked_target_reason_required")
             row = orm.Action(
                 action_id=action_id,
                 event_id=event_id,
@@ -238,7 +268,9 @@ class ActionDraftService:
                 parameters=parameters,
                 status=ActionStatus.PENDING.value,
                 auto_execute=False,
-                reason=reason or "人工处置申请",
+                reason=(reason or "人工处置申请")
+                if linked
+                else f"手填目标，尚无本案实体关联。业务依据为 {reason}",
                 provider_name=disposition_provider_name(settings),
                 execution_owner=ExecutionOwner.XDR_MANAGED.value,
                 idempotency_key=key,
@@ -250,7 +282,7 @@ class ActionDraftService:
             session.add(row)
             await session.flush()
             action = await self._approval_engine.stage_manual_draft(
-                session, row, preview, source_id, source_revision=source_revision, binding=binding
+                session, row, preview, evidence=evidence, binding=binding
             )
         await self._approval_engine.publish_manual_draft(action)
         return {"action_id": action_id, "preview": preview, "idempotent": False}

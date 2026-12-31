@@ -119,23 +119,19 @@ async def resolve_response_link_role(
     session: AsyncSession,
     event_id: str,
 ) -> str:
-    """Resolve source link role for auto-response gating (fail closed on provisional)."""
-    roles = (
-        await session.scalars(
-            select(orm.SourceEventLink.role).where(
-                orm.SourceEventLink.event_id == event_id,
-                orm.SourceEventLink.role.in_(
-                    (PROVISIONAL_LINK_ROLE, PRIMARY_LINK_ROLE),
-                ),
-            )
+    """旧晋升记录可能保留 provisional 关系，只有当前主指针可以决定角色。"""
+    link, event = orm.SourceEventLink, orm.SecurityEvent
+    role = await session.scalar(
+        select(link.role)
+        .join(event, event.event_id == link.event_id)
+        .where(
+            link.event_id == event_id,
+            event.primary_conflict.is_(False),
+            link.source_record_id == event.current_primary_source_record_id,
+            link.role.in_((PROVISIONAL_LINK_ROLE, PRIMARY_LINK_ROLE)),
         )
-    ).all()
-    role_set = {str(role) for role in roles}
-    if PROVISIONAL_LINK_ROLE in role_set:
-        return PROVISIONAL_LINK_ROLE
-    if PRIMARY_LINK_ROLE in role_set:
-        return PRIMARY_LINK_ROLE
-    return UNKNOWN_LINK_ROLE
+    )
+    return role or UNKNOWN_LINK_ROLE
 
 
 def _source_product(event: orm.SecurityEvent) -> str | None:
@@ -357,6 +353,16 @@ class InvestigationIntentService:
                         )
                 elif collision is not None:
                     raise collision
+                # worker 已领取、事件尚未切换状态时也不能由人工请求抢占。
+                if await session.scalar(
+                    select(orm.InvestigationIntent.intent_id).where(
+                        orm.InvestigationIntent.event_id == event_id,
+                        orm.InvestigationIntent.status == InvestigationIntentStatus.STARTED.value,
+                    )
+                ):
+                    raise InvestigationInProgressError(
+                        "investigation already started", details={"event_id": event_id}
+                    )
                 await self.skip_active_intents_for_event_in_session(
                     session, event_id, reason="superseded_by_http_investigate"
                 )
@@ -393,6 +399,7 @@ class InvestigationIntentService:
                 active.include_response_execution = include_response_execution
                 active.generate_report = generate_report
                 active.admission_fingerprint = self._http_fingerprint(active, current)
+                active.admission_version = event.investigation_version
                 await session.flush()
                 return self._http_intent_result(active, created=True)
 
@@ -664,6 +671,26 @@ class InvestigationIntentService:
             task_mode=row.task_mode,
         )
 
+    async def admit_publication(
+        self,
+        session: AsyncSession,
+        event: orm.SecurityEvent,
+    ) -> str | None:
+        """调用方持有事件锁且已读回触发器生成的证据版本。"""
+        role = await session.scalar(
+            select(orm.SourceEventLink.role).where(
+                orm.SourceEventLink.event_id == event.event_id,
+                orm.SourceEventLink.source_record_id == event.current_primary_source_record_id,
+            )
+        )
+        return await self.maybe_create_pending_in_session(
+            session,
+            event,
+            link_role=role or UNKNOWN_LINK_ROLE,
+            source_product=_source_product(event),
+            created_or_promoted=True,
+        )
+
     async def maybe_create_pending_in_session(
         self,
         session: AsyncSession,
@@ -686,24 +713,75 @@ class InvestigationIntentService:
             source_product=source_product,
             allow_expired_provisional=expired,
         )
+        # 按事件锁 → 申请锁顺序与派送、人工接管互斥。旧消息即使已入 broker 也不能再开始。
+        intent = orm.InvestigationIntent
+        active = await session.scalar(
+            select(intent)
+            .where(
+                intent.event_id == event.event_id,
+                intent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
+                intent.status.not_in(tuple(state.value for state in TERMINAL_INTENT_STATUSES)),
+            )
+            .with_for_update()
+        )
+        version = int(event.investigation_version)
+        manual = await session.scalar(
+            select(intent)
+            .where(
+                intent.event_id == event.event_id,
+                intent.intent_kind == INTENT_KIND_HTTP_INVESTIGATE,
+                intent.status.not_in(tuple(state.value for state in TERMINAL_INTENT_STATUSES)),
+            )
+            .with_for_update()
+        )
+        for running in (active, manual):
+            if running is None or running.status != InvestigationIntentStatus.STARTED.value:
+                continue
+            # 接手后不并派。只有实时发布、仍合格的纯调查可在旧任务交还后重判。
+            reason = "auto_investigate:skipped_already_started"
+            if (
+                decision.eligible
+                and not running.include_response_execution
+                and not self._auto_response.enabled
+                and running.admission_version is not None
+                and running.admission_version < version
+            ):
+                reason = self._deferred_reason(running, event)
+            await _audit_auto_decision(session, event, reason, deduplicate=True)
+            return None
+        # 旧人工意图需在同一事务释放，不能让派发时必然过期的预览挡住新版准入。
+        if manual is not None and (
+            not manual.admission_fingerprint
+            or not self._http_still_eligible(
+                manual,
+                event,
+                resume=manual.revision > 1 and event.status in _EVENT_INVESTIGATION_RESUMABLE,
+            )
+        ):
+            await self._set_status_in_session(
+                manual,
+                InvestigationIntentStatus.SKIPPED,
+                skip_reason="investigation_preview_changed",
+            )
+            await _audit_auto_decision(session, event, "auto_investigate:expired_manual_preview")
+            manual = None
         if not decision.eligible or not decision.fingerprint:
             reason = decision.reason if not decision.eligible else "missing_fingerprint"
+            if active is not None:
+                await self._set_status_in_session(
+                    active, InvestigationIntentStatus.SKIPPED, skip_reason=reason
+                )
             await _audit_auto_decision(
                 session, event, f"auto_investigate:skipped_{reason}", deduplicate=True
             )
             return None
+        if active is not None and (
+            active.admission_fingerprint == decision.fingerprint
+            or active.admission_version is not None
+            and active.admission_version >= version
+        ):
+            return None
         # 创建和提升均已持有事件锁。人工任务优先，即使告警刚刚过窗也不并派。
-        manual = await session.scalar(
-            select(orm.InvestigationIntent.intent_id)
-            .where(
-                orm.InvestigationIntent.event_id == event.event_id,
-                orm.InvestigationIntent.intent_kind == INTENT_KIND_HTTP_INVESTIGATE,
-                orm.InvestigationIntent.status.not_in(
-                    tuple(status.value for status in TERMINAL_INTENT_STATUSES)
-                ),
-            )
-            .limit(1)
-        )
         if manual is not None:
             await _audit_auto_decision(
                 session, event, "auto_investigate:skipped_manual_active", deduplicate=True
@@ -714,30 +792,12 @@ class InvestigationIntentService:
             str(getattr(self._settings, "orchestration_mode", None) or "graph").strip().lower()
             or "graph"
         )
-        created_id = await session.scalar(
-            insert(orm.InvestigationIntent)
-            .values(
-                intent_id=intent_id,
-                event_id=event.event_id,
-                intent_kind=INTENT_KIND_AUTO_INVESTIGATE,
-                intent_version=INTENT_VERSION_ISSUE108_V1,
-                status=InvestigationIntentStatus.PENDING.value,
-                revision=1,
-                attempt=0,
-                admission_fingerprint=decision.fingerprint,
-                task_mode=TaskMode.CELERY.value,
-                include_response_execution=False,
-                generate_report=False,
-                orchestration_mode=orchestration_mode,
-            )
-            .on_conflict_do_nothing(constraint="uq_investigation_intent_event_kind_version")
-            .returning(orm.InvestigationIntent.intent_id)
-        )
-        if created_id is None:
-            # 仅允许正式提升替换尚未执行的临时告警，重放不能重开终态任务。
-            if link_role != PRIMARY_LINK_ROLE:
-                return None
-            promoted = await session.scalar(
+        created_id: str | None
+        # 保留晋升时原意图 ID 的兼容性，切换 broker 轮次以隔离迟到投递。
+        if (
+            active is not None
+            and link_role == PRIMARY_LINK_ROLE
+            and await session.scalar(
                 select(orm.SourceEventLink.id).where(
                     orm.SourceEventLink.event_id == event.event_id,
                     orm.SourceEventLink.source_record_id == event.current_primary_source_record_id,
@@ -745,44 +805,59 @@ class InvestigationIntentService:
                     orm.SourceEventLink.promotion_status == "promoted",
                 )
             )
-            if promoted is None:
-                return None
-            row = await session.scalar(
-                select(orm.InvestigationIntent)
-                .where(
-                    orm.InvestigationIntent.event_id == event.event_id,
-                    orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                    orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
-                )
-                .with_for_update()
-            )
-            if (
-                row is None
-                or not row.admission_fingerprint
-                or row.admission_fingerprint == decision.fingerprint
-                or row.status
-                not in {
-                    InvestigationIntentStatus.PENDING.value,
-                    InvestigationIntentStatus.RETRY.value,
-                    InvestigationIntentStatus.CLAIMED.value,
-                    InvestigationIntentStatus.ENQUEUED.value,
-                }
-            ):
-                return None
-            if row.status in {
+        ):
+            if active.status in {
                 InvestigationIntentStatus.CLAIMED.value,
                 InvestigationIntentStatus.ENQUEUED.value,
             }:
-                await self._set_status_in_session(row, InvestigationIntentStatus.RETRY)
-            row.revision += 1
-            row.broker_task_id = None
-            row.admission_fingerprint = decision.fingerprint
-            row.task_mode = TaskMode.CELERY.value
-            row.orchestration_mode = orchestration_mode
-            row.include_response_execution = False
-            row.generate_report = False
-            row.last_error = None
-            created_id = row.intent_id
+                await self._set_status_in_session(active, InvestigationIntentStatus.RETRY)
+            active.revision += 1
+            active.attempt = 0
+            active.broker_task_id = None
+            active.admission_fingerprint = decision.fingerprint
+            active.admission_version = version
+            active.intent_version = f"{INTENT_VERSION_ISSUE108_V1}:{version}"
+            active.task_mode = TaskMode.CELERY.value
+            active.orchestration_mode = orchestration_mode
+            active.include_response_execution = False
+            active.generate_report = False
+            active.last_error = None
+            created_id = active.intent_id
+        else:
+            if active is not None:
+                await self._set_status_in_session(
+                    active, InvestigationIntentStatus.SKIPPED, skip_reason="evidence_superseded"
+                )
+                await _audit_auto_decision(
+                    session, event, "auto_investigate:skipped_evidence_superseded"
+                )
+                await session.flush()
+            # 同版不可复活已结束、已拒绝的任务。不同证据版使用独立幂等键，保留历史。
+            key = INTENT_VERSION_ISSUE108_V1
+            if version > 1:
+                key = f"{key}:{version}"
+            created_id = await session.scalar(
+                insert(intent)
+                .values(
+                    intent_id=intent_id,
+                    event_id=event.event_id,
+                    intent_kind=INTENT_KIND_AUTO_INVESTIGATE,
+                    intent_version=key,
+                    admission_version=version,
+                    status=InvestigationIntentStatus.PENDING.value,
+                    revision=1,
+                    attempt=0,
+                    admission_fingerprint=decision.fingerprint,
+                    task_mode=TaskMode.CELERY.value,
+                    include_response_execution=False,
+                    generate_report=False,
+                    orchestration_mode=orchestration_mode,
+                )
+                .on_conflict_do_nothing(constraint="uq_investigation_intent_event_kind_version")
+                .returning(intent.intent_id)
+            )
+            if created_id is None:
+                return None
         await _audit_auto_decision(session, event, decision.reason)
         return created_id
 
@@ -792,21 +867,37 @@ class InvestigationIntentService:
         )
 
     async def _expired_provisional(self, session: AsyncSession, event: orm.SecurityEvent) -> bool:
-        # 以服务端首次落库且当前主链接已存在为起点，不信任外部告警时间。
-        cutoff = self._provisional_cutoff()
-        if not event.created_at or event.created_at > cutoff:
-            return False
+        return await self._policy.expired_provisional(session, event, self._provisional_cutoff())
+
+    @staticmethod
+    def _deferred_reason(row: orm.InvestigationIntent, event: orm.SecurityEvent) -> str:
         return (
-            await session.scalar(
-                select(orm.SourceEventLink.id).where(
-                    orm.SourceEventLink.event_id == event.event_id,
-                    orm.SourceEventLink.source_record_id == event.current_primary_source_record_id,
-                    orm.SourceEventLink.role == PROVISIONAL_LINK_ROLE,
-                    orm.SourceEventLink.promotion_status == "none",
-                    orm.SourceEventLink.created_at <= cutoff,
-                )
+            f"auto_investigate:deferred_after_start:{row.intent_id}:{event.investigation_version}"
+        )
+
+    async def _recover_deferred(
+        self, session: AsyncSession, row: orm.InvestigationIntent, event: orm.SecurityEvent
+    ) -> None:
+        """旧轮重投或续跑已被拒绝时恢复实时发布的新版。历史修复没有该标记。"""
+        if (
+            event.status != EventStatus.NEW.value
+            or row.include_response_execution
+            or self._auto_response.enabled
+            or row.admission_version is None
+            or row.admission_version >= event.investigation_version
+        ):
+            return
+        await session.flush()
+        if await session.scalar(
+            select(orm.EventAuditLog.id)
+            .where(
+                orm.EventAuditLog.event_id == event.event_id,
+                orm.EventAuditLog.operator == _AUTO_OPERATOR,
+                orm.EventAuditLog.reason == self._deferred_reason(row, event),
             )
-        ) is not None
+            .limit(1)
+        ):
+            await self.admit_publication(session, event)
 
     async def _probe_intent_still_eligible(
         self,
@@ -840,6 +931,8 @@ class InvestigationIntentService:
         )
         if event is not None:
             await _audit_auto_decision(session, event, f"auto_investigate:{stage}:skipped_{reason}")
+            if reason == "admission_fingerprint_mismatch":
+                await self._recover_deferred(session, row, event)
         return False
 
     def schedule_dispatch(
@@ -1260,7 +1353,6 @@ class InvestigationIntentService:
                 .where(
                     orm.InvestigationIntent.event_id == event_id,
                     orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                    orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
                     orm.InvestigationIntent.status.not_in(
                         tuple(status.value for status in TERMINAL_INTENT_STATUSES)
                     ),
@@ -1358,6 +1450,7 @@ class InvestigationIntentService:
                         InvestigationIntentStatus.SKIPPED,
                         skip_reason="investigation_preview_changed",
                     )
+                    await self._recover_deferred(session, row, event)
                     return IntentDeliveryAdmission.ALREADY_TERMINAL
                 if row.intent_kind == INTENT_KIND_AUTO_INVESTIGATE:
                     if not await self._probe_intent_still_eligible(
@@ -1619,7 +1712,7 @@ class InvestigationIntentService:
             )
 
     async def lookup_active_for_event(self, event_id: str) -> orm.InvestigationIntent | None:
-        """Return the latest auto-investigate intent for an event (at most one per uq)."""
+        """Return the latest published auto-investigation for an event."""
         async with self._session_factory() as session:
             return cast(
                 orm.InvestigationIntent | None,
@@ -1628,10 +1721,8 @@ class InvestigationIntentService:
                     .where(
                         orm.InvestigationIntent.event_id == event_id,
                         orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                        orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
                     )
                     .order_by(orm.InvestigationIntent.created_at.desc())
-                    # Explicit limit aligns scalar() semantics; uq allows <=1 row anyway.
                     .limit(1)
                 ),
             )
@@ -1779,6 +1870,7 @@ class InvestigationIntentService:
                             InvestigationIntentStatus.SKIPPED,
                             skip_reason="investigation_preview_changed",
                         )
+                        await self._recover_deferred(session, row, event)
                         return None
                     sibling_blocking = await session.scalar(
                         select(orm.InvestigationIntent.intent_id).where(
@@ -2077,7 +2169,14 @@ class InvestigationIntentService:
             .where(
                 orm.InvestigationIntent.event_id == orm.SecurityEvent.event_id,
                 or_(
-                    orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
+                    and_(
+                        orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
+                        or_(
+                            orm.InvestigationIntent.admission_version.is_(None),
+                            orm.InvestigationIntent.admission_version
+                            == orm.SecurityEvent.investigation_version,
+                        ),
+                    ),
                     orm.InvestigationIntent.status.not_in(
                         tuple(status.value for status in TERMINAL_INTENT_STATUSES)
                     ),

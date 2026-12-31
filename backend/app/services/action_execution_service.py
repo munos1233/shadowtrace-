@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
@@ -49,6 +49,7 @@ from app.services.disposition_command_factory import (
 )
 from app.services.disposition_guard_context import resolve_approved_action_ids
 from app.services.disposition_sync_service import DispositionSyncService
+from app.services.effect_review import waiting_for_effect
 from app.services.execution_job_persistence import (
     job_from_row,
     load_target_results_by_job_ids,
@@ -378,6 +379,18 @@ class ActionExecutionService:
                     )
                 current = ActionStatus(row.status)
                 event_id = row.event_id
+                if current is ActionStatus.UNKNOWN and row.execution_job_id:
+                    pending = await session.scalar(
+                        select(
+                            select(orm.Action.action_id)
+                            .where(orm.Action.action_id == action_id, waiting_for_effect())
+                            .exists()
+                        )
+                    )
+                    if pending:
+                        raise ValidationError(
+                            "该命令已受理且效果读回超期，须等待独立查单，不能手工替代执行证据"
+                        )
                 if current is not ActionStatus.UNKNOWN:
                     # ISSUE-277: idempotent replay of a completed adjudication may
                     # still need to re-schedule a durable resume intent.
@@ -804,8 +817,17 @@ class ActionExecutionService:
         return completed
 
     async def _claim_action(self, action_id: str) -> Action:
+        from app.services.approval_engine import (
+            _latest_approval,
+            approval_evidence_issue,
+            approved_for_dispatch,
+            expire_approval,
+            lock_review_event,
+        )
+
         async with self._session_factory() as session:
             async with session.begin():
+                await lock_review_event(session, action_id)
                 row = await session.get(orm.Action, action_id, with_for_update=True)
                 if row is None:
                     raise EventNotFoundError(
@@ -813,7 +835,6 @@ class ActionExecutionService:
                         details={"action_id": action_id},
                     )
                 action = _action_from_row(row)
-                from app.services.approval_engine import _latest_approval, approved_for_dispatch
 
                 approval = await _latest_approval(session, row)
                 if not approved_for_dispatch(action, approval):
@@ -868,15 +889,40 @@ class ActionExecutionService:
                             "writeback_readiness": action.writeback_readiness.value,
                         },
                     )
-                await self._validate_claim_preconditions(session, action)
-                validate_action_status_transition(
-                    action.action_category,
-                    ActionStatus.APPROVED,
-                    ActionStatus.EXECUTING,
+                issue = (
+                    await approval_evidence_issue(session, action, approval)
+                    if approval is not None
+                    else None
                 )
-                row.status = ActionStatus.EXECUTING.value
-                row.updated_at = datetime.now(UTC)
-                return _action_from_row(row)
+                if issue and approval is not None:
+                    # 只撤销尚无任务的批准。已经出站或租约恢复的命令不得改写已受理事实。
+                    used = await session.scalar(
+                        select(
+                            exists().where(orm.ActionExecutionJob.action_id == action_id)
+                            | exists().where(orm.DispositionOutbox.action_id == action_id)
+                        )
+                    )
+                    if row.execution_job_id is None and not used:
+                        now = datetime.now(UTC)
+                        expire_approval(approval, issue, now)
+                        validate_action_status_transition(
+                            action.action_category, action.status, ActionStatus.SUPERSEDED
+                        )
+                        row.status = ActionStatus.SUPERSEDED.value
+                        row.writeback_block_reason = issue
+                        row.updated_at = now
+                else:
+                    await self._validate_claim_preconditions(session, action)
+                    validate_action_status_transition(
+                        action.action_category,
+                        ActionStatus.APPROVED,
+                        ActionStatus.EXECUTING,
+                    )
+                    row.status = ActionStatus.EXECUTING.value
+                    row.updated_at = datetime.now(UTC)
+                    return _action_from_row(row)
+
+        raise ValidationError("审批证据已变化，须重新预览", details={"reason": issue})
 
     async def _load_claimable_actions(self, event_id: str, revision: int) -> list[Action]:
         async with self._session_factory() as session:

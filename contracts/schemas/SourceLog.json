@@ -168,6 +168,12 @@
     },
     "normalized": {
       "additionalProperties": true,
+      "description": "有序全量修订。withdrawn=true 仅撤回本日志贡献的实体和证据。",
+      "properties": {
+        "withdrawn": {
+          "type": "boolean"
+        }
+      },
       "title": "Normalized",
       "type": "object"
     },
