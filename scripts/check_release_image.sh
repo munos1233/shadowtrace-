@@ -44,6 +44,11 @@ require_equal staged "$tag" "$staged"
 # 从已核验的快照分离测试专用样本，镜像内对其余 data 仍逐文件校验。
 mkdir "$work/test-data"
 mv "$work/src/data/mock" "$work/src/data/scenarios" "$work/test-data/"
+scenario="$work/test-data/mock/insider_data_exfiltration.scenario.json"
+if [[ ! -f "$scenario" || ! -s "$scenario" ]]; then
+  echo "SOC_GATE_ERROR missing response scenario" >&2
+  exit 1
+fi
 # 前端构建上下文是独立目录。仅向临时 Vite public 目录注入已锁定声明。
 legal="$work/src/frontend/public/shadowtrace-notices"
 mkdir -p "$legal/LICENSES"
@@ -290,7 +295,7 @@ url=$uri/release_test
   -v "$work/src/.github:/qa/.github:ro" -v "$work/src/Makefile:/qa/Makefile:ro" \
   -v "$work/src/infra:/qa/infra:ro" -v "$work/src/scripts:/qa/scripts:ro" \
   -v "$work/src/frontend/tests/fixtures/investigation.json:/qa/frontend/tests/fixtures/investigation.json:ro" \
-  -v "$work/src/data/mock/insider_data_exfiltration.scenario.json:/qa/data/mock/insider_data_exfiltration.scenario.json:ro" \
+  --mount "type=bind,source=$scenario,target=/qa/data/mock/insider_data_exfiltration.scenario.json,readonly" \
   -v "$work/src/data/evaluation:/qa/data/evaluation:ro" \
   "$backend" -B -m pytest --strict-markers -c /qa/backend/pyproject.toml --rootdir=/qa/backend -p no:cacheprovider --asyncio-mode=auto \
   -o addopts= -q -rs --tb=short /qa/backend/tests/unit | tee "$work/results"

@@ -1449,7 +1449,7 @@
   {"path":"scripts/check_investigation_runtime.py","sha256":"92fe40f290dde419376ad631799a05159b75020c16429cd74a019e288d3f0eee","mode":"0o644","group":"source"},
   {"path":"scripts/check_migration_revisions.py","sha256":"affc5372c98d5fd1dda74abdd967fb66d7058ca8b4f325c094264d96d46d65bb","mode":"0o644","group":"source"},
   {"path":"scripts/check_production_adapter.py","sha256":"e242a0b1d46c1f85fc5b5911a35ac1fca2a4c26296dfbf644900f88c06ca3206","mode":"0o644","group":"source"},
-  {"path":"scripts/check_release_image.sh","sha256":"da1b640c8a9ffaeec0ee5de39659b657cbbb49c255cbc635945cc27add26b0f8","mode":"0o644","group":"source"},
+  {"path":"scripts/check_release_image.sh","sha256":"903b44f9cffc442a3a6ddb042eb336b5a50f59ca32124ffc6f4b1dedb1aab1d0","mode":"0o644","group":"source"},
   {"path":"scripts/contract_export_lib.py","sha256":"13dbd2bdf7bf8940d127e34b10a887d30b612cec8bfd49674f8b54fed091de67","mode":"0o644","group":"source"},
   {"path":"scripts/demo_mock_guard.sh","sha256":"1c438ecbcc88c4b4b5784ff92f8f98a2814dc3a80e7d5011fc056d8831f3c1ff","mode":"0o755","group":"source"},
   {"path":"scripts/dump_eventtype8_persist.py","sha256":"7e41b93b861978a42ef1c08f541444a7292932bee0c8db18cd7778c7a6915675","mode":"0o644","group":"source"},
