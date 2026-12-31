@@ -201,7 +201,8 @@ class BehaviorObservationService:
         bound = attrs.get("account_session_id")
         session_key = (
             hashlib.sha256(bound.encode()).hexdigest()
-            if key and isinstance(bound, str) and bound else None
+            if key and isinstance(bound, str) and bound
+            else None
         )
         # 受信签发允许少量时钟偏差。尚未到达发生时刻的事实到时再唤醒，
         # 同一事务中的其他记录也不能抢先引用这一事实。
@@ -210,11 +211,16 @@ class BehaviorObservationService:
 
         if row.source_product in AUDIT_PRODUCTS and attrs.get("audit_issuer"):
             ready = func.greatest(ready, row.observed_at)
-        session.add(orm.CorrelationEntry(
-            observation_id=row.observation_id, source_tenant_id=row.source_tenant_id,
-            device_key=key, ready_at=ready,
-            observed_at=row.observed_at if key else None, session_key=session_key,
-        ))
+        session.add(
+            orm.CorrelationEntry(
+                observation_id=row.observation_id,
+                source_tenant_id=row.source_tenant_id,
+                device_key=key,
+                ready_at=ready,
+                observed_at=row.observed_at if key else None,
+                session_key=session_key,
+            )
+        )
         await session.flush()
         return _row_to_observation(row)
 
@@ -228,7 +234,8 @@ class BehaviorObservationService:
         async def _run(active_session: AsyncSession) -> BehaviorObservation | None:
             # 同一来源的相邻投影不能同时读到空前驱。回填已按固定顺序锁住来源。
             row = await active_session.get(
-                orm.SourceObject, source_record_id,
+                orm.SourceObject,
+                source_record_id,
                 with_for_update=True if repair_failure_id is None else None,
             )
             if row is None:
@@ -275,8 +282,11 @@ class BehaviorObservationService:
                     verified_detection_scope_id=binding.detection_scope_id,
                 )
             await self._resolve_failure(
-                active_session, source_record_id=source_record_id, failure_id=repair_failure_id,
-                observation_id=persisted.observation_id, revision=int(row.current_state_version),
+                active_session,
+                source_record_id=source_record_id,
+                failure_id=repair_failure_id,
+                observation_id=persisted.observation_id,
+                revision=int(row.current_state_version),
             )
             return persisted
 
@@ -465,10 +475,12 @@ class BehaviorObservationService:
         failure = orm.BehaviorObservationProjectionFailure
         query = select(failure).where(
             failure.source_record_id == source_record_id,
-            failure.status.in_([
-                BehaviorObservationProjectionStatus.PENDING_RETRY.value,
-                BehaviorObservationProjectionStatus.DEAD_LETTER.value,
-            ]),
+            failure.status.in_(
+                [
+                    BehaviorObservationProjectionStatus.PENDING_RETRY.value,
+                    BehaviorObservationProjectionStatus.DEAD_LETTER.value,
+                ]
+            ),
         )
         if failure_id is not None:
             query = query.where(failure.failure_id == failure_id)
@@ -477,8 +489,10 @@ class BehaviorObservationService:
         for row in rows:
             if failure_id is not None:
                 row.detail = {
-                    **row.detail, "repair": "probe_semantics_v1",
-                    "source_revision": revision, "observation_id": observation_id,
+                    **row.detail,
+                    "repair": "probe_semantics_v1",
+                    "source_revision": revision,
+                    "observation_id": observation_id,
                 }
             row.next_retry_at = None
             row.status = BehaviorObservationProjectionStatus.RESOLVED.value

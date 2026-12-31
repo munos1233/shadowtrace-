@@ -1,3 +1,4 @@
+import { useApprovalFeedback } from "../hooks/useApprovalFeedback";
 import MappingContext from "../components/event/MappingContext";
 import {
   Alert,
@@ -20,6 +21,7 @@ import {
 import { ArrowLeftOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import type { ColumnsType } from "antd/es/table";
+import { receiptEvidence } from "../utils/receiptEvidence";
 import { resolveWritebackReceiptDisplay } from "../utils/actionWritebackDisplay";
 import { triageContextFromSnapshot } from "../utils/evidenceContext";
 import ReportViewer from "../components/report/ReportViewer";
@@ -29,6 +31,8 @@ import { ApiError } from "../services/apiClient";
 import { generateReport } from "../services/eventApi";
 import EventOverviewCard from "../components/event/EventOverviewCard";
 import EventActionDraftPanel from "../components/event/EventActionDraftPanel";
+import { usableChannel } from "../utils/adapterChannel";
+import AdapterStatus from "../components/event/AdapterStatus";
 import EventOperationalInsights from "../components/event/EventOperationalInsights";
 import ActionWritebackStatus from "../components/event/ActionWritebackStatus";
 import EventTodoBar from "../components/event/EventTodoBar";
@@ -59,7 +63,8 @@ import {
   type ApprovalDecisionBody,
 } from "../stores/approvalStore";
 import { isApprovalUiDisabled } from "../config/auth";
-import { showResumeFeedback, isApprovalTransportTimeout } from "../utils/approvalFeedback";
+import { showResumeFeedback, isApprovalOutcomeUnknown } from "../utils/approvalFeedback";
+import { approvalPreview, hasApprovalId, STALE_APPROVAL, UNKNOWN_APPROVAL } from "../utils/approvalDecision";
 import {
   CLOSED_MEMORY_REVIEW_POLL_MS,
   countPendingMemoryReviewsForEvent,
@@ -131,9 +136,10 @@ function CapabilityTags({
   return (
     <Space wrap>
       {keys.map((key) => {
-        const status = connector.capabilities[key] ?? "UNKNOWN";
+        const status = connector.capabilities?.[key] ?? "UNKNOWN";
         return (
-          <Tag key={key} color={status === "SUPPORTED" ? "green" : "default"}>
+          <Tag key={key} color={status === "SUPPORTED" && usableChannel(connector)
+            ? connector.simulated ? "orange" : "green" : "default"}>
             {key}: {status}
           </Tag>
         );
@@ -169,23 +175,28 @@ function actionDisplayName(action: Action): string {
   return ACTION_NAME_LABELS[action.action_name] ?? action.action_name;
 }
 
+type LocalVotes = Record<string, { round: string; label: string }>;
+
 interface ActionsPanelProps {
   actions: Action[];
+  terminalActionId?: string | null;
+  terminalEvidence: ReturnType<typeof receiptEvidence>;
   onApprove: (actionId: string) => void;
   onReject: (actionId: string) => void;
   /** Disable inline approval buttons when the operator lacks approver/admin role (ISSUE-207). */
   approvalDisabled: boolean;
-  /** action_id -> decided locally (approve/reject succeeded, awaiting re-sync).
-   *  Prevents a second submit while the table is still stale (ISSUE-207 review). */
-  decidedActionIds?: Record<string, boolean>;
+  // 只能锁定当前审批轮次。重开审批时 action_id 可能复用。
+  localVotes?: LocalVotes;
 }
 
 function ActionsPanel({
   actions,
+  terminalActionId,
+  terminalEvidence,
   onApprove,
   onReject,
   approvalDisabled,
-  decidedActionIds = {},
+  localVotes = {},
 }: ActionsPanelProps) {
   const columns: ColumnsType<Action> = [
     { title: "action_id", dataIndex: "action_id", width: 170 },
@@ -240,6 +251,9 @@ function ActionsPanel({
           writeback_required={action.writeback_required}
           writeback_applicable={action.writeback_applicable}
           writeback_status={action.writeback_status}
+          receipt={terminalActionId && action.action_id === terminalActionId
+            ? terminalEvidence
+            : { verified: false, label: "动作记录为终态写回已确认，当前轮次未核实" }}
           data-testid={`action-writeback-${action.action_id}`}
         />
       ),
@@ -252,13 +266,17 @@ function ActionsPanel({
       fixed: "right",
       render: (_value: unknown, action) => {
         if (action.status !== "waiting_approval") return "—";
-        if (decidedActionIds[action.action_id]) {
+        if (!hasApprovalId(action.approval_id)) {
+          return <Typography.Text type="warning">缺少审批轮次，请刷新。</Typography.Text>;
+        }
+        const vote = localVotes[action.action_id];
+        if (vote?.round === action.approval_id) {
           return (
             <Typography.Text
               type="secondary"
               data-testid={`approval-decided-${action.action_id}`}
             >
-              已处理，同步中…
+              {vote.label}
             </Typography.Text>
           );
         }
@@ -337,6 +355,7 @@ interface WritebackRow {
   provider_job_id?: string | null;
   target_results: TargetWritebackResult[];
   simulated?: boolean;
+  lookupFailed?: boolean;
   sequence?: number;
   closure_cycle?: number;
   intent_kind?: string;
@@ -364,70 +383,54 @@ function WritebackPanel({
   closureCycle?: number;
 }) {
   const rows = useMemo<WritebackRow[]>(() => {
-    const writebackByDisposition = new Map(
-      writebacks.map((item) => [item.disposition_id, item]),
-    );
-    const dispositionRows = dispositions.map((item) => {
-      const disposition = item.disposition;
-      const writeback = writebackByDisposition.get(disposition.disposition_id);
-      const actionId = writeback?.action_id ?? disposition.action_id;
-      const matchingAction = actions.find((candidate) => candidate.action_id === actionId);
-      const job = executionJobs.find((candidate) => candidate.action_id === actionId);
+    // 同一处置可有多次回执。按处置和动作双键归档，历史轮次保留，但不借用当前终态。
+    const key = (item: { disposition_id: string; action_id: string }) =>
+      JSON.stringify([item.disposition_id, item.action_id]);
+    const byCommand = new Map(dispositions.map(({ disposition }) => [key(disposition), disposition]));
+    const reported = new Set(writebacks.map(key));
+    const byAction = new Map(actions.map(action => [action.action_id, action]));
+    const byJob = new Map(executionJobs.map(job => [job.job_id, job]));
+    const rows = writebacks.map((receipt): WritebackRow => {
+      const command = byCommand.get(key(receipt));
+      const action = byAction.get(receipt.action_id);
+      const job = action?.execution_job_id ? byJob.get(action.execution_job_id) : undefined;
+      const terminal = !!command && Number.isInteger(closureCycle) && command.intent_kind === "event_status_update" &&
+        command.closure_cycle === closureCycle && isNonEmptyId(terminalWritebackId) &&
+        isNonEmptyId(terminalActionId) && receipt.writeback_id === terminalWritebackId &&
+        receipt.action_id === terminalActionId;
       return {
-        rowKey: writeback?.writeback_id ?? disposition.disposition_id,
-        disposition_id: disposition.disposition_id,
-        writeback_id: writeback?.writeback_id ?? null,
-        action_id: actionId,
-        status: writeback?.status ?? item.writeback_status,
-        confirmation_evidence: writeback?.confirmation_evidence ?? null,
-        evidence_tier: writeback?.evidence_tier ?? null,
-        provider_job_id: writeback?.provider_job_id,
-        target_results: writeback?.target_results ?? [],
-        simulated: writeback?.simulated,
-        sequence: writeback?.sequence,
-        closure_cycle: disposition.closure_cycle,
-        intent_kind: disposition.intent_kind,
-        execution_owner:
-          disposition.execution_owner ?? matchingAction?.execution_owner ?? undefined,
-        execution_phase: matchingAction?.execution_phase,
-        attempt: job?.attempt,
-        terminal:
-          (closureCycle === undefined || disposition.closure_cycle === closureCycle) &&
-          ((isNonEmptyId(terminalWritebackId) &&
-            writeback?.writeback_id === terminalWritebackId) ||
-            (isNonEmptyId(terminalActionId) && actionId === terminalActionId)),
+        ...receipt,
+        rowKey: receipt.writeback_id || key(receipt),
+        target_results: receipt.target_results ?? [],
+        closure_cycle: command?.closure_cycle,
+        intent_kind: command?.intent_kind,
+        execution_owner: command?.execution_owner ?? action?.execution_owner ?? undefined,
+        execution_phase: action?.execution_phase,
+        attempt: job && job.action_id === action?.action_id && job.event_id === action?.event_id
+          ? job.attempt : undefined,
+        terminal,
       };
     });
-    const knownDispositionIds = new Set(
-      dispositions.map((item) => item.disposition.disposition_id),
-    );
-    const orphanReceipts = writebacks
-      .filter((item) => !knownDispositionIds.has(item.disposition_id))
-      .map((writeback) => {
-        const action = actions.find((item) => item.action_id === writeback.action_id);
-        const job = executionJobs.find((item) => item.action_id === writeback.action_id);
-        return {
-          rowKey: writeback.writeback_id,
-          disposition_id: writeback.disposition_id,
-          writeback_id: writeback.writeback_id,
-          action_id: writeback.action_id,
-          status: writeback.status,
-          confirmation_evidence: writeback.confirmation_evidence,
-          evidence_tier: writeback.evidence_tier,
-          provider_job_id: writeback.provider_job_id,
-          target_results: writeback.target_results,
-          simulated: writeback.simulated,
-          sequence: writeback.sequence,
-          execution_owner: action?.execution_owner ?? undefined,
-          execution_phase: action?.execution_phase,
-          attempt: job?.attempt,
-          terminal:
-            (isNonEmptyId(terminalWritebackId) &&
-              writeback.writeback_id === terminalWritebackId) ||
-            (isNonEmptyId(terminalActionId) && writeback.action_id === terminalActionId),
-        };
+    for (const { disposition, writeback_status } of dispositions) {
+      if (reported.has(key(disposition))) continue;
+      const action = byAction.get(disposition.action_id);
+      rows.push({
+        rowKey: disposition.disposition_id,
+        disposition_id: disposition.disposition_id,
+        writeback_id: null,
+        action_id: disposition.action_id,
+        status: writeback_status,
+        confirmation_evidence: null,
+        evidence_tier: null,
+        target_results: [],
+        closure_cycle: disposition.closure_cycle,
+        intent_kind: disposition.intent_kind,
+        execution_owner: disposition.execution_owner,
+        execution_phase: action?.execution_phase,
+        terminal: false,
       });
-    return [...dispositionRows, ...orphanReceipts];
+    }
+    return rows;
   }, [
     actions,
     closureCycle,
@@ -471,9 +474,10 @@ function WritebackPanel({
           matchingAction,
           terminal: row.terminal,
         });
+        const evidence = receiptEvidence(row);
         const color =
           display.tone === "success"
-            ? "green"
+            ? evidence.verified && row.terminal ? "green" : "default"
             : display.tone === "error"
               ? "red"
               : display.tone === "warning"
@@ -483,9 +487,14 @@ function WritebackPanel({
           <Space direction="vertical" size={2}>
             <Tooltip title={display.tooltip}>
               <Tag color={display.tone === "neutral" ? "default" : color}>
-                {display.label}
+                {row.simulated ? "模拟 · " : ""}
+                {display.isConfirmedApplicableWriteback && !(evidence.verified && row.terminal)
+                  ? "已收到写回确认" : display.label}
               </Tag>
             </Tooltip>
+            <Typography.Text type={row.lookupFailed ? "danger" : "secondary"}>
+              {evidence.label}
+            </Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               证据：{row.confirmation_evidence || "暂无数据"}
               {row.evidence_tier ? `（${row.evidence_tier}）` : ""}
@@ -572,7 +581,7 @@ function WritebackPanel({
           });
           return {
             "data-testid": `writeback-row-${row.writeback_id ?? row.disposition_id}`,
-            style: display.isConfirmedApplicableWriteback
+            style: display.isConfirmedApplicableWriteback && row.terminal && receiptEvidence(row).verified
               ? { background: "rgba(82, 196, 26, 0.10)", borderLeft: "3px solid #52c41a" }
               : undefined,
           };
@@ -584,6 +593,10 @@ function WritebackPanel({
 
 export default function EventDetailPage() {
   const { eventId } = useParams<{ eventId: string }>();
+  return <EventDetail key={eventId} eventId={eventId} />;
+}
+
+function EventDetail({ eventId }: { eventId?: string }) {
   const location = useLocation();
   const navigate = useNavigate();
   const {
@@ -593,6 +606,7 @@ export default function EventDetailPage() {
     executionJobs,
     dispositions,
     writebacks,
+    failedReadbacks,
     sourceRecord,
     connectors,
     evidenceDetail,
@@ -604,22 +618,22 @@ export default function EventDetailPage() {
   const tabsAnchorRef = useRef<HTMLDivElement>(null);
   const pendingTabScrollRef = useRef(selectedTab === "timeline" || selectedTab === "evidence");
   const [pendingMemoryReviewCount, setPendingMemoryReviewCount] = useState(0);
-  const { approve, reject } = useApprovalStore();
+  const approve = useApprovalStore((state) => state.approve);
+  const reject = useApprovalStore((state) => state.reject);
   const [approvalModal, setApprovalModal] = useState<{
     open: boolean;
     actionId: string | null;
-    approvalId?: string | null;
+    preview?: string;
     mode: "approve" | "reject";
   }>({ open: false, actionId: null, mode: "approve" });
-  const [approvalSubmitting, setApprovalSubmitting] = useState(false);
-  // Locally decided actions (approve/reject succeeded, awaiting re-sync) —
-  // blocks a duplicate submit if the follow-up refresh fails (ISSUE-207 review).
-  const [decidedActionIds, setDecidedActionIds] = useState<Record<string, boolean>>({});
-
+  const feedback = useApprovalFeedback(eventId ?? null, actions);
+  const [localVotes, setLocalVotes] = useState<LocalVotes>({});
   const approvalDisabled = isApprovalUiDisabled();
 
   const openApprovalModal = (actionId: string, mode: "approve" | "reject") => {
-    setApprovalModal({ open: true, actionId, approvalId: actions.find(a => a.action_id === actionId)?.approval_id, mode });
+    const preview = approvalPreview(actions.find((a) => a.action_id === actionId));
+    if (approvalDisabled || !preview) return;
+    setApprovalModal({ open: true, actionId, preview, mode });
   };
 
   const handleApprovalCancel = () => {
@@ -627,61 +641,65 @@ export default function EventDetailPage() {
   };
 
   const handleApprovalConfirm = async (actionId: string, body: ApprovalDecisionBody) => {
-    const mode = approvalModal.mode;
-    if (approvalModal.approvalId) body = { ...body, approval_id: approvalModal.approvalId };
-    // Close the confirm dialog immediately — last L2+ approve waits on
-    // execute/verify and must not pin confirmLoading on the modal.
-    setApprovalModal({ open: false, actionId: null, mode: "approve" });
-    setApprovalSubmitting(false);
-    setDecidedActionIds((prev) => ({ ...prev, [actionId]: true }));
+    const { mode, preview, open } = approvalModal;
+    const action = actions.find((a) => a.action_id === actionId);
+    const round = action?.approval_id;
+    const reload = async () => {
+      const [updatedActions, updatedEvent] = await Promise.all([refresh("actions"), refresh("event")]);
+      return updatedActions.actionsOk && updatedEvent.eventOk;
+    };
+    // 尽早关闭弹窗，调查恢复与动作执行可能较慢。仅锁定已经提交的轮次。
+    handleApprovalCancel();
+    if (!open || approvalDisabled) return;
+    if (!round || approvalPreview(action) !== preview) {
+      message.warning(STALE_APPROVAL);
+      await reload();
+      return;
+    }
+    if (localVotes[actionId]?.round === round) return;
+    const notice = feedback.bind(actionId, round);
+    const finish = (label?: string) => setLocalVotes((previous) => {
+      if (previous[actionId]?.round !== round) return previous;
+      const next = { ...previous };
+      if (label) next[actionId] = { round, label };
+      else delete next[actionId];
+      return next;
+    });
+    setLocalVotes((previous) => ({ ...previous, [actionId]: { round, label: "正在提交…" } }));
     try {
-      const result =
-        mode === "approve" ? await approve(actionId, body) : await reject(actionId, body);
-      showResumeFeedback(actionId, mode, result);
-      const [actionsRefresh, eventRefresh] = await Promise.all([
-        refresh("actions"),
-        refresh("event"),
-      ]);
-      if (!actionsRefresh.actionsOk || !eventRefresh.eventOk) {
+      const send = mode === "approve" ? approve : reject;
+      const result = await send(actionId, { ...body, approval_id: round });
+      finish("已处理，同步中…");
+      showResumeFeedback(actionId, mode, result, notice);
+      if (!await reload()) {
         message.warning("审批已成功，但页面刷新失败，请手动刷新查看最新状态。");
       }
     } catch (err: unknown) {
       if (err instanceof ApiError && err.error_code === "approval_decision_conflict") {
-        const [actionsRefresh, eventRefresh] = await Promise.all([
-          refresh("actions"),
-          refresh("event"),
-        ]);
-        const refreshed = actionsRefresh.actionsOk && eventRefresh.eventOk;
+        notice.release();
+        finish("审批状态已变化，请刷新。");
+        const refreshed = await reload();
+        if (refreshed) finish();
         message.warning(
           refreshed
-            ? "该审批已由其他审批者处理，已刷新最新状态。"
-            : "该审批已由其他审批者处理，但页面刷新未完成，请手动刷新查看最新状态。",
+            ? "审批状态或轮次已变化，已刷新最新状态。"
+            : "审批状态或轮次已变化，但页面刷新未完成，请手动刷新查看最新状态。",
         );
         return;
       }
+      if (isApprovalOutcomeUnknown(err)) {
+        finish("结果待核对，请刷新。");
+        notice.warning(UNKNOWN_APPROVAL);
+        if (await reload()) finish();
+        return;
+      }
+      finish();
       if (err instanceof ApiError && err.error_code === "forbidden") {
-        setDecidedActionIds((prev) => {
-          const next = { ...prev };
-          delete next[actionId];
-          return next;
-        });
-        message.error("无审批权限（403）：需要 approver 角色，请联系管理员授权。");
-        return;
-      }
-      if (isApprovalTransportTimeout(err)) {
-        message.warning("批准已提交，后台仍在执行。页面将刷新，请以刷新后的状态为准。");
-        await Promise.all([refresh("actions"), refresh("event")]);
-        return;
-      }
-      setDecidedActionIds((prev) => {
-        const next = { ...prev };
-        delete next[actionId];
-        return next;
-      });
-      if (err instanceof ApiError) {
-        message.error(err.message || err.error_code || "审批操作失败");
+        notice.error("无审批权限（403）：需要 approver 角色，请联系管理员授权。");
+      } else if (err instanceof ApiError) {
+        notice.error(err.message || err.error_code || "审批操作失败");
       } else {
-        message.error("审批操作失败");
+        notice.error("审批操作失败");
       }
     }
   };
@@ -841,6 +859,17 @@ export default function EventDetailPage() {
   const triageContext =
     evidenceDetail?.triage_context ?? triageContextFromSnapshot(context) ?? null;
   const writebackSummary = context?.writeback_summary;
+  const terminalId = writebackSummary?.terminal_event_writeback_id;
+  const terminalReceipt = writebacks.find(item => !!terminalId && !!writebackSummary?.terminal_event_action_id &&
+    Number.isInteger(writebackSummary.closure_cycle) && item.writeback_id === terminalId &&
+    item.action_id === writebackSummary?.terminal_event_action_id &&
+    dispositions.some(({ disposition: command }) =>
+      command.disposition_id === item.disposition_id && command.action_id === item.action_id &&
+      command.closure_cycle === writebackSummary?.closure_cycle && command.intent_kind === "event_status_update"));
+  const terminalEvidence = terminalReceipt ? receiptEvidence(terminalReceipt) : {
+    verified: false,
+    label: terminalId && failedReadbacks.includes(terminalId) ? "读回失败，结果未知" : "未核实终态回执",
+  };
   const reportDisplayContext: ReportDisplayContext = {
     eventTitle: event.event.title,
     entities: event.event.entities,
@@ -874,16 +903,24 @@ export default function EventDetailPage() {
         </Card>
       </Col>
       <Col span={24}>
-        <Card title="Connector 读写能力" size="small">
+        <Card title="来源与连接能力" size="small">
+          <Typography.Paragraph type="secondary">
+            当前事件来源 {event.event.creation_source_ref?.connector_id || "未绑定"}。连接器声明与当前操作者的可用动作分别核对。
+          </Typography.Paragraph>
           {connectors.length === 0 ? (
-            <Typography.Text type="secondary">暂无数据</Typography.Text>
+            <Typography.Text type="secondary">未取得连接器信息，无法判断在线状态。</Typography.Text>
           ) : (
             <Space direction="vertical" size={14}>
               {connectors.map((connector) => (
-                <div key={connector.connector_id}>
+                <div key={JSON.stringify([connector.source_product, connector.connector_id])}>
                   <Typography.Text strong>
-                    {connector.display_name}（{connector.status}）
+                    {connector.display_name}（{connector.status || "未知"}）
                   </Typography.Text>
+                  {event.event.creation_source_ref?.connector_id === connector.connector_id &&
+                    event.event.creation_source_ref?.source_product === connector.source_product &&
+                    <Tag color="blue">事件来源</Tag>}
+                  <div><AdapterStatus channel={connector} /> · {connector.connector_id}</div>
+                  {connector.last_sync_at && <div>最近同步 {new Date(connector.last_sync_at).toLocaleString()}</div>}
                   <div style={{ marginTop: 6 }}>
                     <Typography.Text type="secondary">读取：</Typography.Text>{" "}
                     <CapabilityTags connector={connector} keys={["LOG_INGESTION", "QUERY"]} />
@@ -1009,14 +1046,16 @@ export default function EventDetailPage() {
             key={event.event.event_id + ":" + event.event.creation_source_ref?.connector_id}
             onCreated={() => void refresh("actions")}
             eventId={event.event.event_id}
-            deviceId={event.event.creation_source_ref?.connector_id}
+            connectorId={event.event.creation_source_ref?.connector_id}
           />
           <ActionsPanel
             actions={actions}
+            terminalActionId={writebackSummary?.terminal_event_action_id}
+            terminalEvidence={terminalEvidence}
             onApprove={(actionId) => openApprovalModal(actionId, "approve")}
             onReject={(actionId) => openApprovalModal(actionId, "reject")}
             approvalDisabled={approvalDisabled}
-            decidedActionIds={decidedActionIds}
+            localVotes={localVotes}
           />
         </>
       ),
@@ -1026,6 +1065,9 @@ export default function EventDetailPage() {
       label: `外部写回（${writebacks.length}）`,
       children: (
         <Space direction="vertical" style={{ width: "100%" }}>
+        {failedReadbacks.length > 0 && <Alert type="warning" showIcon
+          message={"有 " + failedReadbacks.length + " 条回执读回失败，当前结果未知。"}
+          action={<Button onClick={() => void refresh("writebacks")}>重新读回</Button>} />}
         <WritebackPanel
           dispositions={dispositions}
           writebacks={writebacks}
@@ -1118,6 +1160,7 @@ export default function EventDetailPage() {
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Space className="shadowtrace-event-toolbar">
+        {feedback.holder}
         <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/events")}>
           返回事件列表
         </Button>
@@ -1131,7 +1174,9 @@ export default function EventDetailPage() {
         </Button>
       </Space>
       <EventOverviewCard
+        key={event.event.event_id}
         detail={event}
+        receipt={terminalEvidence}
         onRefresh={async () => {
           await refresh("all");
         }}
@@ -1162,10 +1207,11 @@ export default function EventDetailPage() {
         </Card>
       </div>
       <ApprovalActionModal
+        key={approvalModal.preview}
         open={approvalModal.open}
         actionId={approvalModal.actionId}
         mode={approvalModal.mode}
-        loading={approvalSubmitting}
+        loading={false}
         onConfirm={handleApprovalConfirm}
         onCancel={handleApprovalCancel}
       />

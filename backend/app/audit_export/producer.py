@@ -11,7 +11,8 @@ import ssl
 import stat
 import time
 from pathlib import Path
-from typing import Annotated, Literal
+from types import TracebackType
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,7 +23,6 @@ from .contract import (
     SIGNING_DOMAIN,
     Authority,
     AuthorizationUse,
-    Binding,
     Closed,
     Count,
     ExceptionScope,
@@ -30,6 +30,7 @@ from .contract import (
     PrivilegeDirection,
     PrivilegeLevel,
     Record,
+    SessionBinding,
     object_digest,
     unique_fields,
 )
@@ -65,7 +66,7 @@ class Login(Completed):
     coarse_location: Identifier | None = None
     baseline_samples: Count | None = None
     new_device: bool = Field(default=False, strict=True)
-    binding: Binding | None = None
+    binding: SessionBinding | None = None
 
 
 class PrivilegeChange(Completed):
@@ -123,7 +124,7 @@ class Withdrawal(Completed):
 
 
 Event = Annotated[Login | PrivilegeChange | Read | Upload | Withdrawal, Field(discriminator="kind")]
-_EVENTS = TypeAdapter(Event)
+_EVENTS: TypeAdapter[Event] = TypeAdapter(Event)
 
 
 def adapt(event: Event) -> Record:
@@ -289,21 +290,26 @@ class AuditExporter:
             timeout=5,
         )
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         await self._client.__aenter__()
         return self
 
-    async def __aexit__(self, *args):
-        await self._client.__aexit__(*args)
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self._client.__aexit__(exc_type, exc, traceback)
 
-    async def send(self, event: Event) -> dict:
+    async def send(self, event: Event) -> dict[str, Any]:
         config = self._config
         record = adapt(event)
         if (
             record.tenant_id != config.tenant_id
             or record.product not in config.products
             or record.device not in config.devices
-            or (record.binding and not config.bind_sessions)
+            or not config.allows_binding(record.binding)
             or (record.exception and record.exception not in config.exceptions)
         ):
             raise ExportFailure(403)

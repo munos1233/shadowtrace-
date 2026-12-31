@@ -1,0 +1,13 @@
+{
+  "content": {
+    "conclusion": "insufficient",
+    "explanation": "needs_context",
+    "alternative": "authorized_activity",
+    "next_check": "verify_authorization",
+    "references": [1]
+  },
+  "model_name": "mock-model",
+  "prompt_tokens": 560,
+  "completion_tokens": 70,
+  "total_tokens": 630
+}

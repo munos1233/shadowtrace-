@@ -15,7 +15,6 @@ import type {
   DispositionListResponse,
   ExecutionJobResponse,
   InvestigateResponse,
-  InvestigationHealthConfig,
   SearchParams,
   SearchResponse,
   SourceRecordResponse,
@@ -56,6 +55,7 @@ export interface ClassificationUpdateResponse {
   previous_event_type?: EventType | null;
   reinvestigate_requested: boolean;
   reinvestigate_started: boolean;
+  investigation: InvestigateResponse | null;
   side_effects: string[];
 }
 
@@ -64,7 +64,7 @@ export function patchEventClassification(
   body: ClassificationUpdateRequest,
 ) {
   return apiClient.patch<ClassificationUpdateResponse>(
-    `/events/${eventId}/classification`,
+    `/events/${encodeURIComponent(eventId)}/classification`,
     body,
     { skipGlobalErrorToast: true },
   );
@@ -96,7 +96,7 @@ export function triggerInvestigation(
   },
 ) {
   return apiClient.post<InvestigateResponse>(
-    `/events/${eventId}/investigate`,
+    `/events/${encodeURIComponent(eventId)}/investigate`,
     {
       include_response_execution: options?.includeResponseExecution ?? false,
       generate_report: options?.generateReport ?? true,
@@ -107,14 +107,30 @@ export function triggerInvestigation(
   );
 }
 
+export interface ResponseOperation {
+  operation_code: string;
+  target_type: string;
+  display_name: string;
+  action_level: string;
+}
+
 export interface InvestigationCapability {
   event_id: string;
+  connector_id?: string | null;
+  configured?: boolean;
+  online?: boolean;
+  simulated?: boolean;
+  response_operations?: ResponseOperation[];
   can_analyze: boolean;
   can_review_evidence: boolean;
   can_propose_response: boolean;
   analysis_mode: string;
   model_state: string;
-  task_mode?: string;
+  task_mode: "background" | "celery";
+  active_task: TaskResponse | null;
+  orchestration_mode?: string;
+  approval_policy_version?: string;
+  auto_response_enabled?: boolean;
   disabled_reasons: string[];
   evidence_version: number;
   policy_version: string;
@@ -122,21 +138,25 @@ export interface InvestigationCapability {
 
 export function getInvestigationCapability(eventId: string) {
   return apiClient.get<InvestigationCapability>(
-    `/events/${eventId}/investigation-capability`,
+    `/events/${encodeURIComponent(eventId)}/investigation-capability`,
     { skipGlobalErrorToast: true },
   );
 }
 
+export function getInvestigationIntent(intentId: string) {
+  return apiClient.get<TaskResponse>(`/investigation-intents/${encodeURIComponent(intentId)}`, {
+    skipGlobalErrorToast: true,
+  });
+}
+
 export function getTask(taskId: string) {
-  return apiClient.get<TaskResponse>(`/tasks/${taskId}`, {
+  return apiClient.get<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}`, {
     skipGlobalErrorToast: true,
   });
 }
 
 export function getHealth() {
-  return apiClient.get<{
-    investigation?: InvestigationHealthConfig;
-  }>("/health");
+  return apiClient.get<{ status: string }>("/health");
 }
 
 export function closeEvent(eventId: string, body: EventCloseRequest) {
@@ -338,7 +358,7 @@ export function createActionDraft(
   },
 ) {
   return apiClient.post<{ action_id: string; preview: ActionDraftPreview; idempotent: boolean }>(
-    `/events/${eventId}/action-drafts`,
+    `/events/${encodeURIComponent(eventId)}/action-drafts`,
     body,
   );
 }

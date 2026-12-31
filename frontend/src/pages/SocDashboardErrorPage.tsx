@@ -21,7 +21,7 @@ export default function SocDashboardErrorPage() {
     <div className="soc-dark" data-testid="soc-dashboard-error">
       <div className="soc-header">
         <div>
-          <h1 className="soc-brand">ShadowTrace SOC</h1>
+          <h1 className="soc-brand">ShadowTrace 可信审计</h1>
           <p className="soc-subtitle">大屏暂不可用</p>
         </div>
         <Link to="/events" data-testid="soc-error-back">

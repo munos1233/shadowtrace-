@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 from pathlib import Path
+
+from scripts.evaluation_targets import evaluation_database_url, evaluation_redis_url
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
@@ -79,14 +80,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--database-url",
-        default=os.environ.get(
-            "DATABASE_URL",
-            "postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:5432/shadowtrace",
-        ),
+        type=evaluation_database_url,
+        required=True,
     )
     parser.add_argument(
         "--redis-url",
-        default=os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
+        type=evaluation_redis_url,
+        required=True,
     )
     args = parser.parse_args()
     raise SystemExit(asyncio.run(_run(args)))

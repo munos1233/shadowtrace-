@@ -1,0 +1,3081 @@
+{
+  "sdk_version": 1,
+  "entry_point": "shadowtrace.adapters.v1",
+  "observation_type": "adapter-observation-v2",
+  "messages": {
+    "AdapterScope": {
+      "description": "产品、组织与连接器由运维配置固定，不能用事件载荷改变路由。",
+      "properties": {
+        "source_product": {
+          "title": "Source Product",
+          "type": "string"
+        },
+        "source_tenant_id": {
+          "title": "Source Tenant Id",
+          "type": "string"
+        },
+        "connector_id": {
+          "title": "Connector Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_product",
+        "source_tenant_id",
+        "connector_id"
+      ],
+      "title": "AdapterScope",
+      "type": "object"
+    },
+    "AdapterHealth": {
+      "$defs": {
+        "ConnectorStatus": {
+          "enum": [
+            "online",
+            "degraded",
+            "offline",
+            "unknown"
+          ],
+          "title": "ConnectorStatus",
+          "type": "string"
+        }
+      },
+      "description": "读取本地缓存的独立观测。声明过期后，写入暂停，仍能查询历史。",
+      "properties": {
+        "observed_at": {
+          "format": "date-time",
+          "title": "Observed At",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/ConnectorStatus"
+        },
+        "disposition": {
+          "$ref": "#/$defs/ConnectorStatus",
+          "default": "unknown"
+        }
+      },
+      "required": [
+        "observed_at",
+        "source"
+      ],
+      "title": "AdapterHealth",
+      "type": "object"
+    },
+    "SourcePage": {
+      "$defs": {
+        "CapabilityState": {
+          "enum": [
+            "unknown",
+            "supported",
+            "unsupported"
+          ],
+          "title": "CapabilityState",
+          "type": "string"
+        },
+        "ConnectorCapability": {
+          "enum": [
+            "log_ingestion",
+            "query",
+            "event_disposition",
+            "entity_response"
+          ],
+          "title": "ConnectorCapability",
+          "type": "string"
+        },
+        "ConnectorStatus": {
+          "enum": [
+            "online",
+            "degraded",
+            "offline",
+            "unknown"
+          ],
+          "title": "ConnectorStatus",
+          "type": "string"
+        },
+        "DispositionPolicy": {
+          "enum": [
+            "required",
+            "not_required"
+          ],
+          "title": "DispositionPolicy",
+          "type": "string"
+        },
+        "SourceAlert": {
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/SourceReference"
+            },
+            "raw_payload": {
+              "additionalProperties": true,
+              "title": "Raw Payload",
+              "type": "object"
+            },
+            "normalized": {
+              "additionalProperties": true,
+              "title": "Normalized",
+              "type": "object"
+            },
+            "incident_ref": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SourceReference"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "xff": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Xff"
+            },
+            "source_ip": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Ip"
+            },
+            "related_log_refs": {
+              "items": {
+                "$ref": "#/$defs/SourceReference"
+              },
+              "title": "Related Log Refs",
+              "type": "array"
+            },
+            "sub_alert_refs": {
+              "items": {
+                "$ref": "#/$defs/SourceReference"
+              },
+              "title": "Sub Alert Refs",
+              "type": "array"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "title": "SourceAlert",
+          "type": "object"
+        },
+        "SourceAsset": {
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/SourceReference"
+            },
+            "raw_payload": {
+              "additionalProperties": true,
+              "title": "Raw Payload",
+              "type": "object"
+            },
+            "normalized": {
+              "additionalProperties": true,
+              "title": "Normalized",
+              "type": "object"
+            },
+            "numeric_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Numeric Asset Id"
+            },
+            "ip": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Ip"
+            },
+            "hostname": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Hostname"
+            },
+            "asset_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Asset Name"
+            },
+            "asset_group": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Asset Group"
+            },
+            "owner": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner"
+            },
+            "business_system": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Business System"
+            },
+            "importance": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Importance"
+            },
+            "agent_status": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Agent Status"
+            },
+            "first_seen_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "First Seen At"
+            },
+            "last_seen_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Seen At"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "title": "SourceAsset",
+          "type": "object"
+        },
+        "SourceConnector": {
+          "additionalProperties": false,
+          "description": "Connector descriptor. Secrets are stored only as references (intro §4.3.5).",
+          "properties": {
+            "connector_id": {
+              "title": "Connector Id",
+              "type": "string"
+            },
+            "source_product": {
+              "title": "Source Product",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "device_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Device Type"
+            },
+            "status": {
+              "$ref": "#/$defs/ConnectorStatus",
+              "default": "unknown"
+            },
+            "read_endpoint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Read Endpoint"
+            },
+            "disposition_endpoint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Disposition Endpoint"
+            },
+            "capabilities": {
+              "additionalProperties": {
+                "$ref": "#/$defs/CapabilityState"
+              },
+              "propertyNames": {
+                "$ref": "#/$defs/ConnectorCapability"
+              },
+              "title": "Capabilities",
+              "type": "object"
+            },
+            "disposition_policy_default": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DispositionPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "last_sync_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Sync At"
+            },
+            "schema_version": {
+              "default": "1",
+              "title": "Schema Version",
+              "type": "string"
+            },
+            "read_credential_ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Read Credential Ref"
+            },
+            "disposition_credential_ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Disposition Credential Ref"
+            },
+            "metadata": {
+              "additionalProperties": true,
+              "title": "Metadata",
+              "type": "object"
+            }
+          },
+          "required": [
+            "connector_id",
+            "source_product",
+            "display_name"
+          ],
+          "title": "SourceConnector",
+          "type": "object"
+        },
+        "SourceDisposition": {
+          "description": "Normalized external disposition label; source_status_raw keeps the original.",
+          "enum": [
+            "pending",
+            "processing",
+            "contained",
+            "completed",
+            "suspended",
+            "ignored",
+            "unknown"
+          ],
+          "title": "SourceDisposition",
+          "type": "string"
+        },
+        "SourceIncident": {
+          "additionalProperties": false,
+          "description": "External incident. Related-object references are nullable and only filled\nwhen the adapter actually obtained the relationship (never inferred).",
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/SourceReference"
+            },
+            "raw_payload": {
+              "additionalProperties": true,
+              "title": "Raw Payload",
+              "type": "object"
+            },
+            "normalized": {
+              "additionalProperties": true,
+              "title": "Normalized",
+              "type": "object"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Level"
+            },
+            "gpt_verdict_label": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Gpt Verdict Label"
+            },
+            "impacted_asset_refs": {
+              "items": {
+                "$ref": "#/$defs/SourceReference"
+              },
+              "title": "Impacted Asset Refs",
+              "type": "array"
+            },
+            "related_alert_refs": {
+              "items": {
+                "$ref": "#/$defs/SourceReference"
+              },
+              "title": "Related Alert Refs",
+              "type": "array"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "title": "SourceIncident",
+          "type": "object"
+        },
+        "SourceLog": {
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/SourceReference"
+            },
+            "raw_payload": {
+              "additionalProperties": true,
+              "title": "Raw Payload",
+              "type": "object"
+            },
+            "normalized": {
+              "additionalProperties": true,
+              "title": "Normalized",
+              "type": "object"
+            },
+            "device_source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Device Source"
+            },
+            "logged_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Logged At"
+            },
+            "src_ip": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Src Ip"
+            },
+            "src_port": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Src Port"
+            },
+            "dst_ip": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dst Ip"
+            },
+            "dst_port": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dst Port"
+            },
+            "category": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Category"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "title": "SourceLog",
+          "type": "object"
+        },
+        "SourceObjectKind": {
+          "description": "Canonical source object kind used for the internal discriminated union.",
+          "enum": [
+            "incident",
+            "alert",
+            "asset",
+            "log",
+            "connector"
+          ],
+          "title": "SourceObjectKind",
+          "type": "string"
+        },
+        "SourceReference": {
+          "additionalProperties": false,
+          "description": "Immutable snapshot reference to an external source object (intro §4.3).\n\nIdentity five-tuple is\n``(source_product, source_tenant_id, connector_id, source_kind, source_object_id)``.\nThe adapter-native ``source_object_type`` and opaque ``source_concurrency_token``\ndo NOT participate in identity.",
+          "properties": {
+            "source_kind": {
+              "$ref": "#/$defs/SourceObjectKind"
+            },
+            "source_product": {
+              "title": "Source Product",
+              "type": "string"
+            },
+            "source_tenant_id": {
+              "title": "Source Tenant Id",
+              "type": "string"
+            },
+            "connector_id": {
+              "title": "Connector Id",
+              "type": "string"
+            },
+            "source_object_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Object Type"
+            },
+            "source_object_id": {
+              "title": "Source Object Id",
+              "type": "string"
+            },
+            "parent_source_object_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Parent Source Object Id"
+            },
+            "source_status_raw": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Status Raw"
+            },
+            "source_disposition": {
+              "$ref": "#/$defs/SourceDisposition",
+              "default": "unknown"
+            },
+            "source_concurrency_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Concurrency Token"
+            },
+            "source_updated_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Updated At"
+            },
+            "schema_version": {
+              "default": "1",
+              "title": "Schema Version",
+              "type": "string"
+            },
+            "ingested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Ingested At"
+            },
+            "raw_payload_hash": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Raw Payload Hash"
+            }
+          },
+          "required": [
+            "source_kind",
+            "source_product",
+            "source_tenant_id",
+            "connector_id",
+            "source_object_id"
+          ],
+          "title": "SourceReference",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "description": "One object-kind page from a SourceAdapter.\n\nA page never combines kinds: schema and cursor therefore describe exactly\none independently checkpointed stream.",
+      "properties": {
+        "items": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SourceIncident"
+              },
+              {
+                "$ref": "#/$defs/SourceAlert"
+              },
+              {
+                "$ref": "#/$defs/SourceAsset"
+              },
+              {
+                "$ref": "#/$defs/SourceLog"
+              },
+              {
+                "$ref": "#/$defs/SourceConnector"
+              }
+            ]
+          },
+          "title": "Items",
+          "type": "array"
+        },
+        "object_kind": {
+          "$ref": "#/$defs/SourceObjectKind"
+        },
+        "connector_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connector Id"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Next Cursor"
+        },
+        "has_more": {
+          "default": false,
+          "title": "Has More",
+          "type": "boolean"
+        },
+        "server_time": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Server Time"
+        },
+        "schema_version": {
+          "default": "1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "malformed_items": {
+          "default": 0,
+          "title": "Malformed Items",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "object_kind"
+      ],
+      "title": "SourcePage",
+      "type": "object"
+    },
+    "SourceEvidencePage": {
+      "additionalProperties": false,
+      "description": "Adapter-normalized deep telemetry ready for EvidenceProjection.",
+      "properties": {
+        "records_by_source": {
+          "additionalProperties": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "title": "Records By Source",
+          "type": "object"
+        },
+        "source_product": {
+          "title": "Source Product",
+          "type": "string"
+        },
+        "source_tenant_id": {
+          "title": "Source Tenant Id",
+          "type": "string"
+        },
+        "connector_id": {
+          "title": "Connector Id",
+          "type": "string"
+        },
+        "schema_version": {
+          "default": "1",
+          "title": "Schema Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_product",
+        "source_tenant_id",
+        "connector_id"
+      ],
+      "title": "SourceEvidencePage",
+      "type": "object"
+    },
+    "PlatformIdentity": {
+      "$defs": {
+        "ProcessGeneration": {
+          "additionalProperties": false,
+          "properties": {
+            "boot_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Boot Id",
+              "type": "string"
+            },
+            "process_observer_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Process Observer Id",
+              "type": "string"
+            },
+            "pid": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Pid",
+              "type": "integer"
+            },
+            "process_start_ticks": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Start Ticks",
+              "type": "integer"
+            },
+            "process_exec_generation": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Exec Generation",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "process_observer_id",
+            "pid",
+            "process_start_ticks",
+            "process_exec_generation"
+          ],
+          "title": "ProcessGeneration",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "identity_version": {
+          "maximum": 2,
+          "minimum": 2,
+          "title": "Identity Version",
+          "type": "integer"
+        },
+        "namespace": {
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$",
+          "title": "Namespace",
+          "type": "string"
+        },
+        "local_user_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_.@:-]+$",
+          "title": "Local User Id",
+          "type": "string"
+        },
+        "process": {
+          "$ref": "#/$defs/ProcessGeneration"
+        }
+      },
+      "required": [
+        "identity_version",
+        "namespace",
+        "local_user_id",
+        "process"
+      ],
+      "title": "PlatformIdentity",
+      "type": "object"
+    },
+    "SessionBindingV2": {
+      "$defs": {
+        "ProcessGeneration": {
+          "additionalProperties": false,
+          "properties": {
+            "boot_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Boot Id",
+              "type": "string"
+            },
+            "process_observer_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Process Observer Id",
+              "type": "string"
+            },
+            "pid": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Pid",
+              "type": "integer"
+            },
+            "process_start_ticks": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Start Ticks",
+              "type": "integer"
+            },
+            "process_exec_generation": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Exec Generation",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "process_observer_id",
+            "pid",
+            "process_start_ticks",
+            "process_exec_generation"
+          ],
+          "title": "ProcessGeneration",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "identity_version": {
+          "maximum": 2,
+          "minimum": 2,
+          "title": "Identity Version",
+          "type": "integer"
+        },
+        "namespace": {
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$",
+          "title": "Namespace",
+          "type": "string"
+        },
+        "local_user_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_.@:-]+$",
+          "title": "Local User Id",
+          "type": "string"
+        },
+        "process": {
+          "$ref": "#/$defs/ProcessGeneration"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "title": "Expires At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "identity_version",
+        "namespace",
+        "local_user_id",
+        "process",
+        "expires_at"
+      ],
+      "title": "SessionBindingV2",
+      "type": "object"
+    },
+    "DispositionAdapterCapabilities": {
+      "$defs": {
+        "CapabilityState": {
+          "enum": [
+            "unknown",
+            "supported",
+            "unsupported"
+          ],
+          "title": "CapabilityState",
+          "type": "string"
+        },
+        "DispositionIntentKind": {
+          "description": "Internal envelope classification; not a vendor enum.",
+          "enum": [
+            "entity_action_submit",
+            "execution_result_record",
+            "compensation_record",
+            "event_status_update"
+          ],
+          "title": "DispositionIntentKind",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Capability declaration for disposition intents / operations.",
+      "properties": {
+        "intents": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CapabilityState"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/DispositionIntentKind"
+          },
+          "title": "Intents",
+          "type": "object"
+        },
+        "operations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CapabilityState"
+          },
+          "title": "Operations",
+          "type": "object"
+        },
+        "supports_idempotency": {
+          "default": false,
+          "title": "Supports Idempotency",
+          "type": "boolean"
+        },
+        "supports_status_query": {
+          "default": false,
+          "title": "Supports Status Query",
+          "type": "boolean"
+        },
+        "supports_concurrency_token": {
+          "default": false,
+          "title": "Supports Concurrency Token",
+          "type": "boolean"
+        },
+        "supports_lookup_by_idempotency": {
+          "default": false,
+          "title": "Supports Lookup By Idempotency",
+          "type": "boolean"
+        },
+        "supports_readback_confirmation": {
+          "default": false,
+          "title": "Supports Readback Confirmation",
+          "type": "boolean"
+        },
+        "supports_entity_effect_readback": {
+          "default": false,
+          "title": "Supports Entity Effect Readback",
+          "type": "boolean"
+        }
+      },
+      "title": "DispositionAdapterCapabilities",
+      "type": "object"
+    },
+    "DispositionCommand": {
+      "$defs": {
+        "DispositionIntentKind": {
+          "description": "Internal envelope classification; not a vendor enum.",
+          "enum": [
+            "entity_action_submit",
+            "execution_result_record",
+            "compensation_record",
+            "event_status_update"
+          ],
+          "title": "DispositionIntentKind",
+          "type": "string"
+        },
+        "ExecutionOwner": {
+          "enum": [
+            "xdr_managed",
+            "direct_tool"
+          ],
+          "title": "ExecutionOwner",
+          "type": "string"
+        },
+        "RecordCompensationParams": {
+          "additionalProperties": false,
+          "description": "Params for COMPENSATION_RECORD (rollback compensation sync).",
+          "properties": {
+            "operation_code": {
+              "const": "record_compensation",
+              "default": "record_compensation",
+              "title": "Operation Code",
+              "type": "string"
+            },
+            "summary_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Summary Code"
+            }
+          },
+          "title": "RecordCompensationParams",
+          "type": "object"
+        },
+        "RecordExecutionResultParams": {
+          "additionalProperties": false,
+          "description": "Params for EXECUTION_RESULT_RECORD (DIRECT_TOOL result sync).",
+          "properties": {
+            "operation_code": {
+              "const": "record_execution_result",
+              "default": "record_execution_result",
+              "title": "Operation Code",
+              "type": "string"
+            },
+            "summary_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Summary Code"
+            }
+          },
+          "title": "RecordExecutionResultParams",
+          "type": "object"
+        },
+        "SetEventDispositionParams": {
+          "additionalProperties": false,
+          "description": "Params for EVENT_STATUS_UPDATE (the deferred terminal disposition).",
+          "properties": {
+            "operation_code": {
+              "const": "set_event_disposition",
+              "default": "set_event_disposition",
+              "title": "Operation Code",
+              "type": "string"
+            },
+            "target_disposition": {
+              "$ref": "#/$defs/SourceDisposition"
+            },
+            "comment_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Comment Code"
+            }
+          },
+          "required": [
+            "target_disposition"
+          ],
+          "title": "SetEventDispositionParams",
+          "type": "object"
+        },
+        "SourceDisposition": {
+          "description": "Normalized external disposition label; source_status_raw keeps the original.",
+          "enum": [
+            "pending",
+            "processing",
+            "contained",
+            "completed",
+            "suspended",
+            "ignored",
+            "unknown"
+          ],
+          "title": "SourceDisposition",
+          "type": "string"
+        },
+        "SourceObjectKind": {
+          "description": "Canonical source object kind used for the internal discriminated union.",
+          "enum": [
+            "incident",
+            "alert",
+            "asset",
+            "log",
+            "connector"
+          ],
+          "title": "SourceObjectKind",
+          "type": "string"
+        },
+        "SourceObjectLocator": {
+          "additionalProperties": false,
+          "description": "Minimal writeback locator (intro §4.3.5 / ISSUE-002).",
+          "properties": {
+            "source_product": {
+              "title": "Source Product",
+              "type": "string"
+            },
+            "source_tenant_id": {
+              "title": "Source Tenant Id",
+              "type": "string"
+            },
+            "connector_id": {
+              "title": "Connector Id",
+              "type": "string"
+            },
+            "source_kind": {
+              "$ref": "#/$defs/SourceObjectKind"
+            },
+            "source_object_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Object Type"
+            },
+            "source_object_id": {
+              "title": "Source Object Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source_product",
+            "source_tenant_id",
+            "connector_id",
+            "source_kind",
+            "source_object_id"
+          ],
+          "title": "SourceObjectLocator",
+          "type": "object"
+        },
+        "SubmitEntityActionParams": {
+          "additionalProperties": false,
+          "description": "Params for ENTITY_ACTION_SUBMIT (XDR_MANAGED entity action).",
+          "properties": {
+            "operation_code": {
+              "const": "submit_entity_action",
+              "default": "submit_entity_action",
+              "title": "Operation Code",
+              "type": "string"
+            },
+            "entity_action_code": {
+              "title": "Entity Action Code",
+              "type": "string"
+            },
+            "canonical_target": {
+              "title": "Canonical Target",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity_action_code",
+            "canonical_target"
+          ],
+          "title": "SubmitEntityActionParams",
+          "type": "object"
+        },
+        "TargetDispositionResult": {
+          "additionalProperties": false,
+          "description": "Outbound per-target result: allowlisted, no free message / raw_result.",
+          "properties": {
+            "canonical_target": {
+              "title": "Canonical Target",
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/TargetExecutionStatus"
+            },
+            "provider_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Provider Code"
+            },
+            "message_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Message Code"
+            },
+            "artifact_ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Artifact Ref"
+            }
+          },
+          "required": [
+            "canonical_target",
+            "status"
+          ],
+          "title": "TargetDispositionResult",
+          "type": "object"
+        },
+        "TargetExecutionStatus": {
+          "enum": [
+            "success",
+            "failed",
+            "unknown",
+            "skipped"
+          ],
+          "title": "TargetExecutionStatus",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Minimal outbound disposition envelope (strict allowlist).",
+      "properties": {
+        "disposition_id": {
+          "title": "Disposition Id",
+          "type": "string"
+        },
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "closure_cycle": {
+          "title": "Closure Cycle",
+          "type": "integer"
+        },
+        "intent_kind": {
+          "$ref": "#/$defs/DispositionIntentKind"
+        },
+        "source_locator": {
+          "$ref": "#/$defs/SourceObjectLocator"
+        },
+        "operation_code": {
+          "title": "Operation Code",
+          "type": "string"
+        },
+        "operation_params": {
+          "discriminator": {
+            "mapping": {
+              "record_compensation": "#/$defs/RecordCompensationParams",
+              "record_execution_result": "#/$defs/RecordExecutionResultParams",
+              "set_event_disposition": "#/$defs/SetEventDispositionParams",
+              "submit_entity_action": "#/$defs/SubmitEntityActionParams"
+            },
+            "propertyName": "operation_code"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SetEventDispositionParams"
+            },
+            {
+              "$ref": "#/$defs/SubmitEntityActionParams"
+            },
+            {
+              "$ref": "#/$defs/RecordExecutionResultParams"
+            },
+            {
+              "$ref": "#/$defs/RecordCompensationParams"
+            }
+          ],
+          "title": "Operation Params"
+        },
+        "target_results": {
+          "items": {
+            "$ref": "#/$defs/TargetDispositionResult"
+          },
+          "title": "Target Results",
+          "type": "array"
+        },
+        "operator_id": {
+          "title": "Operator Id",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "title": "Idempotency Key",
+          "type": "string"
+        },
+        "source_concurrency_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Concurrency Token"
+        },
+        "execution_owner": {
+          "$ref": "#/$defs/ExecutionOwner"
+        },
+        "parent_disposition_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Disposition Id"
+        },
+        "supersedes_disposition_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Supersedes Disposition Id"
+        }
+      },
+      "required": [
+        "disposition_id",
+        "action_id",
+        "closure_cycle",
+        "intent_kind",
+        "source_locator",
+        "operation_code",
+        "operation_params",
+        "operator_id",
+        "idempotency_key",
+        "execution_owner"
+      ],
+      "title": "DispositionCommand",
+      "type": "object"
+    },
+    "DispositionReceipt": {
+      "$defs": {
+        "ConfirmationEvidence": {
+          "enum": [
+            "adapter_acknowledged",
+            "status_queried",
+            "readback_verified",
+            "manual_confirmed"
+          ],
+          "title": "ConfirmationEvidence",
+          "type": "string"
+        },
+        "TargetWritebackResult": {
+          "additionalProperties": false,
+          "description": "Per-target writeback result (kept separate from outbound disposition result).",
+          "properties": {
+            "canonical_target": {
+              "title": "Canonical Target",
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/TargetWritebackStatus"
+            },
+            "provider_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Provider Code"
+            },
+            "message_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Message Code"
+            },
+            "artifact_ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Artifact Ref"
+            }
+          },
+          "required": [
+            "canonical_target",
+            "status"
+          ],
+          "title": "TargetWritebackResult",
+          "type": "object"
+        },
+        "TargetWritebackStatus": {
+          "enum": [
+            "pending",
+            "accepted",
+            "confirmed",
+            "failed",
+            "conflict",
+            "unknown"
+          ],
+          "title": "TargetWritebackStatus",
+          "type": "string"
+        },
+        "WritebackStatus": {
+          "description": "Only valid once a writeback command exists; null otherwise.",
+          "enum": [
+            "pending",
+            "sending",
+            "accepted",
+            "confirmed",
+            "partial",
+            "failed",
+            "conflict",
+            "unknown"
+          ],
+          "title": "WritebackStatus",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Append-only receipt keyed by ``(writeback_id, sequence)``; latest = max seq.",
+      "properties": {
+        "writeback_id": {
+          "title": "Writeback Id",
+          "type": "string"
+        },
+        "sequence": {
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "disposition_id": {
+          "title": "Disposition Id",
+          "type": "string"
+        },
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "source_record_id": {
+          "title": "Source Record Id",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/WritebackStatus"
+        },
+        "confirmation_evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfirmationEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "provider_record_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider Record Id"
+        },
+        "provider_job_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider Job Id"
+        },
+        "provider_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider Code"
+        },
+        "provider_message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider Message"
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed At"
+        },
+        "submitted_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Submitted At"
+        },
+        "confirmed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confirmed At"
+        },
+        "target_results": {
+          "items": {
+            "$ref": "#/$defs/TargetWritebackResult"
+          },
+          "title": "Target Results",
+          "type": "array"
+        },
+        "raw_result": {
+          "additionalProperties": true,
+          "title": "Raw Result",
+          "type": "object"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "simulated": {
+          "default": false,
+          "title": "Simulated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "writeback_id",
+        "sequence",
+        "disposition_id",
+        "action_id",
+        "source_record_id",
+        "status"
+      ],
+      "title": "DispositionReceipt",
+      "type": "object"
+    },
+    "EntityEffectCompletion": {
+      "additionalProperties": false,
+      "description": "Independent provider-side entity effect readback (ISSUE-311).\n\nProduced after Mock XDR applies and readbacks entity applied state. This is\nintentionally separate from ``DispositionReceipt``: entity receipts remain\n``ACCEPTED`` while the execution job may reach ``SUCCESS`` only after this\nevidence exists.",
+      "properties": {
+        "verified": {
+          "title": "Verified",
+          "type": "boolean"
+        },
+        "disposition_id": {
+          "title": "Disposition Id",
+          "type": "string"
+        },
+        "writeback_id": {
+          "title": "Writeback Id",
+          "type": "string"
+        },
+        "provider_writeback_id": {
+          "title": "Provider Writeback Id",
+          "type": "string"
+        },
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "entity_action_code": {
+          "title": "Entity Action Code",
+          "type": "string"
+        },
+        "canonical_target": {
+          "title": "Canonical Target",
+          "type": "string"
+        },
+        "target_type": {
+          "title": "Target Type",
+          "type": "string"
+        },
+        "target": {
+          "title": "Target",
+          "type": "string"
+        },
+        "applied_status": {
+          "title": "Applied Status",
+          "type": "string"
+        },
+        "provider_record_id": {
+          "title": "Provider Record Id",
+          "type": "string"
+        },
+        "observed_version": {
+          "title": "Observed Version",
+          "type": "integer"
+        },
+        "provider_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider Code"
+        },
+        "provider_message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider Message"
+        }
+      },
+      "required": [
+        "verified",
+        "disposition_id",
+        "writeback_id",
+        "provider_writeback_id",
+        "action_id",
+        "entity_action_code",
+        "canonical_target",
+        "target_type",
+        "target",
+        "applied_status",
+        "provider_record_id",
+        "observed_version"
+      ],
+      "title": "EntityEffectCompletion",
+      "type": "object"
+    },
+    "AuditEvent": {
+      "$defs": {
+        "AuthorizationUse": {
+          "additionalProperties": false,
+          "properties": {
+            "grant_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Grant Id",
+              "type": "string"
+            },
+            "privilege": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Privilege",
+              "type": "string"
+            },
+            "decision_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Decision Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "grant_id",
+            "privilege",
+            "decision_id"
+          ],
+          "title": "AuthorizationUse",
+          "type": "object"
+        },
+        "Binding": {
+          "additionalProperties": false,
+          "properties": {
+            "identity_version": {
+              "default": 1,
+              "maximum": 1,
+              "minimum": 1,
+              "title": "Identity Version",
+              "type": "integer"
+            },
+            "boot_id": {
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$",
+              "title": "Boot Id",
+              "type": "string"
+            },
+            "process_observer_id": {
+              "pattern": "^[0-9]{1,10}-[0-9]{1,20}$",
+              "title": "Process Observer Id",
+              "type": "string"
+            },
+            "ohos_user_id": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "title": "Ohos User Id",
+              "type": "integer"
+            },
+            "uid": {
+              "maximum": 2147483647,
+              "minimum": 200000,
+              "title": "Uid",
+              "type": "integer"
+            },
+            "pid": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Pid",
+              "type": "integer"
+            },
+            "process_start_ticks": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Start Ticks",
+              "type": "integer"
+            },
+            "process_exec_generation": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Exec Generation",
+              "type": "integer"
+            },
+            "expires_at": {
+              "format": "date-time",
+              "title": "Expires At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "boot_id",
+            "process_observer_id",
+            "ohos_user_id",
+            "uid",
+            "pid",
+            "process_start_ticks",
+            "process_exec_generation",
+            "expires_at"
+          ],
+          "title": "Binding",
+          "type": "object"
+        },
+        "ExceptionScope": {
+          "additionalProperties": false,
+          "properties": {
+            "approval_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Approval Id",
+              "type": "string"
+            },
+            "task_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Task Id",
+              "type": "string"
+            },
+            "action": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Action",
+              "type": "string"
+            },
+            "target": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Target",
+              "type": "string"
+            },
+            "valid_from": {
+              "format": "date-time",
+              "title": "Valid From",
+              "type": "string"
+            },
+            "valid_until": {
+              "format": "date-time",
+              "title": "Valid Until",
+              "type": "string"
+            }
+          },
+          "required": [
+            "approval_id",
+            "task_id",
+            "action",
+            "target",
+            "valid_from",
+            "valid_until"
+          ],
+          "title": "ExceptionScope",
+          "type": "object"
+        },
+        "Login": {
+          "additionalProperties": false,
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/Session"
+            },
+            "event_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Event Id",
+              "type": "string"
+            },
+            "revision": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "completed_at": {
+              "format": "date-time",
+              "title": "Completed At",
+              "type": "string"
+            },
+            "exception": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exception"
+            },
+            "task_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Task Id"
+            },
+            "exception_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExceptionScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "kind": {
+              "const": "login",
+              "title": "Kind",
+              "type": "string"
+            },
+            "outcome": {
+              "enum": [
+                "success",
+                "failure",
+                "partial",
+                "denied",
+                "unknown"
+              ],
+              "title": "Outcome",
+              "type": "string"
+            },
+            "anomalous": {
+              "title": "Anomalous",
+              "type": "boolean"
+            },
+            "coarse_location": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Coarse Location"
+            },
+            "baseline_samples": {
+              "anyOf": [
+                {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Baseline Samples"
+            },
+            "new_device": {
+              "default": false,
+              "title": "New Device",
+              "type": "boolean"
+            },
+            "binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Binding"
+                },
+                {
+                  "$ref": "#/$defs/SessionBindingV2"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Binding"
+            }
+          },
+          "required": [
+            "session",
+            "event_id",
+            "revision",
+            "completed_at",
+            "kind",
+            "outcome",
+            "anomalous"
+          ],
+          "title": "Login",
+          "type": "object"
+        },
+        "PrivilegeChange": {
+          "additionalProperties": false,
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/Session"
+            },
+            "event_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Event Id",
+              "type": "string"
+            },
+            "revision": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "completed_at": {
+              "format": "date-time",
+              "title": "Completed At",
+              "type": "string"
+            },
+            "exception": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exception"
+            },
+            "task_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Task Id"
+            },
+            "exception_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExceptionScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "kind": {
+              "const": "privilege",
+              "title": "Kind",
+              "type": "string"
+            },
+            "privilege": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Privilege",
+              "type": "string"
+            },
+            "privilege_direction": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "grant",
+                    "elevate",
+                    "reduce",
+                    "revoke",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Privilege Direction"
+            },
+            "privilege_level": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "read",
+                    "write",
+                    "admin",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Privilege Level"
+            },
+            "grant_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Grant Id"
+            },
+            "privilege_resource": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Privilege Resource"
+            },
+            "privilege_valid_from": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Privilege Valid From"
+            },
+            "privilege_valid_until": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Privilege Valid Until"
+            },
+            "outcome": {
+              "enum": [
+                "success",
+                "failure",
+                "partial",
+                "denied",
+                "unknown"
+              ],
+              "title": "Outcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session",
+            "event_id",
+            "revision",
+            "completed_at",
+            "kind",
+            "privilege",
+            "outcome"
+          ],
+          "title": "PrivilegeChange",
+          "type": "object"
+        },
+        "ProcessGeneration": {
+          "additionalProperties": false,
+          "properties": {
+            "boot_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Boot Id",
+              "type": "string"
+            },
+            "process_observer_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Process Observer Id",
+              "type": "string"
+            },
+            "pid": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Pid",
+              "type": "integer"
+            },
+            "process_start_ticks": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Start Ticks",
+              "type": "integer"
+            },
+            "process_exec_generation": {
+              "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
+              "title": "Process Exec Generation",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "process_observer_id",
+            "pid",
+            "process_start_ticks",
+            "process_exec_generation"
+          ],
+          "title": "ProcessGeneration",
+          "type": "object"
+        },
+        "Read": {
+          "additionalProperties": false,
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/Session"
+            },
+            "event_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Event Id",
+              "type": "string"
+            },
+            "revision": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "completed_at": {
+              "format": "date-time",
+              "title": "Completed At",
+              "type": "string"
+            },
+            "exception": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exception"
+            },
+            "task_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Task Id"
+            },
+            "exception_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExceptionScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "kind": {
+              "const": "read",
+              "title": "Kind",
+              "type": "string"
+            },
+            "outcome": {
+              "enum": [
+                "success",
+                "failure",
+                "partial",
+                "denied",
+                "unknown"
+              ],
+              "title": "Outcome",
+              "type": "string"
+            },
+            "resource_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Resource Id",
+              "type": "string"
+            },
+            "classification": {
+              "enum": [
+                "sensitive",
+                "restricted",
+                "ordinary",
+                "unknown"
+              ],
+              "title": "Classification",
+              "type": "string"
+            },
+            "authorization_use": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AuthorizationUse"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "returned_rows": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "title": "Returned Rows",
+              "type": "integer"
+            },
+            "bulk": {
+              "default": false,
+              "title": "Bulk",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "session",
+            "event_id",
+            "revision",
+            "completed_at",
+            "kind",
+            "outcome",
+            "resource_id",
+            "classification",
+            "returned_rows"
+          ],
+          "title": "Read",
+          "type": "object"
+        },
+        "ReceiverReceipt": {
+          "additionalProperties": false,
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/Session"
+            },
+            "transfer_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Transfer Id",
+              "type": "string"
+            },
+            "volume_kind": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "delta",
+                    "snapshot",
+                    "retry"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Volume Kind"
+            },
+            "part_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Part Id"
+            },
+            "destination": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Destination",
+              "type": "string"
+            },
+            "committed_bytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "title": "Committed Bytes",
+              "type": "integer"
+            },
+            "sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Sha256",
+              "type": "string"
+            },
+            "outcome": {
+              "enum": [
+                "success",
+                "failure",
+                "partial",
+                "denied",
+                "unknown"
+              ],
+              "title": "Outcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session",
+            "transfer_id",
+            "destination",
+            "committed_bytes",
+            "sha256",
+            "outcome"
+          ],
+          "title": "ReceiverReceipt",
+          "type": "object"
+        },
+        "Session": {
+          "additionalProperties": false,
+          "properties": {
+            "tenant_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Tenant Id",
+              "type": "string"
+            },
+            "device": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Device",
+              "type": "string"
+            },
+            "account": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Account",
+              "type": "string"
+            },
+            "session_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Session Id",
+              "type": "string"
+            },
+            "session_instance": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Session Instance"
+            }
+          },
+          "required": [
+            "tenant_id",
+            "device",
+            "account",
+            "session_id"
+          ],
+          "title": "Session",
+          "type": "object"
+        },
+        "SessionBindingV2": {
+          "additionalProperties": false,
+          "properties": {
+            "identity_version": {
+              "maximum": 2,
+              "minimum": 2,
+              "title": "Identity Version",
+              "type": "integer"
+            },
+            "namespace": {
+              "maxLength": 64,
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$",
+              "title": "Namespace",
+              "type": "string"
+            },
+            "local_user_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Local User Id",
+              "type": "string"
+            },
+            "process": {
+              "$ref": "#/$defs/ProcessGeneration"
+            },
+            "expires_at": {
+              "format": "date-time",
+              "title": "Expires At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "identity_version",
+            "namespace",
+            "local_user_id",
+            "process",
+            "expires_at"
+          ],
+          "title": "SessionBindingV2",
+          "type": "object"
+        },
+        "Upload": {
+          "additionalProperties": false,
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/Session"
+            },
+            "event_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Event Id",
+              "type": "string"
+            },
+            "revision": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "completed_at": {
+              "format": "date-time",
+              "title": "Completed At",
+              "type": "string"
+            },
+            "exception": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exception"
+            },
+            "task_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Task Id"
+            },
+            "exception_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExceptionScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "kind": {
+              "const": "upload",
+              "title": "Kind",
+              "type": "string"
+            },
+            "transfer_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Transfer Id",
+              "type": "string"
+            },
+            "volume_kind": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "delta",
+                    "snapshot",
+                    "retry"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Volume Kind"
+            },
+            "part_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Part Id"
+            },
+            "destination": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Destination",
+              "type": "string"
+            },
+            "destination_new": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Destination New"
+            },
+            "destination_trust": {
+              "enum": [
+                "new",
+                "trusted",
+                "untrusted",
+                "unknown"
+              ],
+              "title": "Destination Trust",
+              "type": "string"
+            },
+            "sent_bytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "title": "Sent Bytes",
+              "type": "integer"
+            },
+            "sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Sha256",
+              "type": "string"
+            },
+            "receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReceiverReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "session",
+            "event_id",
+            "revision",
+            "completed_at",
+            "kind",
+            "transfer_id",
+            "destination",
+            "destination_trust",
+            "sent_bytes",
+            "sha256"
+          ],
+          "title": "Upload",
+          "type": "object"
+        },
+        "Withdrawal": {
+          "additionalProperties": false,
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/Session"
+            },
+            "event_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_.@:-]+$",
+              "title": "Event Id",
+              "type": "string"
+            },
+            "revision": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "completed_at": {
+              "format": "date-time",
+              "title": "Completed At",
+              "type": "string"
+            },
+            "exception": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exception"
+            },
+            "task_id": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9_.@:-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Task Id"
+            },
+            "exception_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExceptionScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "kind": {
+              "const": "withdraw",
+              "title": "Kind",
+              "type": "string"
+            },
+            "previous_action": {
+              "enum": [
+                "login",
+                "anomalous_login",
+                "privilege_change",
+                "bulk_read",
+                "sensitive_access",
+                "egress"
+              ],
+              "title": "Previous Action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session",
+            "event_id",
+            "revision",
+            "completed_at",
+            "kind",
+            "previous_action"
+          ],
+          "title": "Withdrawal",
+          "type": "object"
+        }
+      },
+      "discriminator": {
+        "mapping": {
+          "login": "#/$defs/Login",
+          "privilege": "#/$defs/PrivilegeChange",
+          "read": "#/$defs/Read",
+          "upload": "#/$defs/Upload",
+          "withdraw": "#/$defs/Withdrawal"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Login"
+        },
+        {
+          "$ref": "#/$defs/PrivilegeChange"
+        },
+        {
+          "$ref": "#/$defs/Read"
+        },
+        {
+          "$ref": "#/$defs/Upload"
+        },
+        {
+          "$ref": "#/$defs/Withdrawal"
+        }
+      ]
+    }
+  }
+}

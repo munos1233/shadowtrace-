@@ -48,12 +48,25 @@ _OUTBOX_COLUMNS = (
 
 
 def upgrade() -> None:
+    # 旧版含设备证据的库必须先单独归档和转换。检查与移除同事务持锁，避免并发插入。
+    tables = ", ".join((*_TABLES, "disposition_outbox"))
+    op.execute(f"LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE")
+    occupied = [f"EXISTS (SELECT FROM {table})" for table in _TABLES]
+    fields = " OR ".join(f"{col} IS NOT NULL" for col in _OUTBOX_COLUMNS)
+    occupied.append(f"EXISTS (SELECT FROM disposition_outbox WHERE {fields})")
+    op.execute(f"""
+        DO $$ BEGIN
+          IF {" OR ".join(occupied)} THEN
+            RAISE EXCEPTION 'CORE_LEGACY_EVIDENCE: archive and convert legacy device data before migration';
+          END IF;
+        END $$;
+    """)
     for name in _INDEXES:
         op.execute(f"DROP INDEX IF EXISTS {name}")
     for column in _OUTBOX_COLUMNS:
         op.execute(f"ALTER TABLE disposition_outbox DROP COLUMN IF EXISTS {column}")
     for table in _TABLES:
-        op.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+        op.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def downgrade() -> None:

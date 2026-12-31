@@ -10,11 +10,8 @@ import { fileURLToPath } from "node:url";
 
 const DIST_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
 const FORBIDDEN = [
-  // apiClient inlines VITE_DEV_AUTH_TOKEN next to VITE_API_BASE_URL at build time.
-  /\/api\/v1"[;,][A-Za-z0-9_$]+="bootstrap-token"/,
-  /\/api\/v1"[;,][A-Za-z0-9_$]+="e2e-token"/,
-  "Bearer bootstrap-token",
-  "Bearer e2e-token",
+  "bootstrap-token",
+  "e2e-token",
 ];
 
 async function collectJsFiles(dir) {
@@ -49,13 +46,7 @@ const hits = [];
 for (const file of jsFiles) {
   const content = await readFile(file, "utf8");
   for (const needle of FORBIDDEN) {
-    if (typeof needle === "string") {
-      if (content.includes(needle)) {
-        hits.push({ file, needle });
-      }
-    } else if (needle.test(content)) {
-      hits.push({ file, needle: needle.source });
-    }
+    if (content.includes(needle)) hits.push({ file, needle });
   }
 }
 

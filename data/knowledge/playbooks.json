@@ -1,145 +1,425 @@
 {
-  "version": "1.0.0",
-  "description": "ShadowTrace SOAR playbook knowledge base — standard response procedures by probe category and severity",
+  "version": "2.0.0",
+  "description": "SOC Core 处置候选模板。每步由实际工具能力、目标身份与审批策略共同决定是否执行。",
   "playbooks": [
     {
-      "playbook_id": "pb-a1b2c3d4",
-      "playbook_name": "malicious_process Malicious Process Execution Containment",
-      "event_type": "malicious_process",
-      "min_severity": "high",
-      "description": "Block malicious ShadowTrace process execution via BMS running control rule and IOC hash blacklist update.",
+      "playbook_id": "pb-75293254",
+      "playbook_name": "异常账号登录核查",
+      "event_type": "account_anomaly",
+      "min_severity": "medium",
+      "description": "核对登录时间、设备、账号归属和授权变更，排除合法异地办公。",
       "steps": [
         {
           "step_order": 1,
-          "action_name": "Block Application Running via BMS Control Rule",
-          "tool_name": "ADD_APP_RUNNING_CONTROL_RULE",
-          "action_level": "l2",
-          "precondition": "Subject bundleName or appId is present",
-          "expected_outcome": "Application is disallowed from running and verified via readback",
+          "action_name": "限制已确认受影响的账号",
+          "tool_name": "disable_account",
+          "action_level": "l3",
+          "precondition": "账号身份唯一，风险与业务影响已复核且已获审批",
+          "expected_outcome": "通过账户系统读回禁用状态",
           "required_capabilities": [
             "entity_response"
           ]
         },
         {
           "step_order": 2,
-          "action_name": "Hot-Reload Probe IOC Blacklist",
-          "tool_name": "UPDATE_IOC_RULES",
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
           "action_level": "l1",
-          "precondition": "Malicious sha256 or path identified",
-          "expected_outcome": "Probe LocalIocEngine updated with new IOC rule version",
-          "required_capabilities": [
-            "entity_response"
-          ]
-        }
-      ]
-    },
-    {
-      "playbook_id": "pb-b2c3d4e5",
-      "playbook_name": "A2_FILE Sensitive File Tampering Watch Response",
-      "event_type": "A2_FILE",
-      "min_severity": "medium",
-      "description": "Expand inotify file integrity watch directories on tampered ShadowTrace paths.",
-      "steps": [
-        {
-          "step_order": 1,
-          "action_name": "Add Watched Directory to FileIntegrityCollector",
-          "tool_name": "UPDATE_WATCH_DIRS",
-          "action_level": "l2",
-          "precondition": "Target directory confirmed by analyst",
-          "expected_outcome": "FileIntegrityCollector watches directory and readbackVerified=true",
-          "required_capabilities": [
-            "entity_response"
-          ]
-        }
-      ]
-    },
-    {
-      "playbook_id": "pb-c3d4e5f6",
-      "playbook_name": "A3_NETWORK Suspicious Outbound Connection IOC Block",
-      "event_type": "A3_NETWORK",
-      "min_severity": "medium",
-      "description": "Update ShadowTrace probe IP/domain/port blacklists in LocalIocEngine.",
-      "steps": [
-        {
-          "step_order": 1,
-          "action_name": "Push Network IOC Blacklist Update",
-          "tool_name": "UPDATE_IOC_RULES",
-          "action_level": "l1",
-          "precondition": "Malicious remoteIp, domain, or remotePort identified",
-          "expected_outcome": "Probe LocalIocEngine blacklists updated and verified",
-          "required_capabilities": [
-            "entity_response"
-          ]
-        }
-      ]
-    },
-    {
-      "playbook_id": "pb-d4e5f6a7",
-      "playbook_name": "A4_MEM_INJECT Memory Injection & Ptrace Containment",
-      "event_type": "A4_MEM_INJECT",
-      "min_severity": "high",
-      "description": "Contain ptrace/memfd/dlopen memory injection by restricting app execution and updating IOC rules.",
-      "steps": [
-        {
-          "step_order": 1,
-          "action_name": "Restrict Injected Application Running",
-          "tool_name": "ADD_APP_RUNNING_CONTROL_RULE",
-          "action_level": "l2",
-          "precondition": "Injector bundleName is present",
-          "expected_outcome": "Injector bundle blocked via AppControlProxy and readbackVerified=true",
-          "required_capabilities": [
-            "entity_response"
-          ]
-        },
-        {
-          "step_order": 2,
-          "action_name": "Update IOC Hash and Path Blacklist",
-          "tool_name": "UPDATE_IOC_RULES",
-          "action_level": "l1",
-          "precondition": "Injected payload sha256 or path identified",
-          "expected_outcome": "Probe LocalIocEngine updated with injector indicators",
-          "required_capabilities": [
-            "entity_response"
-          ]
-        }
-      ]
-    },
-    {
-      "playbook_id": "pb-e5f6a7b8",
-      "playbook_name": "A8_HAP_PERM Camera & Microphone Permission Abuse Containment",
-      "event_type": "A8_HAP_PERM",
-      "min_severity": "medium",
-      "description": "Revoke abused user_grant permission, mute camera/microphone hardware, and disable permission globally.",
-      "steps": [
-        {
-          "step_order": 1,
-          "action_name": "Revoke Abused Application Permission",
-          "tool_name": "REVOKE_PERMISSION",
-          "action_level": "l2",
-          "precondition": "bundleName and permissionName are present",
-          "expected_outcome": "Permission revoked with readbackVerified=true; the process is left running",
-          "required_capabilities": [
-            "entity_response"
-          ]
-        },
-        {
-          "step_order": 2,
-          "action_name": "Mute Camera/Microphone Policy",
-          "tool_name": "SET_MUTE_POLICY",
-          "action_level": "l2",
-          "precondition": "Active camera or microphone stream detected",
-          "expected_outcome": "Hardware stream muted and readbackVerified=true",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
           "required_capabilities": [
             "entity_response"
           ]
         },
         {
           "step_order": 3,
-          "action_name": "Disable Sensitive Permission Policy",
-          "tool_name": "SET_DISABLE_POLICY",
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-94b0c7c6",
+      "playbook_name": "受影响主机遏制",
+      "event_type": "host_compromise",
+      "min_severity": "high",
+      "description": "核实主机代次、异常网络连接和可疑文件，按授权限制横向扩散。",
+      "steps": [
+        {
+          "step_order": 1,
+          "action_name": "隔离受影响主机",
+          "tool_name": "isolate_host",
+          "action_level": "l3",
+          "precondition": "设备身份确定，隔离能力可用，管理通道已验证且已获审批",
+          "expected_outcome": "通过受信管理通道读回隔离状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 2,
+          "action_name": "阻断已确认的异常地址",
+          "tool_name": "block_ip",
           "action_level": "l2",
-          "precondition": "High-risk permission abuse confirmed",
-          "expected_outcome": "Global permission disable policy enforced and readbackVerified=true",
+          "precondition": "已核实连接方向、准确地址、业务依赖和处置授权",
+          "expected_outcome": "读回阻断规则并复核相关流量变化",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 3,
+          "action_name": "隔离恶意文件",
+          "tool_name": "quarantine_file",
+          "action_level": "l3",
+          "precondition": "已核实目标主机、文件路径及对象身份，已获隔离授权",
+          "expected_outcome": "读回原始对象的隔离状态和可用恢复凭证",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 4,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 5,
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-8b94ec4f",
+      "playbook_name": "敏感数据外传处置",
+      "event_type": "data_exfiltration",
+      "min_severity": "high",
+      "description": "核对源账号、读取记录、实际上传结果和目的地址，排除已批准备份与导出。",
+      "steps": [
+        {
+          "step_order": 1,
+          "action_name": "限制已确认受影响的账号",
+          "tool_name": "disable_account",
+          "action_level": "l3",
+          "precondition": "账号身份唯一，风险与业务影响已复核且已获审批",
+          "expected_outcome": "通过账户系统读回禁用状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 2,
+          "action_name": "隔离受影响主机",
+          "tool_name": "isolate_host",
+          "action_level": "l3",
+          "precondition": "设备身份确定，隔离能力可用，管理通道已验证且已获审批",
+          "expected_outcome": "通过受信管理通道读回隔离状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 3,
+          "action_name": "阻断已确认的异常地址",
+          "tool_name": "block_ip",
+          "action_level": "l2",
+          "precondition": "已核实连接方向、准确地址、业务依赖和处置授权",
+          "expected_outcome": "读回阻断规则并复核相关流量变化",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 4,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 5,
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-84dcd80c",
+      "playbook_name": "内部违规访问处置",
+      "event_type": "insider_threat",
+      "min_severity": "high",
+      "description": "核对权限范围、账号与会话、访问审批和异常目标，保留取证记录。",
+      "steps": [
+        {
+          "step_order": 1,
+          "action_name": "限制已确认受影响的账号",
+          "tool_name": "disable_account",
+          "action_level": "l3",
+          "precondition": "账号身份唯一，风险与业务影响已复核且已获审批",
+          "expected_outcome": "通过账户系统读回禁用状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 2,
+          "action_name": "撤销已确认受影响的凭证",
+          "tool_name": "revoke_token",
+          "action_level": "l4",
+          "precondition": "账号与凭证归属可靠，撤销范围和业务影响已审批",
+          "expected_outcome": "由身份系统确认目标凭证失效",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 3,
+          "action_name": "阻断已确认的异常地址",
+          "tool_name": "block_ip",
+          "action_level": "l2",
+          "precondition": "已核实连接方向、准确地址、业务依赖和处置授权",
+          "expected_outcome": "读回阻断规则并复核相关流量变化",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 4,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 5,
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-ef9c820d",
+      "playbook_name": "恶意进程和关联文件处置",
+      "event_type": "malicious_process",
+      "min_severity": "high",
+      "description": "核验进程身份、文件来源与执行证据，阻断已确认的恶意对象。",
+      "steps": [
+        {
+          "step_order": 1,
+          "action_name": "阻断已确认的恶意进程",
+          "tool_name": "block_process",
+          "action_level": "l3",
+          "precondition": "已确认目标主机和进程身份，策略能力可用且已获审批",
+          "expected_outcome": "读回阻断策略及目标状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 2,
+          "action_name": "隔离受影响主机",
+          "tool_name": "isolate_host",
+          "action_level": "l3",
+          "precondition": "设备身份确定，隔离能力可用，管理通道已验证且已获审批",
+          "expected_outcome": "通过受信管理通道读回隔离状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 3,
+          "action_name": "隔离恶意文件",
+          "tool_name": "quarantine_file",
+          "action_level": "l3",
+          "precondition": "已核实目标主机、文件路径及对象身份，已获隔离授权",
+          "expected_outcome": "读回原始对象的隔离状态和可用恢复凭证",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 4,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 5,
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-96514ea9",
+      "playbook_name": "可疑域名外联处置",
+      "event_type": "suspicious_domain",
+      "min_severity": "medium",
+      "description": "核对域名解析、信誉与实际连接，排除共享服务和合法升级。",
+      "steps": [
+        {
+          "step_order": 1,
+          "action_name": "阻断已确认的异常域名",
+          "tool_name": "block_domain",
+          "action_level": "l2",
+          "precondition": "域名与异常流量关联可靠，已复核例外并获审批",
+          "expected_outcome": "读回域名阻断结果并复核后续访问",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 2,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-bf0980ec",
+      "playbook_name": "横向移动遏制",
+      "event_type": "lateral_movement",
+      "min_severity": "high",
+      "description": "核实源主机和目标主机的认证及连接证据，保留管理通道。",
+      "steps": [
+        {
+          "step_order": 1,
+          "action_name": "隔离受影响主机",
+          "tool_name": "isolate_host",
+          "action_level": "l3",
+          "precondition": "设备身份确定，隔离能力可用，管理通道已验证且已获审批",
+          "expected_outcome": "通过受信管理通道读回隔离状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 2,
+          "action_name": "阻断已确认的异常地址",
+          "tool_name": "block_ip",
+          "action_level": "l2",
+          "precondition": "已核实连接方向、准确地址、业务依赖和处置授权",
+          "expected_outcome": "读回阻断规则并复核相关流量变化",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 3,
+          "action_name": "限制已确认受影响的账号",
+          "tool_name": "disable_account",
+          "action_level": "l3",
+          "precondition": "账号身份唯一，风险与业务影响已复核且已获审批",
+          "expected_outcome": "通过账户系统读回禁用状态",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 4,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 5,
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        }
+      ]
+    },
+    {
+      "playbook_id": "pb-478b07b4",
+      "playbook_name": "未分类事件人工复核",
+      "event_type": "other",
+      "min_severity": "medium",
+      "description": "保留异常事实和证据缺口，由分析员确认事件类型与下一步。",
+      "steps": [
+        {
+          "step_order": 99,
+          "action_name": "建立跟踪工单",
+          "tool_name": "create_ticket",
+          "action_level": "l1",
+          "precondition": "已核对事件归属、风险等级和证据范围",
+          "expected_outcome": "记录处置进度、证据缺口和后续复核责任人",
+          "required_capabilities": [
+            "entity_response"
+          ]
+        },
+        {
+          "step_order": 100,
+          "action_name": "通知安全团队",
+          "tool_name": "notify_security_team",
+          "action_level": "l1",
+          "precondition": "已确认接收范围并完成敏感信息脱敏",
+          "expected_outcome": "保留通知回执并跟踪处置结论",
           "required_capabilities": [
             "entity_response"
           ]

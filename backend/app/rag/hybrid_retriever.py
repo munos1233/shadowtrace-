@@ -19,7 +19,9 @@ _FP_FETCH_K_FLOOR = 16
 _POST_FILTER_KBS = frozenset({"attack_kb", "history_case_kb"})
 
 
-def _keep_typed_hits(kb_name: str, hits: list[RetrievedChunk], event_type: object) -> list[RetrievedChunk]:
+def _keep_typed_hits(
+    kb_name: str, hits: list[RetrievedChunk], event_type: object
+) -> list[RetrievedChunk]:
     if kb_name not in _POST_FILTER_KBS or event_type is None:
         return hits
     return [

@@ -7,7 +7,6 @@ import contextlib
 import logging
 from typing import Any, NoReturn
 
-from celery import uuid as celery_uuid
 from celery.exceptions import SoftTimeLimitExceeded
 from kombu.exceptions import OperationalError
 
@@ -39,8 +38,12 @@ from app.core.errors import (
     InvestigationLeaseLostError,
 )
 from app.core.redis_client import RedisClient
-from app.models.enums import EventStatus
-from app.models.investigation_intent import IntentDeliveryAdmission
+from app.models.enums import EventStatus, InvestigationIntentStatus
+from app.models.investigation_intent import (
+    INTENT_KIND_AUTO_INVESTIGATE,
+    INTENT_KIND_HTTP_INVESTIGATE,
+    IntentDeliveryAdmission,
+)
 from app.tasks.investigation_task_contract import (
     build_analysis_only_dispatch_kwargs,
     build_investigation_dispatch_kwargs,
@@ -195,34 +198,82 @@ async def execute_investigation(
         }
 
 
-async def dispatch_investigation(
+async def _dispatch_existing_intent(
     event_id: str,
     *,
-    include_response_execution: bool = False,
-    generate_report: bool = True,
-    owner_id: str | None = None,
-    lease_acquired: bool = False,
+    intent_id: str | None,
+    revision: int | None,
+    mode: str,
+    include_response_execution: bool,
+    generate_report: bool,
+    owner_id: str | None,
+    lease_acquired: bool,
 ) -> str:
-    """Enqueue ``run_investigation`` and return the Celery task id.
+    """仅补发当前轮已冻结的消息，禁止按事件猜测意图或从调用方继承租约。"""
+    from sqlalchemy import select
 
-    When *owner_id* and *lease_acquired* are set the HTTP layer has already
-    acquired the lease; the worker will skip its own acquire (ISSUE-186).
-    """
-    task_id = str(celery_uuid())
+    from app.db import models as orm
+    from app.db.session import get_session_factory
+    from app.services.investigation_intent_service import (
+        _EVENT_INVESTIGATION_RESUMABLE,
+        deterministic_investigation_task_id,
+    )
+
+    if (
+        not isinstance(intent_id, str)
+        or not intent_id.strip()
+        or type(revision) is not int
+        or revision < 1
+        or owner_id is not None
+        or lease_acquired is not False
+    ):
+        raise ValueError("dispatch requires an existing intent revision without an inherited lease")
+    task_id = deterministic_investigation_task_id(intent_id, revision)
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(orm.InvestigationIntent, intent_id)
+        if (
+            row is None
+            or row.intent_kind not in (INTENT_KIND_AUTO_INVESTIGATE, INTENT_KIND_HTTP_INVESTIGATE)
+            or row.status != InvestigationIntentStatus.ENQUEUED.value
+            or row.task_mode == "background"
+            or row.broker_task_id != task_id
+            or row.revision != revision
+            or row.event_id != event_id
+            or row.orchestration_mode != mode
+            or row.include_response_execution is not include_response_execution
+            or row.generate_report is not generate_report
+        ):
+            raise ValueError("dispatch does not match the enqueued investigation intent")
+        status = await session.scalar(
+            select(orm.SecurityEvent.status).where(orm.SecurityEvent.event_id == event_id)
+        )
+        resume = revision > 1 and status in _EVENT_INVESTIGATION_RESUMABLE
+        if status != EventStatus.NEW.value and not resume:
+            raise ValueError("event is no longer eligible for investigation dispatch")
+
+    # 不跨网络持有数据库事务。消费端持锁复核同一轮，拒绝期间已失效的消息。
     await register_task_metadata(task_id, event_id)
     try:
-        kwargs = build_investigation_dispatch_kwargs(
-            include_response_execution=include_response_execution,
-            generate_report=generate_report,
-            owner_id=owner_id,
-            lease_acquired=lease_acquired,
-        )
-        run_investigation.apply_async(
-            args=[event_id],
-            kwargs=kwargs,
-            task_id=task_id,
-            queue=TASK_QUEUE,
-        )
+        if mode == "analysis_only":
+            await asyncio.to_thread(
+                publish_analysis_only_investigation_for_intent,
+                event_id=event_id,
+                task_id=task_id,
+                intent_id=intent_id,
+                generate_report=generate_report,
+                resume_from_checkpoint=resume,
+            )
+        else:
+            await asyncio.to_thread(
+                publish_investigation_for_intent,
+                event_id=event_id,
+                task_id=task_id,
+                intent_id=intent_id,
+                include_response_execution=include_response_execution,
+                generate_report=generate_report,
+                resume_from_checkpoint=resume,
+            )
     except (OperationalError, OSError, ConnectionError) as exc:
         await delete_task_metadata(task_id)
         raise DependencyUnavailableError(
@@ -231,6 +282,29 @@ async def dispatch_investigation(
             details={"dependency": "celery_broker", "event_id": event_id},
         ) from exc
     return task_id
+
+
+async def dispatch_investigation(
+    event_id: str,
+    *,
+    intent_id: str | None = None,
+    revision: int | None = None,
+    include_response_execution: bool = False,
+    generate_report: bool = True,
+    owner_id: str | None = None,
+    lease_acquired: bool = False,
+) -> str:
+    """补发账本中已获准的 graph 调查。"""
+    return await _dispatch_existing_intent(
+        event_id,
+        intent_id=intent_id,
+        revision=revision,
+        mode="graph",
+        include_response_execution=include_response_execution,
+        generate_report=generate_report,
+        owner_id=owner_id,
+        lease_acquired=lease_acquired,
+    )
 
 
 def publish_investigation_for_intent(
@@ -288,12 +362,65 @@ def publish_analysis_only_investigation_for_intent(
     )
 
 
-async def _admit_intent_delivery(intent_id: str, broker_task_id: str) -> IntentDeliveryAdmission:
+async def _admit_intent_delivery(
+    intent_id: str | None,
+    broker_task_id: str,
+    *,
+    event_id: str,
+    include_response_execution: bool,
+    generate_report: bool,
+    orchestration_mode: str,
+    allow_redelivery: bool,
+    resume_from_checkpoint: bool,
+    owner_id: str | None,
+    lease_acquired: bool,
+) -> IntentDeliveryAdmission:
+    """只执行账本已冻结的派发意图，消息不能自行声明已持有租约。"""
     from app.db.session import get_session_factory
     from app.services.investigation_intent_service import InvestigationIntentService
 
+    if not isinstance(intent_id, str) or not intent_id.strip():
+        return IntentDeliveryAdmission.MISSING
+    if (
+        not isinstance(event_id, str)
+        or not event_id.strip()
+        or not isinstance(broker_task_id, str)
+        or not broker_task_id.strip()
+        or not isinstance(include_response_execution, bool)
+        or not isinstance(generate_report, bool)
+        or not isinstance(resume_from_checkpoint, bool)
+        or owner_id is not None
+        or lease_acquired is not False
+    ):
+        return IntentDeliveryAdmission.STALE_SUPERSEDED
+
+    if allow_redelivery:
+        logger.info(
+            "investigation redelivery event=%s task=%s mode=%s",
+            event_id,
+            broker_task_id,
+            orchestration_mode,
+        )
     service = InvestigationIntentService(get_session_factory())
-    return await service.mark_started(intent_id, broker_task_id=broker_task_id)
+    return await service.mark_started(
+        intent_id,
+        broker_task_id=broker_task_id,
+        event_id=event_id,
+        include_response_execution=include_response_execution,
+        generate_report=generate_report,
+        orchestration_mode=orchestration_mode,
+        allow_redelivery=allow_redelivery,
+    )
+
+
+def _rejected_delivery(event_id: str, admission: IntentDeliveryAdmission) -> dict[str, str]:
+    logger.info("delivery rejected event=%.128r admission=%s", event_id, admission.value)
+    reason = {
+        IntentDeliveryAdmission.STALE_SUPERSEDED: "stale_broker_task",
+        IntentDeliveryAdmission.ALREADY_TERMINAL: "intent_already_terminal",
+        IntentDeliveryAdmission.MISSING: "intent_missing",
+    }[admission]
+    return _skipped_delivery_result(event_id, reason=reason)
 
 
 def _skipped_delivery_result(
@@ -398,6 +525,7 @@ async def execute_redelivery_resume(
     owner_id: str,
     event_status: EventStatus | None,
     lease_acquired: bool = False,
+    include_response_execution: bool = False,
     analysis_only: bool = False,
     generate_report: bool = True,
 ) -> dict[str, str]:
@@ -432,6 +560,8 @@ async def execute_redelivery_resume(
     if event_status not in REDELIVERY_RESUME_STATUSES:
         return await execute_investigation(
             event_id,
+            include_response_execution=include_response_execution,
+            generate_report=generate_report,
             owner_id=owner_id,
             lease_acquired=lease_acquired,
         )
@@ -464,6 +594,7 @@ async def _handle_redelivered_investigation(
     owner_id: str,
     request_headers: dict[str, object] | None,
     lease_acquired: bool,
+    include_response_execution: bool = False,
     analysis_only: bool = False,
     generate_report: bool = True,
 ) -> dict[str, str] | None:
@@ -526,6 +657,7 @@ async def _handle_redelivered_investigation(
         event_status=event_status,
         lease_acquired=lease_acquired
         or handoff.reason in {"lease_acquired", "lease_owned_by_delivery"},
+        include_response_execution=include_response_execution,
         analysis_only=analysis_only,
         generate_report=generate_report,
     )
@@ -574,12 +706,11 @@ async def resolve_task_state(task_id: str) -> tuple[str, str | None]:
     """Return Celery state and optional event_id for a dispatched task."""
     from celery.result import AsyncResult
 
-    result = AsyncResult(task_id, app=celery_app)
+    # 旧内部诊断兼容入口，仅供非授权判断的诊断。读结果后端不能占住事件循环。
+    def snapshot() -> str:
+        return normalize_public_task_state(AsyncResult(task_id, app=celery_app).state)
+
     event_id = await lookup_task_event_id(task_id)
-    if event_id is None and isinstance(result.info, dict):
-        event_id = result.info.get("event_id")
-    if event_id is None and result.args:
-        event_id = str(result.args[0])
     if event_id is None:
         from app.db.session import get_session_factory
         from app.services.investigation_intent_service import InvestigationIntentService
@@ -589,7 +720,7 @@ async def resolve_task_state(task_id: str) -> tuple[str, str | None]:
         )
         if intent is not None:
             event_id = intent.event_id
-    return normalize_public_task_state(result.state), event_id
+    return await asyncio.to_thread(snapshot), event_id
 
 
 async def _run_investigation_body(
@@ -609,6 +740,8 @@ async def _run_investigation_body(
         if redelivered:
             redelivery_result = await _handle_redelivered_investigation(
                 event_id,
+                include_response_execution=include_response_execution,
+                generate_report=generate_report,
                 task_id=task_id,
                 owner_id=owner_id,
                 request_headers=request_headers,
@@ -693,47 +826,35 @@ def run_investigation(
     owner_id: str | None = None,
     lease_acquired: bool = False,
 ) -> dict[str, str]:
-    """Execute SuperAgent investigation for *event_id* (idempotent when lease held).
-
-    When *owner_id* is set by the caller (HTTP-layer pre-lease, ISSUE-186) use it
-    directly; otherwise derive a stable owner from the Celery task id so redelivery
-    can reclaim the same lease.
-    """
-    resolved_owner = owner_id or celery_task_owner_id(str(self.request.id))
-    task_id = str(self.request.id)
+    """以冻结的 graph 意图执行调查，重投时沿用同一任务的租约身份。"""
+    task_id = self.request.id
     request_headers = getattr(self.request, "headers", None)
-    redelivered = bool(getattr(self.request, "delivery_info", {}).get("redelivered"))
-    if redelivered:
-        logger.info(
-            "run_investigation redelivery for event=%s task=%s owner=%s",
-            event_id,
-            self.request.id,
-            resolved_owner,
+    redelivered = (self.request.delivery_info or {}).get("redelivered") is True
+    retries = self.request.retries
+    admission = asyncio.run(
+        _admit_intent_delivery(
+            intent_id,
+            task_id,
+            event_id=event_id,
+            include_response_execution=include_response_execution,
+            generate_report=generate_report,
+            orchestration_mode="graph",
+            allow_redelivery=redelivered or (type(retries) is int and retries > 0),
+            resume_from_checkpoint=resume_from_checkpoint,
+            owner_id=owner_id,
+            lease_acquired=lease_acquired,
         )
-    if intent_id:
-        from app.models.investigation_intent import IntentDeliveryAdmission
-
-        admission = asyncio.run(_admit_intent_delivery(intent_id, str(self.request.id)))
-        if admission is not IntentDeliveryAdmission.ACCEPTED:
-            reason = {
-                IntentDeliveryAdmission.STALE_SUPERSEDED: "stale_broker_task",
-                IntentDeliveryAdmission.ALREADY_TERMINAL: "intent_already_terminal",
-                IntentDeliveryAdmission.MISSING: "intent_missing",
-            }[admission]
-            logger.info(
-                "run_investigation delivery rejected event=%s intent=%s admission=%s",
-                event_id,
-                intent_id,
-                admission.value,
-            )
-            return _skipped_delivery_result(event_id, reason=reason)
+    )
+    if admission is not IntentDeliveryAdmission.ACCEPTED:
+        return _rejected_delivery(event_id, admission)
+    resolved_owner = celery_task_owner_id(task_id)
     try:
         try:
             result = asyncio.run(
                 _run_investigation_body(
                     event_id,
-                    include_response_execution=bool(include_response_execution),
-                    generate_report=bool(generate_report),
+                    include_response_execution=include_response_execution,
+                    generate_report=generate_report,
                     owner_id=resolved_owner,
                     task_id=task_id,
                     redelivered=redelivered or resume_from_checkpoint,
@@ -997,38 +1118,23 @@ async def execute_analysis_only_investigation(
 async def dispatch_analysis_only_investigation(
     event_id: str,
     *,
+    intent_id: str | None = None,
+    revision: int | None = None,
     generate_report: bool = True,
     owner_id: str | None = None,
     lease_acquired: bool = False,
 ) -> str:
-    """Enqueue ``run_analysis_only_investigation`` and return the Celery task id.
-
-    Same contract as ``dispatch_investigation``: the HTTP layer acquires the
-    lease and passes *owner_id* + *lease_acquired=True* so the worker inherits
-    the existing lease (ISSUE-225).
-    """
-    task_id = str(celery_uuid())
-    await register_task_metadata(task_id, event_id)
-    try:
-        kwargs = build_analysis_only_dispatch_kwargs(
-            generate_report=generate_report,
-            owner_id=owner_id,
-            lease_acquired=lease_acquired,
-        )
-        run_analysis_only_investigation.apply_async(
-            args=[event_id],
-            kwargs=kwargs,
-            task_id=task_id,
-            queue=ANALYSIS_ONLY_TASK_QUEUE,
-        )
-    except (OperationalError, OSError, ConnectionError) as exc:
-        await delete_task_metadata(task_id)
-        raise DependencyUnavailableError(
-            message="celery broker unavailable",
-            error_code="task_unavailable",
-            details={"dependency": "celery_broker", "event_id": event_id},
-        ) from exc
-    return task_id
+    """补发账本中已获准的 analysis_only 调查。"""
+    return await _dispatch_existing_intent(
+        event_id,
+        intent_id=intent_id,
+        revision=revision,
+        mode="analysis_only",
+        include_response_execution=False,
+        generate_report=generate_report,
+        owner_id=owner_id,
+        lease_acquired=lease_acquired,
+    )
 
 
 @celery_app.task(  # type: ignore[untyped-decorator]
@@ -1049,39 +1155,34 @@ def run_analysis_only_investigation(
     owner_id: str | None = None,
     lease_acquired: bool = False,
 ) -> dict[str, str]:
-    """Execute AnalysisOnlyPipeline for *event_id* (ISSUE-225).
-
-    When *owner_id* is set the HTTP layer already holds the lease; the worker
-    skips its own acquire and only starts renewal.
-    """
-    resolved_owner = owner_id or celery_task_owner_id(str(self.request.id))
-    task_id = str(self.request.id)
+    """以冻结的 analysis_only 意图执行调查，重投时沿用同一任务的租约身份。"""
+    task_id = self.request.id
     request_headers = getattr(self.request, "headers", None)
-    redelivered = bool(getattr(self.request, "delivery_info", {}).get("redelivered"))
-    if redelivered:
-        logger.info(
-            "run_analysis_only redelivery for event=%s task=%s owner=%s",
-            event_id,
-            self.request.id,
-            resolved_owner,
+    redelivered = (self.request.delivery_info or {}).get("redelivered") is True
+    retries = self.request.retries
+    admission = asyncio.run(
+        _admit_intent_delivery(
+            intent_id,
+            task_id,
+            event_id=event_id,
+            include_response_execution=False,
+            generate_report=generate_report,
+            orchestration_mode="analysis_only",
+            allow_redelivery=redelivered or (type(retries) is int and retries > 0),
+            resume_from_checkpoint=resume_from_checkpoint,
+            owner_id=owner_id,
+            lease_acquired=lease_acquired,
         )
-    if intent_id:
-        from app.models.investigation_intent import IntentDeliveryAdmission
-
-        admission = asyncio.run(_admit_intent_delivery(intent_id, task_id))
-        if admission is not IntentDeliveryAdmission.ACCEPTED:
-            reason = {
-                IntentDeliveryAdmission.STALE_SUPERSEDED: "stale_broker_task",
-                IntentDeliveryAdmission.ALREADY_TERMINAL: "intent_already_terminal",
-                IntentDeliveryAdmission.MISSING: "intent_missing",
-            }[admission]
-            return _skipped_delivery_result(event_id, reason=reason)
+    )
+    if admission is not IntentDeliveryAdmission.ACCEPTED:
+        return _rejected_delivery(event_id, admission)
+    resolved_owner = celery_task_owner_id(task_id)
     try:
         try:
             result = asyncio.run(
                 _run_analysis_only_body(
                     event_id,
-                    generate_report=bool(generate_report),
+                    generate_report=generate_report,
                     owner_id=resolved_owner,
                     task_id=task_id,
                     redelivered=redelivered or resume_from_checkpoint,

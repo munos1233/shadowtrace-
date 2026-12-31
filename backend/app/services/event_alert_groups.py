@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -126,7 +127,7 @@ class GroupMemberPage(BaseModel):
     items: list[GroupMember]
 
 
-def _project_field(column, key, value):
+def _project_field(column: Any, key: str, value: Any) -> Any:
     if key not in {"agg_key", "title", "process_name", "pid", "uid", "bundle_name"}:
         return value
     parameter = or_(
@@ -171,7 +172,7 @@ def _occurrences() -> Any:
     return case((n.op("~")("^[1-9][0-9]{0,9}$"), cast(n, BigInteger)), else_=1)
 
 
-def _parameter_columns(field):
+def _parameter_columns(field: Callable[[str], Any]) -> tuple[Any, ...]:
     # 列表也执行白名单校验。历史记录里未脱敏的值、带值键和旧标题都不能展示。
     clean = field("source_event_name") == parameter_view.PARAMETER
     key = field("parameter_key")
@@ -204,7 +205,7 @@ def _parameter_columns(field):
     )
 
 
-def _parameter_bucket(field, seen):
+def _parameter_bucket(field: Callable[[str], Any], seen: Any) -> Any:
     at = field("parameter_batch_start_ms")
     # 允许一秒回调批次跨越看板桶边界。超时和异常时钟回退到事件时间。
     ms = case((at.op("~")("^[1-9][0-9]{12}$"), cast(at, BigInteger)))
@@ -215,7 +216,7 @@ def _parameter_bucket(field, seen):
     return cast(func.floor(case((valid, ms), else_=event_ms) / (1000 * BUCKET_SECONDS)), BigInteger)
 
 
-def _parameter_key(field, event_id):
+def _parameter_key(field: Callable[[str], Any], event_id: Any) -> Any:
     # 归并同批同类通知，开启、关闭、首次未知和独立规则分别展示。
     digest = field("agg_key")
     return case(
@@ -237,7 +238,7 @@ def _parameter_key(field, event_id):
     )
 
 
-def _command_pairs(conditions, seen):
+def _command_pairs(conditions: list[Any], seen: Any) -> Any:
     # 只访问有候选的部分索引。缺父、分叉、代次冲突、逆序和超时均保留独立事件。
     raw = literal_column(
         "security_event.raw_alert_snapshot#>>'{normalized,command_candidate}'", Text
@@ -246,7 +247,8 @@ def _command_pairs(conditions, seen):
     ref = Event.creation_source_ref
     dimensions = [ref[k].astext for k in ("source_tenant_id", "connector_id", "source_product")]
     role = func.split_part(raw, ":", 1)
-    window = dict(partition_by=[*dimensions, key], order_by=[seen, role.desc(), Event.event_id])
+    partition = [*dimensions, key]
+    ordering = [seen, role.desc(), Event.event_id]
     # 限定候选后才排序。要求五秒内唯一的一父一子，远处的同代事件不能改变本页分组。
     ranked = (
         select(
@@ -254,11 +256,13 @@ def _command_pairs(conditions, seen):
             seen.label("at"),
             role.label("role"),
             Event.event_id.label("first_id"),
-            func.lead(Event.event_id).over(**window).label("last_id"),
-            func.lead(role).over(**window).label("second_role"),
-            func.lag(seen).over(**window).label("before"),
-            func.lead(seen).over(**window).label("second"),
-            func.lead(seen, 2).over(**window).label("after"),
+            func.lead(Event.event_id)
+            .over(partition_by=partition, order_by=ordering)
+            .label("last_id"),
+            func.lead(role).over(partition_by=partition, order_by=ordering).label("second_role"),
+            func.lag(seen).over(partition_by=partition, order_by=ordering).label("before"),
+            func.lead(seen).over(partition_by=partition, order_by=ordering).label("second"),
+            func.lead(seen, 2).over(partition_by=partition, order_by=ordering).label("after"),
         )
         .select_from(Event)
         .join(SourceObject, SourceObject.source_record_id == Event.current_primary_source_record_id)
@@ -279,11 +283,17 @@ def _command_pairs(conditions, seen):
     )
     c = ranked.c
     span = timedelta(seconds=5)
-    return select(c.anchor, c.at, c.first_id, c.last_id).where(
-        c.role == "parent", c.second_role == "child", c.second <= c.at + span,
-        or_(c.before.is_(None), c.before < c.at - span),
-        or_(c.after.is_(None), c.after > c.second + span),
-    ).subquery()
+    return (
+        select(c.anchor, c.at, c.first_id, c.last_id)
+        .where(
+            c.role == "parent",
+            c.second_role == "child",
+            c.second <= c.at + span,
+            or_(c.before.is_(None), c.before < c.at - span),
+            or_(c.after.is_(None), c.after > c.second + span),
+        )
+        .subquery()
+    )
 
 
 def _filtered(
@@ -291,7 +301,11 @@ def _filtered(
 ) -> Any:
     seen = func.coalesce(Event.occurred_at, Event.created_at)
     conditions = []
-    _ = scope
+    if scope is not None:
+        tenant, connectors = scope
+        conditions.append(Event.creation_source_ref["source_tenant_id"].astext == tenant)
+        if connectors:
+            conditions.append(Event.creation_source_ref["connector_id"].astext.in_(connectors))
     for name in ("status", "severity", "event_type"):
         value = getattr(filters, name)
         if value is not None:
@@ -305,11 +319,16 @@ def _filtered(
     candidate = _field("command_candidate")
     pair_scope = list(conditions)
     if bucket_start is not None:
-        pair_scope.extend((seen >= bucket_start - timedelta(seconds=10),
-                           seen < bucket_start + timedelta(seconds=BUCKET_SECONDS + 10)))
+        pair_scope.extend(
+            (
+                seen >= bucket_start - timedelta(seconds=10),
+                seen < bucket_start + timedelta(seconds=BUCKET_SECONDS + 10),
+            )
+        )
     pairs = _command_pairs(pair_scope, seen)
     join = and_(
-        encoded, func.right(candidate, 64) == pairs.c.anchor,
+        encoded,
+        func.right(candidate, 64) == pairs.c.anchor,
         or_(Event.event_id == pairs.c.first_id, Event.event_id == pairs.c.last_id),
     )
     paired = pairs.c.anchor.is_not(None)
@@ -318,9 +337,13 @@ def _filtered(
     valid = and_(ransomware, batch.op("~")("^[0-9]{13}:[0-9a-f]{64}$"))
     # 有效窗口共同点距告警至多 20 秒。查询原有时间索引，再按批次精确核对。
     bucket = case(
-        (valid, cast(
-            func.floor(cast(func.left(batch, 13), BigInteger) / (1000 * BUCKET_SECONDS)), BigInteger
-        )),
+        (
+            valid,
+            cast(
+                func.floor(cast(func.left(batch, 13), BigInteger) / (1000 * BUCKET_SECONDS)),
+                BigInteger,
+            ),
+        ),
         (paired, cast(func.floor(extract("epoch", pairs.c.at) / BUCKET_SECONDS), BigInteger)),
         else_=_parameter_bucket(_field, seen),
     )
@@ -341,7 +364,10 @@ def _filtered(
             func.coalesce(ref["connector_id"].astext, "").label("device_id"),
             func.coalesce(ref["source_product"].astext, "").label("source_product"),
             Event.event_type,
-            func.coalesce(_field("source_event_name"), _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title)).label("event_name"),
+            func.coalesce(
+                _field("source_event_name"),
+                _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title),
+            ).label("event_name"),
             _field("chain_rule_id").label("chain_rule"),
             case((valid, "ransomware_activity"), else_=_field("ioc_rule_id")).label("ioc_rule"),
             bundle.label("bundle"),
@@ -349,23 +375,40 @@ def _filtered(
             pid.label("pid"),
             case((~paired, _field("uid"))).label("uid"),
             case(
-                (valid, batch), (ransomware, Event.event_id),
-                (paired, pairs.c.first_id), (encoded, Event.event_id),
-                else_=_parameter_key(_field, Event.event_id)
+                (valid, batch),
+                (ransomware, Event.event_id),
+                (paired, pairs.c.first_id),
+                (encoded, Event.event_id),
+                else_=_parameter_key(_field, Event.event_id),
             ).label("probe_key"),
             *_parameter_columns(_field),
             case((paired, func.split_part(candidate, ":", 1)), (encoded, "single")).label(
                 "command_role"
             ),
-            case((and_(paired, _field("command_generation").op("~")(
-                "^[1-9][0-9]{0,9}(/[1-9][0-9]{0,18}){2}$"
-            )), _field("command_generation"))).label("command_generation"),
-            case((encoded, Event.raw_alert_snapshot[
-                ("normalized", "command_line_signal", "explicit_option")
-            ].astext)).label("explicit_option"),
+            case(
+                (
+                    and_(
+                        paired,
+                        _field("command_generation").op("~")(
+                            "^[1-9][0-9]{0,9}(/[1-9][0-9]{0,18}){2}$"
+                        ),
+                    ),
+                    _field("command_generation"),
+                )
+            ).label("command_generation"),
+            case(
+                (
+                    encoded,
+                    Event.raw_alert_snapshot[
+                        ("normalized", "command_line_signal", "explicit_option")
+                    ].astext,
+                )
+            ).label("explicit_option"),
             bucket.label("bucket"),
             Event.event_id,
-            _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title).label("title"),
+            _project_field(Event.raw_alert_snapshot["normalized"], "title", Event.title).label(
+                "title"
+            ),
             Event.status,
             Event.severity,
             seen.label("seen_at"),
@@ -419,11 +462,15 @@ async def _page(db: AsyncSession, stmt: Any, filters: BoardFilters) -> tuple[lis
 
 
 def _source_field(key: str) -> Any:
-    return _project_field(SourceObject.normalized, key, func.nullif(SourceObject.normalized[key].astext, ""))
+    return _project_field(
+        SourceObject.normalized, key, func.nullif(SourceObject.normalized[key].astext, "")
+    )
 
 
 def _source_seen() -> Any:
-    return func.coalesce(SourceObject.source_updated_at, SourceObject.ingested_at, SourceObject.created_at)
+    return func.coalesce(
+        SourceObject.source_updated_at, SourceObject.ingested_at, SourceObject.created_at
+    )
 
 
 def _source_scope(scope: Scope) -> list[Any]:
@@ -436,7 +483,9 @@ def _source_scope(scope: Scope) -> list[Any]:
     return filters
 
 
-def _source_windows(filters, conditions, seen, occurrences):
+def _source_windows(
+    filters: BoardFilters, conditions: list[Any], seen: Any, occurrences: Any
+) -> tuple[Any, ...]:
     """看板只按已验证的原窗计数。默认查询不展开 JSON，时间切片才展开最多十二项。"""
     table = SourceObject.__table__
     # 只消费适配器验证后生成的窗口。通用接入源同名字段不改变原来的时间或权重。
@@ -495,14 +544,22 @@ def _source_windows(filters, conditions, seen, occurrences):
     )
 
 
-def _telemetry_rows(scope: Scope, filters: BoardFilters, bucket_start: datetime | None = None) -> Any:
+def _telemetry_rows(
+    scope: Scope, filters: BoardFilters, bucket_start: datetime | None = None
+) -> Any:
     """未提升的来源。状态筛选无法匹配遥测，因为它们没有案件状态。"""
     seen = _source_seen()
     name = func.coalesce(_source_field("source_event_name"), SourceObject.source_object_id)
     raw_type = func.coalesce(_source_field("event_type"), "other")
-    event_type = case((raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="other")
-    raw_severity = func.lower(func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low"))
-    severity = case((raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low")
+    event_type = case(
+        (raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="other"
+    )
+    raw_severity = func.lower(
+        func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low")
+    )
+    severity = case(
+        (raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low"
+    )
     bundle, process = _source_field("bundle_name"), _source_field("process_name")
     pid = case((and_(bundle.is_(None), process.is_(None)), _source_field("pid")))
     count = _source_field("window_agg_count")
@@ -526,32 +583,37 @@ def _telemetry_rows(scope: Scope, filters: BoardFilters, bucket_start: datetime 
         conditions.extend(
             (seen >= bucket_start, seen < bucket_start + timedelta(seconds=BUCKET_SECONDS + 2))
         )
-    return select(
-        SourceObject.source_tenant_id.label("tenant_id"),
-        SourceObject.connector_id.label("device_id"),
-        SourceObject.source_product.label("source_product"),
-        event_type.label("event_type"),
-        name.label("event_name"),
-        _source_field("chain_rule_id").label("chain_rule"),
-        _source_field("ioc_rule_id").label("ioc_rule"),
-        bundle.label("bundle"),
-        process.label("process"),
-        pid.label("pid"),
-        _source_field("uid").label("uid"),
-        _parameter_key(_source_field, SourceObject.source_object_id).label("probe_key"),
-        _parameter_bucket(_source_field, seen).label("bucket"),
-        *_parameter_columns(_source_field),
-        null().label("command_role"),
-        null().label("command_generation"),
-        null().label("explicit_option"),
-        SourceObject.source_object_id.label("event_id"),
-        func.coalesce(_source_field("title"), name).label("title"),
-        null().label("status"),
-        severity.label("severity"),
-        first.label("seen_at"),
-        last.label("last_at"),
-        occurrences.label("occurrence_count"),
-    ).select_from(table).where(*conditions).subquery()
+    return (
+        select(
+            SourceObject.source_tenant_id.label("tenant_id"),
+            SourceObject.connector_id.label("device_id"),
+            SourceObject.source_product.label("source_product"),
+            event_type.label("event_type"),
+            name.label("event_name"),
+            _source_field("chain_rule_id").label("chain_rule"),
+            _source_field("ioc_rule_id").label("ioc_rule"),
+            bundle.label("bundle"),
+            process.label("process"),
+            pid.label("pid"),
+            _source_field("uid").label("uid"),
+            _parameter_key(_source_field, SourceObject.source_object_id).label("probe_key"),
+            _parameter_bucket(_source_field, seen).label("bucket"),
+            *_parameter_columns(_source_field),
+            null().label("command_role"),
+            null().label("command_generation"),
+            null().label("explicit_option"),
+            SourceObject.source_object_id.label("event_id"),
+            func.coalesce(_source_field("title"), name).label("title"),
+            null().label("status"),
+            severity.label("severity"),
+            first.label("seen_at"),
+            last.label("last_at"),
+            occurrences.label("occurrence_count"),
+        )
+        .select_from(table)
+        .where(*conditions)
+        .subquery()
+    )
 
 
 async def list_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) -> AlertGroupPage:
@@ -567,7 +629,9 @@ async def list_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) -> 
             func.count().label("event_count"),
             func.sum(c.occurrence_count).label("occurrence_count"),
             func.min(c.seen_at).label("first_seen"),
-            func.max(c.last_at if filters.category == "telemetry" else c.seen_at).label("last_seen"),
+            func.max(c.last_at if filters.category == "telemetry" else c.seen_at).label(
+                "last_seen"
+            ),
             func.max(rank).label("severity_rank"),
         )
         .group_by(*_keys(c))
@@ -636,8 +700,12 @@ async def list_members(
             c.occurrence_count,
         )
         .where(_digest(c) == digest)
-        .order_by(c.parameter_sequence.asc().nulls_last(), (c.command_role == "parent").desc(),
-                  c.seen_at.desc(), c.event_id)
+        .order_by(
+            c.parameter_sequence.asc().nulls_last(),
+            (c.command_role == "parent").desc(),
+            c.seen_at.desc(),
+            c.event_id,
+        )
     )
     rows, total = await _page(db, stmt, filters)
     return GroupMemberPage(
@@ -653,9 +721,15 @@ async def list_raw_sources(db: AsyncSession, scope: Scope, filters: BoardFilters
     seen = _source_seen()
     name = func.coalesce(_source_field("source_event_name"), SourceObject.source_object_id)
     raw_type = func.coalesce(_source_field("event_type"), "other")
-    event_type = case((raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="other")
-    raw_severity = func.lower(func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low"))
-    severity = case((raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low")
+    event_type = case(
+        (raw_type.in_(tuple(item.value for item in EventType)), raw_type), else_="other"
+    )
+    raw_severity = func.lower(
+        func.coalesce(_source_field("probe_severity"), _source_field("severity"), "low")
+    )
+    severity = case(
+        (raw_severity.in_(tuple(item.value for item in Severity)), raw_severity), else_="low"
+    )
     count = _source_field("window_agg_count")
     occurrences = case((count.op("~")("^[1-9][0-9]{0,9}$"), cast(count, BigInteger)), else_=1)
     linked_event = (

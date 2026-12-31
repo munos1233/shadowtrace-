@@ -10,15 +10,18 @@
 const APPROVER_ROLE = "approver";
 
 /** Mirrors ``DEV_AUTH_TOKENS`` entries in infra/docker-compose.yml and .env.example. */
-const KNOWN_DEV_TOKEN_ROLES: Record<string, readonly string[]> = {
-  "e2e-token": ["analyst", APPROVER_ROLE],
-  "bootstrap-token": [
-    "analyst",
-    "admin",
-    APPROVER_ROLE,
-    "disposition_operator",
-  ],
-};
+const KNOWN_DEV_TOKEN_ROLES: Record<string, readonly string[]> =
+  import.meta.env.DEV || import.meta.env.MODE === "demo"
+    ? {
+      "e2e-token": ["analyst", APPROVER_ROLE],
+      "bootstrap-token": [
+        "analyst",
+        "admin",
+        APPROVER_ROLE,
+        "disposition_operator",
+      ],
+    }
+    : {};
 
 function parseRoleCsv(raw: string): string[] {
   return raw

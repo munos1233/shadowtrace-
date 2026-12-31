@@ -1,5 +1,6 @@
 [project]
 name = "shadowtrace-backend"
+license = "MIT"
 version = "0.1.0"
 description = "ShadowTrace FastAPI backend"
 requires-python = ">=3.11"

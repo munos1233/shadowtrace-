@@ -1,606 +1,373 @@
-"""Manual model reading of a P1-4 strong case. No intents, dispositions, or event changes."""
+"""跨域案件的人工只读研判。隔离模型调用、案件发布与处置三条路径。"""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
-import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import defer
 
-from app.core.auth import ROLE_ANALYST, Principal
-from app.core.llm.base import LLMMessage
+from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal
+from app.core.config import Settings
+from app.core.sanitization import redact_sensitive_text
 from app.db import models as orm
-from app.services.incident_publication import current_evidence
+from app.services import incident_assessment as assessment
+from app.services import incident_work as work
+from app.services.analysis_admission import WEAK_REASONS, model_issue, price_binding
+from app.services.incident_review_evidence import (
+    Admission,
+    admit_incident,
+    evidence_issue,
+    project_incident,
+)
 
-_CANDIDATE_OBSERVATIONS = frozenset({"candidate", "fd_candidate", "audit_open_candidate"})
+Case = orm.CrossDomainIncident
+Record = orm.IncidentModelReview
+Factory = async_sessionmaker[AsyncSession]
+LEASE_SECONDS = 140
 
 
 def digest(value: Any) -> str:
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def normalize_file_path(path: str) -> str:
-    return (path or "").strip()
-
-
-class Assessment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    conclusion: str
-    explanation: str
-    alternative: str
-    next_check: str
-    references: list[int] = Field(default_factory=list)
-
-_WRITE_ACTIONS = {"create", "modify", "close_write"}
-_STEP_GAP = timedelta(seconds=60)
-_PID_MAX = 2**31 - 1
-_TICK_MAX = 2**63 - 1
-_HEX = set("0123456789abcdef")
-_STRENGTH = {"generation": "trusted_generation", "process": "same_process"}
-_FORBIDDEN_KEYS = frozenset({
-    "device_id", "device", "file_path", "object_path", "path", "exe_path", "boot_id",
-    "remote", "remote_ip", "dst_ip", "cmdline", "command", "user", "username",
-    "raw", "payload", "raw_payload", "source_id", "source_object_id", "pid",
-    "entity_refs", "entities",
-})
-_WEAK_REASONS = frozenset({
-    "weak_attribution",
-    "exec_attempt_only",
-    "identity_conflict",
-    "insufficient_evidence",
-    "evidence_unavailable",
-    "encoded_argument_only",
-    "package_lifecycle_only",
-    "aggregate_without_attribution",
-    "ioc_without_verified_identity",
-    "rule_without_verified_identity",
-})
-_PROMPT = (
-    "你是防御性案件证据复核员。只根据所给步骤序号、动作类别、相对时间、主体强度和缺失步骤作答。"
-    "父子关系和时间接近不是因果。重复信号不是独立证据。缺失不能当成未发生。"
-    "network 为 connect_confirmed 时，只表示已证实的非回环连接，不能写成数据外传。"
-    "network 为 connect_unverified 时，表示外联未证实，不能写成数据外传。"
-    "不得建议自动处置，不得编造路径、地址、身份、命令或原文。"
-    "仅输出 JSON：conclusion 为 insufficient、suspicious 或 likely_benign；"
-    "explanation、alternative、next_check 为中文说明；"
-    "references 为引用的步骤序号整数数组。"
-)
+    encoded = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class IncidentReviewConflict(Exception):
-    """Evidence or permission changed before the result could be stored."""
-
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str = "changed") -> None:
         self.reason = reason
         super().__init__(reason)
 
 
 @dataclass(frozen=True)
 class ReviewSubject:
-    """A record offered to the model gate. Only a strong incident can pass."""
-
     kind: str
-    incident: orm.CrossDomainIncident | None = None
+    incident: Case | None = None
     event_name: str | None = None
     evidence_reason: str | None = None
     subject_observation: str | None = None
     timing: str | None = None
 
 
-@dataclass(frozen=True)
-class Admission:
-    eligible: bool
-    reason: str | None
-    network: str | None = None
-
-
 def admit(subject: ReviewSubject) -> Admission:
-    """Decide whether a record may be sent to the model. Failure never calls it."""
     if (
         subject.event_name in {"PROC_FORK", "PROC_EXIT", "COLLECTOR_GAP"}
         or subject.kind == "telemetry"
     ):
         return Admission(False, "telemetry_only")
-    if subject.kind == "pending":
-        return Admission(False, "pending_correlation")
-    if subject.kind == "candidate":
-        return Admission(False, "shadow_candidate")
-    if subject.kind == "baseline":
-        return Admission(False, "shared_context")
     if subject.kind == "security_event":
         weak = (
-            subject.subject_observation in _CANDIDATE_OBSERVATIONS
+            subject.subject_observation in {"candidate", "fd_candidate", "audit_open_candidate"}
             or subject.timing == "live_lookup"
-            or subject.evidence_reason in _WEAK_REASONS
+            or subject.evidence_reason in WEAK_REASONS
             or subject.evidence_reason is None
         )
         return Admission(False, "weak_attribution" if weak else "single_event")
-    if subject.kind != "incident" or subject.incident is None:
-        return Admission(False, "not_strong_case")
-    return admit_incident(subject.incident)
+    if subject.kind == "incident" and subject.incident is not None:
+        return admit_incident(subject.incident)
+    return Admission(
+        False,
+        {
+            "pending": "pending_correlation",
+            "candidate": "shadow_candidate",
+            "baseline": "shared_context",
+        }.get(subject.kind, "not_strong_case"),
+    )
 
 
-def admit_incident(incident: orm.CrossDomainIncident) -> Admission:
-    if not isinstance(incident, orm.CrossDomainIncident):
-        return Admission(False, "not_strong_case")
-    steps = list(incident.timeline or [])
-    if not steps:
-        return Admission(False, "not_strong_case")
-    return Admission(False, "not_strong_case")
-    steps = list(incident.timeline or [])
-    if any(step.get("subject_code") == "candidate" for step in steps):
-        return Admission(False, "pending_correlation")
-    if incident.evidence_strength == "cooccurrence":
-        return Admission(False, "order_unconfirmed")
-    writes = [step for step in steps if step.get("relation_code") == "process_write"]
-    execs = [step for step in steps if step.get("relation_code") == "execution"]
-    connects = [step for step in steps if step.get("relation_code") == "connection"]
-    missing = [step for step in steps if step.get("relation_code") == "missing_connection"]
-    known = {"process_write", "execution", "connection", "missing_connection"}
-    path = (
-        incident.file_path if normalize_file_path(incident.file_path) == incident.file_path else ""
-    )
-    strong = (
-        bool(path)
-        and _boot(incident.boot_id)
-        and _bounded(incident.pid, _PID_MAX)
-        and _bounded(incident.start_ticks, _TICK_MAX)
-        and _bounded(incident.exec_gen, _TICK_MAX)
-        and len(writes) == 1
-        and len(execs) == 1
-        and all(step.get("relation_code") in known for step in steps)
-        and len(incident.missing_steps or []) == len(missing)
-    )
-    write_ok = strong and _step_ok(writes[0], path, "file_write") and _within(writes[0], execs[0])
-    exec_ok = (
-        strong
-        and _step_ok(execs[0], path, "execute")
-        and execs[0].get("subject_code") == "generation"
-        and execs[0].get("execution_status") == "observed"
-        and execs[0].get("identity_status") in ("generation", "independent")
-        and execs[0].get("object_status") in ("path_only", "same_version")
-        and execs[0].get("order_status") == "ordered"
-    )
+def case_version(incident: Case) -> str:
+    return str(incident.publication_version)
+
+
+def valid_reason(reason: str) -> str:
+    reason = reason.strip()
     if (
-        write_ok
-        and exec_ok
-        and len(connects) == 1
-        and not missing
-        and incident.evidence_strength == "connect_confirmed"
+        len(reason) > 500
+        or sum(c.isalnum() for c in reason) < 4
+        or "\x00" in reason
+        or redact_sensitive_text(reason) != reason
     ):
-        connect_ok = _step_ok(connects[0], path, "connect") and _within(execs[0], connects[0])
-        if connect_ok and connects[0].get("subject_code") == "generation":
-            return Admission(True, None, "connect_confirmed")
-    missing_ok = (
-        len(missing) == 1
-        and not connects
-        and missing[0].get("source_id") is None
-    )
-    if write_ok and exec_ok and missing_ok and incident.evidence_strength == "connect_unverified":
-        return Admission(True, None, "connect_unverified")
-    if incident.evidence_strength == "connect_unverified" or missing:
-        return Admission(False, "connect_unverified")
-    return Admission(False, "not_strong_case")
+        raise ValueError("请填写 4 至 500 个字符的审阅理由，勿提交凭据")
+    return reason
 
 
-def project_incident(incident: orm.CrossDomainIncident) -> dict[str, Any]:
-    """Closed projection. Paths, devices, addresses and raw payloads stay out."""
-    decision = admit_incident(incident)
-    if not decision.eligible or decision.network is None:
-        raise ValueError("only a strong case can be projected")
-    origin = _origin(incident.timeline)
-    steps = []
-    for index, step in enumerate(incident.timeline, start=1):
-        category = _category(step)
-        observed = step.get("observed_at")
-        projected = {
-            "index": index,
-            "category": category,
-            "seconds": None
-            if not observed or origin is None
-            else round((_moment(observed) - origin).total_seconds(), 3),
-            "subject_strength": _STRENGTH.get(step.get("subject_code")),
-            "missing": category == "missing",
-        }
-        if category in {"connect", "missing"}:
-            projected["network"] = decision.network
-        steps.append(projected)
-    projection = {
-        "steps": steps,
-        "network": decision.network,
-        "missing_steps": list(incident.missing_steps or []),
-        "gaps": ["connect_unverified"] if decision.network == "connect_unverified" else [],
-        "human_judgement_counts": {"supports": 0, "contradicts": 0, "inconclusive": 0},
-    }
-    _reject_sensitive(projection)
-    return projection
-
-
-def case_version(incident: orm.CrossDomainIncident) -> str:
-    body = {
-        "identity": incident.identity_key,
-        "strength": incident.evidence_strength,
-        "missing": list(incident.missing_steps or []),
-        "steps": [
-            {
-                "source_id": step.get("source_id"),
-                **({
-                    k: step.get(k) for k in (
-                        "relation_code", "subject_code", "execution_status", "identity_status",
-                        "object_status", "order_status",
-                    )
-                } if "relation_code" in step else {"relation": step.get("relation")}),
-                "action": step.get("action"),
-                "strength": step.get("subject_code", step.get("subject_strength")),
-                "at": step.get("observed_at"),
-            }
-            for step in incident.timeline or []
-        ],
-    }
-    # 首次升级保留原研判摘要。撤回再成立即使步骤完全相同也必须重新确认。
-    if (incident.publication_version or 1) > 1:
-        body["publication_version"] = incident.publication_version
-    return digest(body)
-
-
-def can_confirm(principal: Principal, incident: orm.CrossDomainIncident) -> bool:
-    return False
-    if not principal.has_any_role([ROLE_ANALYST]):
-        return False
-    return principal.tenant_id == incident.source_tenant_id
-
-
-def _review_view(row: Any) -> dict[str, Any]:
+def _model(settings: Settings) -> dict[str, Any]:
     return {
-        "model_name": row.model_name,
-        "conclusion": row.conclusion,
-        "references": list(row.step_references or []),
-        "evidence_fingerprint": row.evidence_fingerprint,
-        "case_version": row.case_version,
+        "provider": settings.llm_mode.strip().lower(),
+        "endpoint": digest(settings.llm_api_base_url.strip()),
+        "environment": settings.app_env.strip().lower(),
+        "primary": settings.llm_primary_model,
+        "fallback": settings.llm_fallback_models,
+        "prompt": assessment.PROMPT_KEY,
+        "prices": price_binding(settings),
     }
 
 
-async def open_model_request(
-    factory: async_sessionmaker[AsyncSession],
-    subject: ReviewSubject,
-    principal: Principal,
-    client: Any,
-    *,
-    fingerprint: str | None = None,
-) -> dict[str, Any]:
-    """Call the model only after admission and an explicit fingerprint match."""
-    decision = admit(subject)
-    if not decision.eligible or subject.incident is None:
-        return {
-            "eligible": False,
-            "reason": decision.reason,
-            "can_confirm": False,
-            "called": False,
-            "review": None,
-        }
-    return await review_incident(
-        factory,
-        subject.incident.incident_id,
-        principal,
-        client,
-        fingerprint=fingerprint,
-    )
+def _review_view(row: Record) -> dict[str, Any]:
+    if row.state != "completed" or not row.result or row.finished_at is None:
+        raise IncidentReviewConflict()
+    return {
+        **row.result,
+        "actor": row.actor,
+        "reason": row.reason,
+        "created_at": row.finished_at.isoformat(),
+        "simulated": row.simulated,
+        "evidence_fingerprint": row.evidence_fingerprint,
+        "case_version": str(row.publication_version),
+    }
 
 
-async def review_incident(
-    factory: async_sessionmaker[AsyncSession],
+@dataclass
+class _Snapshot:
+    view: dict[str, Any]
+    now: datetime
+    revision: int
+    evidence: dict[str, Any]
+    key: str = ""
+    active: Record | None = None
+
+
+async def _snapshot(
+    db: AsyncSession,
     incident_id: str,
     principal: Principal,
-    client: Any,
+    settings: Settings,
     *,
-    fingerprint: str | None = None,
-    expected_version: str | None = None,
-) -> dict[str, Any]:
-    incident = await _load(factory, incident_id)
-    if incident is None:
-        return {
-            "eligible": False,
-            "reason": "not_strong_case",
-            "can_confirm": False,
-            "called": False,
-            "review": None,
-        }
-    decision = admit_incident(incident)
-    allowed = can_confirm(principal, incident)
-    if not decision.eligible:
-        return {
-            "eligible": False,
-            "reason": decision.reason,
-            "can_confirm": False,
-            "called": False,
-            "network": None,
-            "fingerprint": None,
-            "review": None,
-        }
-    projection = project_incident(incident)
-    current = digest(projection)
-    version = case_version(incident)
-    if expected_version is not None and expected_version != version:
-        raise IncidentReviewConflict("stale")
-    if fingerprint is not None and fingerprint != current:
-        raise IncidentReviewConflict("stale")
-    existing = await _existing(factory, incident_id, current, version)
-    if existing is not None:
-        return {
-            "eligible": True,
-            "reason": None,
-            "can_confirm": allowed,
-            "called": False,
-            "reused": True,
-            "network": decision.network,
-            "fingerprint": current,
-            "review": _review_view(existing),
-        }
-    if fingerprint is not None and fingerprint != current:
-        raise IncidentReviewConflict("stale")
-    if not allowed:
-        return {
-            "eligible": True,
-            "reason": None,
-            "can_confirm": False,
-            "called": False,
-            "network": decision.network,
-            "fingerprint": current,
-            "review": None,
-        }
-    if fingerprint is None:
-        raise IncidentReviewConflict("confirmation_required")
-    result = await _assess(incident.incident_id, projection, client)
-    fresh = await _load(factory, incident_id)
+    lock: bool = False,
+) -> _Snapshot:
+    tenant = principal.tenant_id
     if (
-        fresh is None
-        or not can_confirm(principal, fresh)
-        or admit_incident(fresh).network != decision.network
-        or digest(project_incident(fresh)) != current
-        or case_version(fresh) != version
+        not tenant
+        or not principal.subject.strip()
+        or not principal.has_any_role([ROLE_ANALYST, ROLE_APPROVER])
     ):
-        raise IncidentReviewConflict("changed")
-    saved = await _save(factory, fresh, result, current, version, principal)
-    return {
-        "eligible": True,
-        "reason": None,
-        "can_confirm": True,
-        "called": True,
+        raise IncidentReviewConflict("not_found")
+    grant = work.grants(principal)
+    query = (
+        select(Case)
+        .options(defer(Case.weak_context))
+        .where(
+            Case.incident_id == incident_id,
+            Case.source_tenant_id == tenant,
+            work.permission(Case, tenant, grant),
+        )
+    )
+    if lock:
+        query = query.with_for_update()
+    row = await db.scalar(query)
+    if row is None:
+        raise IncidentReviewConflict("not_found")
+    # 领取、上报、解决与重开使用同一行锁和当前发布版。队列的人工提级不影响准入。
+    latest = await db.scalar(
+        select(work.Log)
+        .where(
+            work.Log.incident_id == incident_id,
+            work.Log.source_tenant_id == tenant,
+            work.Log.publication_version <= row.publication_version,
+        )
+        .order_by(work.Log.publication_version.desc(), work.Log.revision.desc())
+        .limit(1)
+    )
+    current = latest if latest and latest.publication_version == row.publication_version else None
+    owner = current.owner if current else row.work_owner
+    resolved = bool(current and current.state == "resolved")
+    assigned = bool(owner and owner != principal.subject)
+    if latest and latest.state == "escalated":
+        target = latest.details.get("assignee")
+        assigned = bool(
+            (target and target != principal.subject)
+            or principal.subject == latest.details.get("from_owner", latest.actor)
+        )
+    now = (await db.execute(select(func.clock_timestamp()))).scalar_one()
+    simulated = settings.llm_mode.strip().lower() == "mock"
+    issue = await evidence_issue(db, row)
+    view: dict[str, Any] = {
+        "eligible": False,
+        "can_confirm": False,
+        "reason": issue,
+        "called": False,
         "reused": False,
-        "network": decision.network,
-        "fingerprint": current,
-        "review": saved,
+        "in_progress": False,
+        "case_version": case_version(row),
+        "publication_version": row.publication_version,
+        "simulated": simulated,
+        "fingerprint": None,
+        "projection": None,
+        "review": None,
     }
+    snapshot = _Snapshot(view, now, current.revision if current else 0, {})
+    if issue:
+        return snapshot
+    projection = project_incident(row)
+    # 证据序号只指向参与计分的有序步骤。摘要额外绑定不可发送给模型的来源和版本。
+    basis = {
+        "observation_ids": row.baseline_state["scored_observation_ids"],
+        "source_revisions": row.baseline_state["scored_source_revisions"],
+        "rules": row.baseline_state["scored_rules"],
+        "policy": row.baseline_state.get("policy_version"),
+        "projection": projection,
+    }
+    fingerprint = digest(
+        [
+            tenant,
+            incident_id,
+            row.publication_version,
+            row.identity_key,
+            row.identity_scope,
+            row.sequence_hashes,
+            row.risk_score,
+            row.risk_level,
+            row.timeline,
+            basis,
+            _model(settings),
+        ]
+    )
+    snapshot.key = digest(["review-v2", tenant, incident_id, row.publication_version, fingerprint])
+    snapshot.evidence = basis
+    view.update(fingerprint=fingerprint, projection=projection)
+    active = await db.scalar(
+        select(Record).where(
+            Record.dedupe_key == snapshot.key,
+            Record.state != "failed",
+            Record.incident_id == incident_id,
+            Record.source_tenant_id == tenant,
+            Record.publication_version == row.publication_version,
+            Record.evidence_fingerprint == fingerprint,
+        )
+    )
+    snapshot.active = active
+    if active and active.state == "completed":
+        view.update(eligible=True, review=_review_view(active))
+    elif resolved or assigned:
+        view.update(reason="resolved" if resolved else "assigned_elsewhere")
+    elif model_issue(settings):
+        view.update(reason="model_unavailable")
+    elif active and active.lease_until > now:
+        view.update(eligible=True, in_progress=True)
+    else:
+        view.update(eligible=True, can_confirm=principal.has_any_role([ROLE_ANALYST]))
+    return snapshot
 
 
 async def describe_incident(
-    factory: async_sessionmaker[AsyncSession],
-    incident_id: str,
-    principal: Principal,
+    factory: Factory, incident_id: str, principal: Principal, settings: Settings
 ) -> dict[str, Any]:
-    incident = await _load(factory, incident_id)
-    if incident is None:
-        return {
-            "eligible": False,
-            "reason": "not_strong_case",
-            "can_confirm": False,
-            "review": None,
-        }
-    decision = admit_incident(incident)
-    allowed = can_confirm(principal, incident) if decision.eligible else False
-    if not decision.eligible:
-        return {
-            "eligible": False,
-            "reason": decision.reason,
-            "can_confirm": False,
-            "network": None,
-            "review": None,
-        }
-    projection = project_incident(incident)
-    current = digest(projection)
-    try:
-        existing = await _existing(factory, incident_id, current, case_version(incident))
-    except IncidentReviewConflict:
-        return {
-            "eligible": False,
-            "reason": "evidence_changed",
-            "can_confirm": False,
-            "review": None,
-        }
-    return {
-        "eligible": True,
-        "reason": None,
-        "can_confirm": allowed and existing is None,
-        "network": decision.network,
-        "fingerprint": current,
-        "case_version": case_version(incident),
-        "review": None if existing is None else _review_view(existing),
-    }
+    async with factory() as db, db.begin():
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        return (await _snapshot(db, incident_id, principal, settings)).view
 
 
-async def _assess(incident_id: str, projection: dict[str, Any], client: Any) -> dict[str, Any]:
-    _reject_sensitive(projection)
-    response = await client.chat(
-        [
-            LLMMessage(role="system", content=_PROMPT),
-            LLMMessage(
-                role="user", content=json.dumps(projection, ensure_ascii=False, sort_keys=True)
-            ),
-        ],
-        event_id=incident_id,
-        agent_name="incident_model_review",
-        prompt_key="incident_model_review_v1",
-        temperature=0.1,
-        max_tokens=2048,
-        response_model=Assessment,
-        timeout=55,
-    )
-    from app.core.guardrails import OutputGuard
-
-    parsed = (
-        response.parsed
-        if isinstance(response.parsed, Assessment)
-        else Assessment.model_validate(response.parsed)
-    )
-    guarded = await OutputGuard().validate(
-        "incident_model_review", parsed, {"event_id": incident_id}
-    )
-    result = Assessment.model_validate(guarded.sanitized_output).model_dump()
-    refs = sorted(set(result["references"]))
-    last = len(projection["steps"])
-    if not refs or refs[0] < 1 or refs[-1] > last:
-        raise ValueError("unknown evidence reference")
-    text = " ".join(result[key] for key in ("explanation", "alternative", "next_check"))
-    if "数据外传" in text or "自动处置" in text:
-        raise ValueError("forbidden model conclusion")
-    result["references"] = refs
-    result["model"] = response.model_name
-    return result
-
-
-async def _save(
-    factory: async_sessionmaker[AsyncSession],
-    incident: orm.CrossDomainIncident,
-    result: dict[str, Any],
-    fingerprint: str,
-    version: str,
-    principal: Principal,
-) -> dict[str, Any]:
-    async with factory() as session, session.begin():
-        initial = await session.get(orm.CrossDomainIncident, incident.incident_id)
-        if initial is None or case_version(initial) != version:
-            raise IncidentReviewConflict("changed")
-        # 模型调用结束才锁行。覆盖会话缓存，等待发布后必须验证锁内读到的最新版本。
-        current = await session.scalar(
-            _current(incident.incident_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if (
-            current is None or case_version(current) != version
-            or not admit_incident(current).eligible or not can_confirm(principal, current)
-            or digest(project_incident(current)) != fingerprint
-        ):
-            raise IncidentReviewConflict("changed")
-        raise IncidentReviewConflict("changed")
-
-
-async def _existing(
-    factory: async_sessionmaker[AsyncSession],
-    incident_id: str,
-    fingerprint: str,
-    version: str,
-) -> Any:
-    return None
-    case, review = orm.CrossDomainIncident, orm.CrossDomainIncident
-    async with factory() as session:
-        row = (await session.execute(
-            _current(incident_id).add_columns(review).outerjoin(
-                review,
-                (review.incident_id == case.incident_id)
-                & (review.evidence_fingerprint == fingerprint)
-                & (review.case_version == version),
-            )
-        )).one_or_none()
-        if row is None or case_version(row[0]) != version:
-            raise IncidentReviewConflict("changed")
-        return row[1]
-
-
-def _current(incident_id: str):
-    case = orm.CrossDomainIncident
-    return select(case).where(
-        case.incident_id == incident_id, current_evidence(case.observation_ids)
-    )
-
-
-async def _load(
-    factory: async_sessionmaker[AsyncSession], incident_id: str
-) -> orm.CrossDomainIncident | None:
-    async with factory() as session:
-        row = await session.scalar(_current(incident_id))
-        if row is not None:
-            session.expunge(row)
-        return row
-
-
-def _step_ok(step: dict[str, Any], path: str, category: str) -> bool:
-    return (
-        step.get("object_path") == path
-        and _category(step) == category
-        and step.get("subject_code") in _STRENGTH
-        and bool(step.get("observed_at"))
-    )
-
-
-def _within(earlier: dict[str, Any], later: dict[str, Any]) -> bool:
-    start, end = _moment(earlier.get("observed_at")), _moment(later.get("observed_at"))
-    if start is None or end is None:
-        return False
-    return timedelta(0) < end - start <= _STEP_GAP
-
-
-def _category(step: dict[str, Any]) -> str:
-    relation = step.get("relation_code")
-    action = step.get("action")
-    if relation == "missing_connection":
-        return "missing"
-    if relation == "process_write" and action in _WRITE_ACTIONS:
-        return "file_write"
-    if relation == "execution" and action == "execute":
-        return "execute"
-    if relation == "connection" and action == "connect":
-        return "connect"
-    return "other"
-
-
-def _origin(steps: list[dict[str, Any]]) -> datetime | None:
-    moments = [_moment(step.get("observed_at")) for step in steps]
-    present = [moment for moment in moments if moment is not None]
-    return min(present) if present else None
-
-
-def _moment(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    moment = datetime.fromisoformat(value)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return moment.astimezone(UTC)
-
-
-def _boot(value: str) -> bool:
-    parts = value.split("-") if isinstance(value, str) else []
-    return (
-        len(parts) == 5
-        and [len(part) for part in parts] == [8, 4, 4, 4, 12]
-        and all(char in _HEX for part in parts for char in part)
-    )
-
-
-def _bounded(value: Any, upper: int) -> bool:
-    return type(value) is int and not isinstance(value, bool) and 1 <= value <= upper
-
-
-def _reject_sensitive(value: Any) -> None:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in _FORBIDDEN_KEYS:
-                raise ValueError("sensitive field")
-            _reject_sensitive(item)
-        return
-    if isinstance(value, list):
-        for item in value:
-            _reject_sensitive(item)
-        return
-    if isinstance(value, str) and (
-        value.startswith("/") or re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", value) or "RAW-" in value
+def check_preview(view: dict[str, Any], version: str, fingerprint: str) -> None:
+    if (
+        not view["eligible"]
+        or view["case_version"] != version
+        or view["fingerprint"] != fingerprint
     ):
-        raise ValueError("sensitive value")
+        raise IncidentReviewConflict()
+    if view["in_progress"]:
+        raise IncidentReviewConflict("running")
+    if not view["can_confirm"] and not view["review"]:
+        raise IncidentReviewConflict("forbidden")
+
+
+async def _fail(factory: Factory, review_id: str, code: str) -> None:
+    # 独立事务释放本次占位。若已落库或被新请求接替，迟到的异常不得覆盖它。
+    async with factory() as db, db.begin():
+        await db.execute(
+            update(Record)
+            .where(Record.review_id == review_id, Record.state == "running")
+            .values(state="failed", finished_at=func.clock_timestamp(), error_code=code)
+        )
+
+
+async def review_incident(
+    factory: Factory,
+    incident_id: str,
+    principal: Principal,
+    settings: Settings,
+    *,
+    fingerprint: str,
+    expected_version: str,
+    reason: str,
+) -> dict[str, Any]:
+    reason = valid_reason(reason)
+    if not principal.has_any_role([ROLE_ANALYST]):
+        raise IncidentReviewConflict("forbidden")
+    async with factory() as db, db.begin():
+        basis = await _snapshot(db, incident_id, principal, settings, lock=True)
+        check_preview(basis.view, expected_version, fingerprint)
+        if basis.view["review"]:
+            return {**basis.view, "reused": True}
+        if basis.active:
+            # 仅过期且未完成的尝试可由人重新发起，保留前次审阅轨迹。
+            basis.active.state = "failed"
+            basis.active.error_code = "lease_expired"
+            basis.active.finished_at = basis.now
+            await db.flush()
+        review_id = uuid4().hex
+        db.add(
+            Record(
+                review_id=review_id,
+                source_tenant_id=principal.tenant_id,
+                incident_id=incident_id,
+                publication_version=basis.view["publication_version"],
+                evidence_fingerprint=fingerprint,
+                dedupe_key=basis.key,
+                actor=principal.subject,
+                reason=reason,
+                evidence=basis.evidence,
+                simulated=basis.view["simulated"],
+                state="running",
+                lease_until=basis.now + timedelta(seconds=LEASE_SECONDS),
+            )
+        )
+    # 外部等待不占用数据库连接或案件行锁。
+    try:
+        async with asyncio.timeout(100):
+            client = await assessment.build_client(factory, settings)
+            try:
+                result = await assessment.assess(incident_id, basis.view["projection"], client)
+            finally:
+                await client.aclose()
+        if result["simulated"] is not basis.view["simulated"]:
+            raise ValueError("model_mode_mismatch")
+        async with factory() as db, db.begin():
+            fresh = await _snapshot(db, incident_id, principal, settings, lock=True)
+            attempt = fresh.active
+            if (
+                fresh.key != basis.key
+                or fresh.revision != basis.revision
+                or not fresh.view["in_progress"]
+                or attempt is None
+                or attempt.review_id != review_id
+                or attempt.actor != principal.subject
+                or not principal.has_any_role([ROLE_ANALYST])
+            ):
+                raise IncidentReviewConflict()
+            attempt.state = "completed"
+            attempt.finished_at = fresh.now
+            attempt.result = result
+            return {
+                **fresh.view,
+                "called": True,
+                "in_progress": False,
+                "can_confirm": False,
+                "review": _review_view(attempt),
+            }
+    except BaseException as exc:
+        await asyncio.shield(
+            _fail(
+                factory,
+                review_id,
+                "evidence_changed" if isinstance(exc, IncidentReviewConflict) else "model_failed",
+            )
+        )
+        raise

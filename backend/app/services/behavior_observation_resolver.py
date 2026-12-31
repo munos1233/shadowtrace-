@@ -32,7 +32,6 @@ from app.models.detection_scope import (
     DetectionScopeLifecycleState,
 )
 from app.models.enums import SourceObjectKind
-from app.services import parameter_view
 from app.services.detection_scope_resolver import build_detection_scope_id
 
 _RAW_PAYLOAD_KEY_PATTERN = re.compile(
@@ -315,9 +314,12 @@ def build_behavior_observation(
         from app.ingestion.audit_sources import project_audit_source
 
         normalized = project_audit_source(
-            row.source_product, normalized,
-            verified=row.source_object_type == "trusted-audit-v1" and row.connector_id.startswith("ta-")
-            and row.source_kind == "log" and row.source_record_id.startswith("audit-"),
+            row.source_product,
+            normalized,
+            verified=row.source_object_type == "trusted-audit-v1"
+            and row.connector_id.startswith("ta-")
+            and row.source_kind == "log"
+            and row.source_record_id.startswith("audit-"),
         )
     source_ref = BehaviorObservationSourceRef(
         source_product=row.source_product,

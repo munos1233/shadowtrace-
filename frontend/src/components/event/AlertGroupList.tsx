@@ -9,16 +9,20 @@ import {
   type GroupCategory,
   type GroupMember,
 } from "../../services/alertGroupApi";
+import type { InvestigationTrack } from "../../types/event";
+import { isTerminalTaskState } from "../../utils/investigationTaskTracking";
+import InvestigationTaskBadge from "./InvestigationTaskBadge";
 import { NON_TRIGGERABLE_STATUSES } from "./constants";
 import SeverityTag from "./SeverityTag";
 import StatusBadge from "./StatusBadge";
-import { markBoardRefreshed } from "../RealtimeStatus";
+import { markBoardRefreshed } from "../../utils/boardRefresh";
 
 interface MemberProps {
   params: BoardParams;
   onDetail: (id: string) => void;
   onInvestigate: (id: string) => void;
   triggeringIds: Set<string>;
+  tracksByEventId?: ReadonlyMap<string, InvestigationTrack>;
 }
 
 interface GroupListProps extends MemberProps {
@@ -55,7 +59,7 @@ function SignalContext({ event }: { event: GroupMember }) {
 }
 
 function Members({
-  groupId, params, onDetail, onInvestigate, triggeringIds, telemetry,
+  groupId, params, onDetail, onInvestigate, triggeringIds, tracksByEventId, telemetry,
 }: MemberProps & { groupId: string; telemetry: boolean }) {
   const [page, setPage] = useState(1);
   const [data, setData] = useState<{ items: GroupMember[]; total: number }>();
@@ -112,13 +116,15 @@ function Members({
               <SeverityTag severity={event.severity} />
               {event.status ? <StatusBadge status={event.status} /> : <Typography.Text type="secondary">无案件状态</Typography.Text>}
               {!telemetry && event.status && <>
+                <InvestigationTaskBadge track={tracksByEventId?.get(event.event_id)} />
                 <Button size="small" onClick={() => onDetail(event.event_id)}>详情</Button>
                 <Button
                   size="small"
                   type="primary"
                   ghost
                   aria-label={`触发研判 ${event.event_id}`}
-                  disabled={NON_TRIGGERABLE_STATUSES.includes(event.status)}
+                  disabled={NON_TRIGGERABLE_STATUSES.includes(event.status) || (tracksByEventId?.has(event.event_id)
+                    && !isTerminalTaskState(tracksByEventId.get(event.event_id)!.state))}
                   loading={triggeringIds.has(event.event_id)}
                   onClick={() => onInvestigate(event.event_id)}
                 >
@@ -189,7 +195,7 @@ export default function AlertGroupList({
         <Typography.Text strong>{label}{data && ` · ${data.total} 组`}</Typography.Text>
         <Typography.Text type="secondary">
           按设备、事件、规则和主体每 {(data?.bucket_seconds ?? 600) / 60} 分钟聚合，显示组内最高严重度。
-          次数包含探针端合并的重复上报。
+          次数包含来源已合并的重复上报。
         </Typography.Text>
       </Space>
       <List

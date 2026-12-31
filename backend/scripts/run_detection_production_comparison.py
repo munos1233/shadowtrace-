@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from scripts.evaluation_targets import evaluation_database_url
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
 DEFAULT_DATASET = REPO_ROOT / "data" / "evaluation" / "detection_production_v1"
@@ -140,7 +142,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--database-url",
-        default="postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:5432/shadowtrace",
+        type=evaluation_database_url,
+        required=True,
     )
     parser.add_argument(
         "--compare-baseline",

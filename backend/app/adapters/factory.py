@@ -1,31 +1,34 @@
-"""Single assembly point for Source / Disposition adapters.
-
-KIND=mock stays Canonical Mock. HTTP disposition remains available.
-Agents must not import this module for vendor paths.
-"""
+"""统一装配来源与处置。外部扩展、模拟演示和未核准的 HTTP 配置分别判定。"""
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from app.adapters.disposition.base import BaseDispositionAdapter
-from app.adapters.mock_xdr import MockXDRDispositionAdapter, MockXDRSourceAdapter
+from app.adapters.bound_disposition import BoundDisposition
+from app.adapters.catalog import AdapterView, external_view
+from app.adapters.disposition.http_adapter import HttpDispositionAdapter
+from app.adapters.extension import ScopedSource, installed
 from app.adapters.registry import DispositionAdapterRegistry
 from app.adapters.source.base import BaseSourceAdapter
 from app.core.config import Settings, is_mock_disposition_mode, is_mock_source_mode
 from app.core.errors import ConfigurationError
-from app.mock_xdr.state import MOCK_XDR_DEFAULT_READ_TOKEN, MOCK_XDR_DEFAULT_WRITE_TOKEN
+from app.models.tool_meta import CapabilityManifest
+
+if TYPE_CHECKING:
+    from app.adapters.mock_xdr import MockXDRDispositionAdapter
 
 logger = logging.getLogger(__name__)
 
 KIND_MOCK = "mock"
 KIND_HTTP = "http"
-SUPPORTED_DISPOSITION_KINDS = frozenset({KIND_MOCK, KIND_HTTP})
+KIND_DISABLED = "disabled"
+KIND_ADAPTER = "adapter"
+SUPPORTED_DISPOSITION_KINDS = frozenset({KIND_MOCK, KIND_HTTP, KIND_DISABLED, KIND_ADAPTER})
 MOCK_XDR_PROVIDER = "mock_xdr"
 HTTP_PROVIDER = "generic_http_disposition"
 MOCK_TOOL_PROVIDER = "mock_tool_provider"
-_SUPPORTED_SOURCE_MODES = frozenset({MOCK_XDR_PROVIDER, "mock"})
+_SUPPORTED_SOURCE_MODES = frozenset({MOCK_XDR_PROVIDER, "mock", "adapter"})
 
 
 def _normalize(value: str) -> str:
@@ -52,6 +55,10 @@ def disposition_provider_name(settings: Settings) -> str:
     kind = disposition_kind(settings)
     if kind == KIND_MOCK:
         return MOCK_XDR_PROVIDER
+    if kind == KIND_DISABLED:
+        return KIND_DISABLED
+    if kind == KIND_ADAPTER:
+        return installed(settings).scope.source_product
     if kind == KIND_HTTP:
         return HTTP_PROVIDER
     raise ConfigurationError(
@@ -72,6 +79,9 @@ def _reject_unregistered_disposition_mode(settings: Settings) -> None:
 
 
 def _build_mock_disposition(settings: Settings) -> MockXDRDispositionAdapter:
+    from app.adapters.mock_xdr import MockXDRDispositionAdapter
+    from app.mock_xdr.state import MOCK_XDR_DEFAULT_READ_TOKEN, MOCK_XDR_DEFAULT_WRITE_TOKEN
+
     base_url = (settings.disposition_base_url or "http://mock-xdr").strip()
     return MockXDRDispositionAdapter(
         base_url=base_url,
@@ -80,8 +90,7 @@ def _build_mock_disposition(settings: Settings) -> MockXDRDispositionAdapter:
     )
 
 
-def _build_http_disposition(settings: Settings) -> BaseDispositionAdapter:
-    from app.adapters.disposition.http_adapter import HttpDispositionAdapter
+def _build_http_disposition(settings: Settings) -> HttpDispositionAdapter:
     from app.tools.adapters.base import AdapterConfig
 
     endpoint = (settings.disposition_base_url or "").strip() or "http://127.0.0.1"
@@ -102,7 +111,13 @@ async def observe_disposition_verification(
     tool_name: str,
     params: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Mock and HTTP disposition do not expose a separate vendor observation hook."""
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if disposition_kind(settings) == KIND_ADAPTER:
+        return await BoundDisposition(installed(settings), settings).observe_verification(
+            tool_name, params
+        )
     return None
 
 
@@ -120,6 +135,17 @@ def build_disposition_adapter_registry(settings: Settings) -> DispositionAdapter
             },
         )
     registry = DispositionAdapterRegistry()
+    if kind == KIND_DISABLED:
+        return registry
+    if kind == KIND_ADAPTER:
+        plugin = installed(settings)
+        scope = plugin.scope
+        registry.register(
+            scope.source_product,
+            BoundDisposition(plugin, settings),
+            scope=(scope.source_tenant_id, scope.connector_id),
+        )
+        return registry
     if kind == KIND_MOCK:
         registry.register(MOCK_XDR_PROVIDER, _build_mock_disposition(settings))
         return registry
@@ -130,7 +156,16 @@ def build_disposition_adapter_registry(settings: Settings) -> DispositionAdapter
 def build_source_adapter(settings: Settings) -> BaseSourceAdapter:
     """Build the ingest SourceAdapter for SOURCE_MODE."""
     source_mode = _normalize(settings.source_mode)
-    if is_mock_source_mode(source_mode) or source_mode in {MOCK_XDR_PROVIDER, "mock", ""}:
+    if source_mode == KIND_ADAPTER:
+        return ScopedSource(installed(settings))
+    if source_mode == "file":
+        from app.adapters.file_source import FileSourceAdapter
+
+        return FileSourceAdapter()
+    if is_mock_source_mode(source_mode):
+        from app.adapters.mock_xdr import MockXDRSourceAdapter
+        from app.mock_xdr.state import MOCK_XDR_DEFAULT_READ_TOKEN, MOCK_XDR_DEFAULT_WRITE_TOKEN
+
         base_url = (settings.disposition_base_url or "http://mock-xdr:8100").strip()
         return MockXDRSourceAdapter(
             base_url=base_url,
@@ -165,75 +200,137 @@ def _capability_map(
     }
 
 
-def source_adapter_component(settings: Settings) -> dict[str, Any]:
-    """Health component for the SourceAdapter."""
-    mode = settings.source_mode
-    if source_mode_is_supported(settings):
-        return {
-            "status": "ok",
-            "mode": mode,
-            "capability": _capability_map(
-                log_ingestion="SUPPORTED",
-                query="SUPPORTED",
-                event_disposition="SUPPORTED",
-                entity_response="SUPPORTED",
-            ),
-        }
-    return {
-        "status": "degraded",
-        "mode": mode,
-        "capability": _capability_map(
-            log_ingestion="UNKNOWN",
-            query="UNKNOWN",
-            event_disposition="UNSUPPORTED",
-            entity_response="UNSUPPORTED",
-        ),
-    }
-
-
-def disposition_adapter_component(settings: Settings) -> dict[str, Any]:
-    """Health component for the DispositionAdapter."""
-    mode = settings.disposition_mode
-    kind = disposition_kind(settings)
-    mock_ready = kind == KIND_MOCK and (
-        is_mock_disposition_mode(mode) or _normalize(mode) in {"mock", "mock_xdr"}
+def mock_response_enabled(settings: Settings) -> bool:
+    return (
+        not settings.is_production()
+        and settings.simulation_enabled
+        and is_mock_source_mode(settings.source_mode)
+        and is_mock_disposition_mode(settings.disposition_mode)
+        and disposition_kind(settings) == KIND_MOCK
+        and _normalize(settings.tool_mode) == "mock"
+        and not settings.block_live_action_execution
     )
-    if mock_ready or kind == KIND_HTTP:
-        return {
-            "status": "ok",
-            "mode": mode,
-            "capability": _capability_map(
-                log_ingestion="UNSUPPORTED",
-                query="UNKNOWN",
-                event_disposition="SUPPORTED",
-                entity_response="SUPPORTED",
-            ),
-        }
-    return {
-        "status": "degraded",
-        "mode": mode,
-        "capability": _capability_map(
-            log_ingestion="UNSUPPORTED",
-            query="UNKNOWN",
-            event_disposition="UNKNOWN",
-            entity_response="UNKNOWN",
+
+
+def adapter_view(settings: Settings, source_ref: Any = None) -> AdapterView:
+    mode = _normalize(settings.source_mode)
+    if mode == KIND_ADAPTER:
+        return external_view(settings, source_ref)
+    provider = disposition_provider_name(settings)
+    product = (
+        source_ref.get("source_product")
+        if isinstance(source_ref, dict)
+        else getattr(source_ref, "source_product", None)
+    )
+    simulated = (
+        is_mock_source_mode(mode) and not settings.is_production() and settings.simulation_enabled
+    )
+    enabled = mock_response_enabled(settings) and (
+        source_ref is None or product == MOCK_XDR_PROVIDER
+    )
+    if enabled:
+        from app.agents.response_agent import build_mock_capability_manifest
+
+        manifest = build_mock_capability_manifest()
+    else:
+        manifest = CapabilityManifest(provider_name=provider)
+    read = "UNKNOWN"
+    configured = False
+    state = "disabled"
+    if mode == "trusted_audit":
+        import os
+
+        configured = bool(os.getenv("SOC_TRUSTED_AUDIT_FILE", "").strip())
+        state = "configured" if configured else "disabled"
+        read = "UNKNOWN" if configured else "UNSUPPORTED"
+    elif simulated:
+        configured = True
+        state = "simulated"
+        read = "SUPPORTED"
+    elif mode == "file":
+        configured = True
+        state = "configured"
+        read = "SUPPORTED"
+    kind = disposition_kind(settings)
+    write_state = "disabled"
+    support = "UNSUPPORTED"
+    if enabled:
+        write_state = "simulated"
+        support = "SUPPORTED"
+    elif kind == KIND_HTTP:
+        write_state = (
+            "configured" if _build_http_disposition(settings).validate_config() else "degraded"
+        )
+        support = "UNKNOWN"
+    return AdapterView(
+        provider,
+        configured,
+        False,
+        simulated,
+        state,
+        write_state,
+        _capability_map(
+            log_ingestion=read,
+            query="SUPPORTED" if simulated else "UNSUPPORTED",
+            event_disposition=support,
+            entity_response=support,
         ),
+        manifest,
+    )
+
+
+def response_manifest(settings: Settings, source_ref: Any = None) -> CapabilityManifest:
+    return adapter_view(settings, source_ref).manifest
+
+
+def supports_response(
+    settings: Settings, source_ref: Any, operation_code: str, target_type: str
+) -> bool:
+    return source_ref is not None and any(
+        row["operation_code"] == operation_code and row["target_type"] == target_type
+        for row in adapter_view(settings, source_ref).operations()
+    )
+
+
+def adapter_binding(settings: Settings, source_ref: Any) -> str:
+    if source_ref is None:
+        return ""
+    return adapter_view(settings, source_ref).binding(settings, source_ref)
+
+
+def source_adapter_component(settings: Settings, view: AdapterView | None = None) -> dict[str, Any]:
+    view = view or adapter_view(settings)
+    return {
+        "status": view.source_status,
+        "mode": settings.source_mode,
+        "capability": {
+            **view.capabilities,
+            "EVENT_DISPOSITION": "UNSUPPORTED",
+            "ENTITY_RESPONSE": "UNSUPPORTED",
+        },
     }
 
 
-__all__ = [
-    "HTTP_PROVIDER",
-    "KIND_HTTP",
-    "KIND_MOCK",
-    "MOCK_TOOL_PROVIDER",
-    "MOCK_XDR_PROVIDER",
-    "SUPPORTED_DISPOSITION_KINDS",
-    "build_disposition_adapter_registry",
-    "build_source_adapter",
-    "disposition_adapter_component",
-    "disposition_kind",
-    "disposition_provider_name",
-    "observe_disposition_verification",
-    "source_adapter_component",
-    "source_mode_is_supported",
-]
+def disposition_adapter_component(
+    settings: Settings, view: AdapterView | None = None
+) -> dict[str, Any]:
+    view = view or adapter_view(settings)
+    return {
+        "status": view.disposition_status,
+        "mode": settings.disposition_mode,
+        "capability": {**view.capabilities, "LOG_INGESTION": "UNSUPPORTED", "QUERY": "UNSUPPORTED"},
+    }
+
+
+def reserved_reference(settings: Settings, ref: Any) -> bool:
+    from app.audit_export.identity import ADAPTER_OBSERVATION
+
+    if ref.connector_id.startswith("ta-") or ref.source_object_type in {
+        "trusted-audit-v1",
+        ADAPTER_OBSERVATION,
+    }:
+        return True
+    return _normalize(settings.source_mode) == "adapter" and (
+        ref.source_product == settings.adapter_name
+        or ref.connector_id == settings.adapter_connector
+    )

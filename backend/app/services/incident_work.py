@@ -1,12 +1,19 @@
 """业务案件共用人工调查状态。仅追加操作记录，无权修改事件、审核或下发。"""
 
+from __future__ import annotations
+
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, select, true
+from sqlalchemy import ColumnElement, Row, Select, and_, case, false, func, select, true
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.base import ReadOnlyColumnCollection
+from sqlalchemy.sql.selectable import LateralFromClause
 
+from app.core.auth import Principal
 from app.db import models as orm
 from app.services.cross_context import readable
 from app.services.incident_publication import current_evidence
@@ -26,13 +33,26 @@ class Decision(BaseModel):
     outcome: Literal["no_action", "risk_accepted", "response_required"] | None = None
 
 
-def permission(table, tenant, devices):
+class CaseRef(Protocol):
+    @property
+    def source_tenant_id(self) -> str: ...
+    @property
+    def incident_id(self) -> str: ...
+    @property
+    def publication_version(self) -> int: ...
+
+
+def permission(
+    table: type[Cross], tenant: str | None, devices: frozenset[str] | None
+) -> ColumnElement[bool]:
     if devices is None:
         return true()
+    if not devices or tenant is None:
+        return false()
     return readable(table.observation_ids, tenant, devices)
 
 
-def grade(table):
+def grade(table: type[Cross]) -> ColumnElement[str]:
     return case(
         (table.work_floor >= 95, "critical"),
         ((table.work_floor >= 75) & (table.risk_level.in_(("low", "medium"))), "high"),
@@ -40,11 +60,11 @@ def grade(table):
     )
 
 
-def score(table):
+def score(table: type[Cross]) -> ColumnElement[int]:
     return func.greatest(table.work_floor, table.risk_score)
 
 
-def latest(table):
+def latest(table: type[Cross]) -> LateralFromClause:
     return (
         select(Log)
         .where(
@@ -59,7 +79,9 @@ def latest(table):
     )
 
 
-def expressions(table, log):
+def expressions(
+    table: type[Cross], log: ReadOnlyColumnCollection[str, ColumnElement[Any]]
+) -> tuple[ColumnElement[str], ColumnElement[datetime], ColumnElement[bool]]:
     current = log.publication_version == table.publication_version
     prior = log.revision.is_not(None) | table.work_owner.is_not(None)
     state = case(
@@ -70,7 +92,10 @@ def expressions(table, log):
     due = func.least(
         table.created_at
         + case(
-            *[(grade(table) == level, timedelta(minutes=minutes)) for level, minutes in SLA.items()],
+            *[
+                (grade(table) == level, timedelta(minutes=minutes))
+                for level, minutes in SLA.items()
+            ],
             else_=timedelta(days=1),
         ),
         table.work_due_at,
@@ -79,15 +104,17 @@ def expressions(table, log):
     return state, due, overdue
 
 
-def projection(table, stmt, tenant, investigate):
+def projection(
+    table: type[Cross], stmt: Select[Any], tenant: str | None, investigate: frozenset[str] | None
+) -> tuple[
+    Select[Any],
+    ReadOnlyColumnCollection[str, ColumnElement[Any]],
+    ColumnElement[str],
+    ColumnElement[bool],
+]:
     last = latest(table)
     state, due, overdue = expressions(table, last.c)
-    if investigate is None:
-        allowed = true()
-    elif investigate:
-        allowed = permission(table, tenant, investigate)
-    else:
-        allowed = False
+    allowed = permission(table, tenant, investigate)
     current = last.c.publication_version == table.publication_version
     owner = case((current, last.c.owner), else_=table.work_owner)
     assignee = case((last.c.state == "escalated", last.c.details["assignee"].astext))
@@ -109,7 +136,7 @@ def projection(table, stmt, tenant, investigate):
     )
 
 
-def view(record, subject):
+def view(record: Row[Any], subject: str) -> dict[str, Any]:
     due = record.due_at.isoformat() if record.due_at is not None else None
     return {
         "assignee": getattr(record, "assignee", None),
@@ -127,7 +154,7 @@ def view(record, subject):
     }
 
 
-def entries(tenant, incident, version):
+def entries(tenant: str, incident: str, version: int) -> Select[tuple[Log]]:
     return (
         select(Log)
         .where(
@@ -139,7 +166,9 @@ def entries(tenant, incident, version):
     )
 
 
-async def history(db, row, before=None, limit=20):
+async def history(
+    db: AsyncSession, row: CaseRef, before: int | None = None, limit: int = 20
+) -> list[dict[str, Any]]:
     stmt = entries(row.source_tenant_id, row.incident_id, row.publication_version)
     if before is not None:
         stmt = stmt.where(Log.revision < before)
@@ -158,12 +187,12 @@ async def history(db, row, before=None, limit=20):
     ]
 
 
-def grants(principal):
+def grants(principal: Principal) -> frozenset[str] | None:
     _ = principal
     return None
 
 
-async def _recover_assignment(db, row):
+async def _recover_assignment(db: AsyncSession, row: Cross) -> None:
     rev = orm.IncidentRevision
     previous = await db.scalar(
         select(rev)
@@ -178,9 +207,14 @@ async def _recover_assignment(db, row):
     if previous is None or previous.reason not in ("withdrawn", "object_unknown", "unsupported"):
         return
     old = previous.snapshot
-    if old.get("identity_key") != row.identity_key or old.get("identity_scope") != row.identity_scope:
+    if (
+        old.get("identity_key") != row.identity_key
+        or old.get("identity_scope") != row.identity_scope
+    ):
         return
-    log = await db.scalar(entries(row.source_tenant_id, row.incident_id, previous.revision).limit(1))
+    log = await db.scalar(
+        entries(row.source_tenant_id, row.incident_id, previous.revision).limit(1)
+    )
     row.work_owner = log.owner if log else old.get("work_owner")
     level = old.get("risk_level") or "low"
     if old.get("created_at"):
@@ -192,12 +226,16 @@ async def _recover_assignment(db, row):
         row.work_due_at = min(due, row.work_due_at or due)
 
 
-async def handoff(db, row, *, previous=False, observation_ids=()):
+async def handoff(
+    db: AsyncSession, row: Cross, *, previous: bool = False, observation_ids: Iterable[str] = ()
+) -> None:
     _ = observation_ids
     if previous:
         stmt, *_ = projection(
-            type(row), select(type(row)).where(type(row).incident_id == row.incident_id),
-            row.source_tenant_id, (),
+            type(row),
+            select(type(row)).where(type(row).incident_id == row.incident_id),
+            row.source_tenant_id,
+            frozenset(),
         )
         old = (await db.execute(stmt)).one()
         row.work_owner, row.work_due_at = old.owner, old.due_at
@@ -206,7 +244,9 @@ async def handoff(db, row, *, previous=False, observation_ids=()):
     row.work_floor = 0
 
 
-async def transition(db, principal, incident_id, decision):
+async def transition(
+    db: AsyncSession, principal: Principal, incident_id: str, decision: Decision
+) -> dict[str, Any]:
     tenant, subject = principal.tenant_id, principal.subject
     scope = grants(principal)
     table = Cross
@@ -245,11 +285,13 @@ async def transition(db, principal, incident_id, decision):
     if recent and recent.state == "escalated":
         state = "escalated"
     last = recent.details if recent and (old or state == "escalated") else {}
-    details = {}
+    details: dict[str, Any] = {}
     if op == "claim" and owner is None and state != "resolved":
         target = last.get("assignee")
-        if state == "escalated" and (
-            subject == last.get("from_owner", recent.actor) or (target and subject != target)
+        if (
+            state == "escalated"
+            and recent is not None
+            and (subject == last.get("from_owner", recent.actor) or (target and subject != target))
         ):
             raise HTTPException(409, "请由其他获授权的接手人领取")
         owner, state = subject, "investigating"
@@ -270,7 +312,7 @@ async def transition(db, principal, incident_id, decision):
     elif op == "review" and state in ("investigating", "reopened", "reviewed"):
         details["outcome"] = decision.outcome or "legacy"
         state = "reviewed"
-    elif op == "resolve" and state == "reviewed":
+    elif op == "resolve" and state == "reviewed" and old is not None:
         if last.get("outcome") not in ("response_required", "no_action", "risk_accepted", "legacy"):
             raise HTTPException(409, "旧复核依据不足，请重新复核")
         details.update(outcome=last.get("outcome", "legacy"), reviewer=old.actor)

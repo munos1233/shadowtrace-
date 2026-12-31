@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Any
 
 from sqlalchemy import String, delete, func, literal_column, select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import array, insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnClause
@@ -23,7 +23,7 @@ from app.services import cross_domain_case as cross
 from app.services import incident_publication as publication
 from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
-from app.services.sequence_shadow_follow import advance_shadow
+from app.services.sequence_shadow_follow import ShadowStats, advance_shadow
 
 logger = logging.getLogger(__name__)
 Observation = orm.BehaviorObservation
@@ -142,16 +142,121 @@ async def _refresh_previews(
             )
 
 
-async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]) -> None:
+# 独立会话共用一页。不把同一会话截成两次不完整的发布。
+SESSION_PAGE_ROWS = 256
+LOOKAHEAD = BATCH * 8
+
+
+def _pair(row: Observation) -> tuple[Any, Any]:
+    attrs = row.normalized_attributes
+    return attrs.get("account_id"), attrs.get("session_id") or ""
+
+
+async def _publish_sessions(
+    db: AsyncSession,
+    tenant: str,
+    block: list[tuple[str, str]],
+    probes: list[Observation] | None,
+    upcoming: set[str],
+    stats: dict[str, int],
+) -> None:
+    scopes = {(tenant, account) for account, _ in block}
+    expected = await publication.snapshot(db, "cross", scopes)
+    sid = literal_column("coalesce(normalized_attributes->>'session_id','')", type_=String())
+    query = (
+        cross._active_audit()
+        .where(
+            Observation.source_tenant_id == tenant,
+            tuple_(_ACCOUNT, sid).in_(block),
+        )
+        .order_by(_ACCOUNT, sid, Observation.observed_at, Observation.observation_id)
+    )
+    missing = set(block)
+    keys: set[tuple[str, str, str]] = set()
+    inputs: list[Any] = []
+    covered: dict[str, list[str]] = defaultdict(list)
+
+    async def flush() -> None:
+        if not keys:
+            return
+        current = {(t, a) for t, a, _ in keys}
+        await interpret(db, inputs)
+        matches = cross._matches(inputs)
+        plan = await cross._candidates(db, matches)
+        await cross._cases(
+            db,
+            inputs,
+            matches,
+            plan,
+            scopes=current,
+            expected=expected,
+            incremental=True,
+            session_keys=keys,
+            probe_delta=probes,
+        )
+        # 同一事务内下一页可能仍属于该账号。沿用原快照，仅计入自己刚保留的一次发布。
+        for scope in current:
+            expected[scope] = expected.get(scope, 0) + 1
+        for account, ids in covered.items():
+            await db.execute(
+                update(Entry)
+                .where(
+                    Entry.source_tenant_id == tenant,
+                    Entry.observation_id.in_(ids),
+                    Entry.ready_at <= func.now(),
+                    Entry.attempts == 0,
+                    Entry.rebuild.is_(False),
+                )
+                .values(covered_revision=expected[tenant, account])
+            )
+        stats["session_rows"] += len(inputs)
+        stats["session_pages"] += 1
+        stats["peak_page_rows"] = max(stats["peak_page_rows"], len(inputs))
+        covered.clear()
+        inputs.clear()
+        keys.clear()
+
+    rows = await db.stream_scalars(query.execution_options(yield_per=SESSION_PAGE_ROWS))
+    try:
+        async for row in rows:
+            account, session_id = _pair(row)
+            key = tenant, account, session_id
+            if key not in keys and len(inputs) >= SESSION_PAGE_ROWS:
+                await flush()
+            keys.add(key)
+            missing.discard((account, session_id))
+            inputs.append(row_to_behavior_observation(row))
+            # 只标记实际参与本次在线组装的排队首版。影子规则、确认、重试仍逐项执行。
+            if (
+                probes is None
+                and row.observation_id in upcoming
+                and row.source_revision == 1
+                and not row.supersedes_observation_id
+            ):
+                covered[account].append(row.observation_id)
+    finally:
+        await rows.close()
+    # 撤回最后一条观察后也必须发布空范围，回收旧案和旧候选。
+    keys.update((tenant, account, session_id) for account, session_id in missing)
+    await flush()
+
+
+async def _cross_batch(
+    db: AsyncSession,
+    tenant: str,
+    changes: list[Observation],
+    already: set[str],
+    upcoming: set[str],
+    stats: dict[str, int],
+) -> None:
     audit = [r for r in changes if r.source_product in AUDIT_PRODUCTS]
     probes = [r for r in changes if r.source_product not in AUDIT_PRODUCTS]
     if not (audit or probes):
         return
     # 批内同时包含旧版和新版。主体、设备、会话发生变更时两端都必须重算。
-    pairs = {
-        (r.normalized_attributes.get("account_id"), r.normalized_attributes.get("session_id") or "")
-        for r in audit
-    }
+    pairs = {_pair(r) for r in audit if r.observation_id not in already}
+    seen_pairs = {_pair(r) for r in audit if r.observation_id in already}
+    stats["coalesced_rows"] = sum(r.observation_id in already for r in audit)
     # 迟到、撤销和更正的读取同时影响后续案件的历史分布。旧、新范围一并唤醒。
     history = [
         r
@@ -191,7 +296,17 @@ async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]
         if r.source_product == "account_audit"
     }
     owners = await _owners(db, tenant, {x for x in sessions if isinstance(x, str)})
-    pairs.update((account, sid) for _, account, sid in owners)
+    # 已覆盖仅针对原会话。共享会话的其他账号、历史读、进程绑定仍按原路径重新求值。
+    changed_sessions = {
+        _pair(r)[1]
+        for r in audit
+        if r.source_product == "account_audit" and r.observation_id not in already
+    }
+    pairs.update(
+        (account, sid)
+        for _, account, sid in owners
+        if (account, sid) not in seen_pairs or sid in changed_sessions
+    )
     devices = {cross._probe_device(r) for r in probes} - {""}
     # 无业务会话字符串的常规探针帧，也可由已签发的进程代次绑定唤醒。
     keys = {r.normalized_attributes.get("binding_key") for r in audit}
@@ -226,36 +341,57 @@ async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]
     )
     # 每个变更只重算相关会话。包括重签、撤回、账号切换及旧版观察所指向的会话。
     for start in range(0, len(selected), BATCH):
-        block = selected[start : start + BATCH]
-        scopes = {(tenant, account) for account, _ in block}
-        expected = await publication.snapshot(db, "cross", scopes)
-        sid = literal_column("coalesce(normalized_attributes->>'session_id','')", type_=String())
-        query = cross._active_audit().where(
-            Observation.source_tenant_id == tenant,
-            tuple_(_ACCOUNT, sid).in_(block),
-        )
-        rows = await db.stream_scalars(query.execution_options(yield_per=256))
-        inputs = [row_to_behavior_observation(row) async for row in rows]
-        await interpret(db, inputs)
-        matches = cross._matches(inputs)
-        plan = await cross._candidates(db, matches)
-        await cross._cases(
-            db,
-            inputs,
-            matches,
-            plan,
-            scopes=scopes,
-            expected=expected,
-            incremental=True,
-            session_keys={(tenant, account, session_id) for account, session_id in block},
-            probe_delta=None if audit else probes,
+        await _publish_sessions(
+            db, tenant, selected[start : start + BATCH], None if audit else probes, upcoming, stats
         )
     if devices:
         await _refresh_previews(db, tenant, probes, devices)
 
 
-async def _apply(db: AsyncSession, ids: list[str]) -> None:
-    rows = list(await db.scalars(select(Observation).where(Observation.observation_id.in_(ids))))
+async def _apply(db: AsyncSession, ids: list[str]) -> dict[str, dict[str, int]]:
+    clock = orm.IncidentPublication
+    batch = await db.execute(
+        select(Observation, Entry.covered_revision, clock.revision, Entry.rebuild, Entry.attempts)
+        .join(Entry, Entry.observation_id == Observation.observation_id)
+        .outerjoin(
+            clock,
+            (clock.family == "cross")
+            & (clock.source_tenant_id == Observation.source_tenant_id)
+            & (clock.scope_key == _ACCOUNT),
+        )
+        .where(Observation.observation_id.in_(ids))
+    )
+    rows = []
+    already = set()
+    for row, covered, current, rebuild, attempts in batch:
+        rows.append(row)
+        if (
+            not rebuild
+            and not attempts
+            and covered
+            and covered == current
+            and row.source_revision == 1
+            and not row.supersedes_observation_id
+        ):
+            already.add(row.observation_id)
+    # 更正和旧版可能同批出队，旧账号也必须重算，即使旧版已经参与过历史组装。
+    already.difference_update(
+        r.supersedes_observation_id for r in rows if r.supersedes_observation_id
+    )
+    upcoming: set[str] = set()
+    if len(ids) == BATCH and any(
+        r.source_product in AUDIT_PRODUCTS and r.observation_id not in already for r in rows
+    ):
+        upcoming.update(
+            await db.scalars(
+                select(Entry.observation_id)
+                .where(Entry.ready_at <= func.now())
+                .order_by(Entry.ready_at, Entry.observation_id)
+                .limit(LOOKAHEAD + BATCH)
+            )
+        )
+        upcoming.difference_update(ids)
+    stats: dict[str, dict[str, int]] = {}
     previous = {r.supersedes_observation_id for r in rows if r.supersedes_observation_id} - set(ids)
     if previous:
         rows.extend(
@@ -265,13 +401,17 @@ async def _apply(db: AsyncSession, ids: list[str]) -> None:
     for row in rows:
         tenants[row.source_tenant_id].append(row)
     for tenant, changes in sorted(tenants.items()):
-        await _cross_batch(db, tenant, changes)
+        stats[tenant] = dict(session_rows=0, session_pages=0, peak_page_rows=0, coalesced_rows=0)
+        await _cross_batch(db, tenant, changes, already, upcoming, stats[tenant])
     await _probe_batch(db, rows)
     # 与案件同事务完成。只确认本批 ID，处理期间到达的其他观察仍然就绪。
     await db.execute(delete(Entry).where(Entry.observation_id.in_(ids), Entry.device_key.is_(None)))
     await db.execute(
-        update(Entry).where(Entry.observation_id.in_(ids)).values(ready_at=None, attempts=0)
+        update(Entry)
+        .where(Entry.observation_id.in_(ids))
+        .values(ready_at=None, attempts=0, covered_revision=None)
     )
+    return stats
 
 
 async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = False) -> int:
@@ -300,8 +440,9 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                 .limit(BATCH)
             )
         ).all()
-        pending = {row.observation_id: row.source_tenant_id for row in [*retries, *batch]}
-        progress = {}
+        pending = {row.observation_id: row.source_tenant_id for row in retries}
+        pending.update((row.observation_id, row.source_tenant_id) for row in batch)
+        progress: dict[str, ShadowStats] = {}
         shadow_start = perf_counter()
         shadow_failed = False
         try:
@@ -330,6 +471,7 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                 )
         online_start = perf_counter()
         failed = set()
+        load: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
         # 出错时二分隔离，保留失败项和退避时间，不让单条坏数据阻塞后续批次。
         async def consume(items: Any) -> None:
@@ -337,7 +479,13 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                 for attempt in range(3):
                     try:
                         async with db.begin_nested():
-                            await _apply(db, [item.observation_id for item in items])
+                            usage = await _apply(db, [item.observation_id for item in items])
+                        for org, measures in usage.items():
+                            for key, value in measures.items():
+                                if key == "peak_page_rows":
+                                    load[org][key] = max(load[org][key], value)
+                                else:
+                                    load[org][key] += value
                         break
                     except publication.StaleSnapshot:
                         # 并发重建已前移范围，撤销本次全部写入并重新读事实。
@@ -379,19 +527,27 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                 db.add(current)
             current.sampled_at = now
             stats = dict(current.stats or {})
-            detail = progress.get(tenant, {})
+            detail: ShadowStats = progress.get(tenant, {})
             inputs = detail.get("processed", 0) + detail.get("replayed", 0)
             stats.update(
                 shadow_failed=shadow_failed,
                 shadow_ms=round((online_start - shadow_start) * 1000, 2),
                 shadow=progress.get(tenant, {}),
                 shadow_run_at=now.isoformat(),
-                shadow_run_status="failed" if shadow_failed or detail.get("errors") else
-                    "succeeded" if inputs else "empty",
+                shadow_run_status="failed"
+                if shadow_failed or detail.get("errors")
+                else "succeeded"
+                if inputs
+                else "empty",
                 shadow_input_count=inputs,
             )
             if count:
-                stats.update(online_ms=online_ms, processed=len(done), failed=count - len(done))
+                stats.update(
+                    online_ms=online_ms,
+                    processed=len(done),
+                    failed=count - len(done),
+                    session_load=dict(load[tenant]),
+                )
             if done:
                 current.completed_at = now
                 stats["max_queue_to_completion_ms"] = max(

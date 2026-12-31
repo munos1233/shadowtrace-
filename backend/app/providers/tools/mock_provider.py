@@ -13,19 +13,16 @@ from typing import Any
 import orjson
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from app.adapters._util import sanitize_disposition_receipt, sanitize_raw_result
+from app.adapters._util import sanitize_raw_result
 from app.core.config import get_settings
 from app.models.disposition import DispositionReceipt
 from app.models.enums import (
     CapabilityState,
-    ConfirmationEvidence,
     DispositionIntentKind,
     ExecutionJobStatus,
     ExecutionOwner,
     TargetExecutionStatus,
-    TargetWritebackStatus,
     ToolCategory,
-    WritebackStatus,
 )
 from app.models.execution import ActionExecutionJob, TargetExecutionResult
 from app.models.ids import new_call_id, new_event_id, new_job_id
@@ -149,77 +146,16 @@ def map_disposition_receipt_to_job(
     job_id: str | None = None,
     action_id: str | None = None,
 ) -> ActionExecutionJob:
-    """Map the XDR_MANAGED receipt path to the shared execution-job contract.
+    """保留旧模拟接口，生产与模拟共用同一映射。"""
+    from app.services.receipt_projection import map_disposition_receipt_to_job as project
 
-    This is deliberately a pure mapping: it never invokes ``MockToolProvider``
-    and therefore cannot duplicate the entity action submitted by the adapter.
-    """
-
-    receipt = sanitize_disposition_receipt(receipt)
-    status_map = {
-        WritebackStatus.PENDING: ExecutionJobStatus.QUEUED,
-        WritebackStatus.SENDING: ExecutionJobStatus.RUNNING,
-        WritebackStatus.ACCEPTED: ExecutionJobStatus.RUNNING,
-        WritebackStatus.CONFIRMED: ExecutionJobStatus.SUCCESS,
-        WritebackStatus.PARTIAL: ExecutionJobStatus.PARTIAL_SUCCESS,
-        WritebackStatus.FAILED: ExecutionJobStatus.FAILED,
-        WritebackStatus.CONFLICT: ExecutionJobStatus.FAILED,
-        WritebackStatus.UNKNOWN: ExecutionJobStatus.UNKNOWN,
-    }
-    target_status_map = {
-        TargetWritebackStatus.PENDING: TargetExecutionStatus.UNKNOWN,
-        TargetWritebackStatus.ACCEPTED: TargetExecutionStatus.UNKNOWN,
-        TargetWritebackStatus.CONFIRMED: TargetExecutionStatus.SUCCESS,
-        TargetWritebackStatus.FAILED: TargetExecutionStatus.FAILED,
-        TargetWritebackStatus.CONFLICT: TargetExecutionStatus.FAILED,
-        TargetWritebackStatus.UNKNOWN: TargetExecutionStatus.UNKNOWN,
-    }
-    status = (
-        ExecutionJobStatus.QUEUED
-        if receipt.status is WritebackStatus.ACCEPTED and receipt.provider_job_id is not None
-        else status_map[receipt.status]
-    )
-    stable_job_id = job_id or f"job-{hashlib.sha256(receipt.writeback_id.encode()).hexdigest()[:8]}"
-    finished_at = (
-        receipt.confirmed_at or receipt.observed_at if status in _TERMINAL_JOB_STATUSES else None
-    )
-    target_results = [
-        TargetExecutionResult(
-            canonical_target=item.canonical_target,
-            status=target_status_map[item.status],
-            code=item.provider_code,
-            message=item.message_code,
-            artifact_id=item.artifact_ref,
-        )
-        for item in receipt.target_results
-    ]
-    return ActionExecutionJob(
-        job_id=stable_job_id,
-        event_id=event_id,
-        action_id=action_id or receipt.action_id,
+    return project(
+        receipt,
         provider_name=XDR_PROVIDER_NAME,
+        event_id=event_id,
         idempotency_key=idempotency_key,
-        provider_job_id=receipt.provider_job_id,
-        status=status,
-        created_at=receipt.submitted_at,
-        updated_at=receipt.observed_at,
-        started_at=receipt.submitted_at if status is not ExecutionJobStatus.QUEUED else None,
-        finished_at=finished_at,
-        target_results=target_results,
-        provider_code=receipt.provider_code,
-        provider_message=receipt.provider_message,
-        raw_result=sanitize_raw_result(
-            {
-                **receipt.raw_result,
-                "simulated": receipt.simulated,
-                "writeback_id": receipt.writeback_id,
-                "confirmation_evidence": (
-                    ConfirmationEvidence(receipt.confirmation_evidence).value
-                    if receipt.confirmation_evidence is not None
-                    else None
-                ),
-            }
-        ),
+        job_id=job_id,
+        action_id=action_id,
     )
 
 

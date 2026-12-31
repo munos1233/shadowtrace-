@@ -57,7 +57,9 @@ def allowed_entity_target_types(entity_action_code: str) -> frozenset[str]:
     spec = ENTITY_ACTION_EFFECT_SPECS.get(entity_action_code)
     if spec is None:
         return frozenset()
-    return frozenset({spec[0]}) | ENTITY_ACTION_EXTRA_TARGET_TYPES.get(entity_action_code, frozenset())
+    return frozenset({spec[0]}) | ENTITY_ACTION_EXTRA_TARGET_TYPES.get(
+        entity_action_code, frozenset()
+    )
 
 
 def parse_entity_effect_target(
@@ -67,10 +69,8 @@ def parse_entity_effect_target(
     """Return canonical target type/value and expected applied status."""
     spec = ENTITY_ACTION_EFFECT_SPECS.get(entity_action_code)
     if spec is None:
-        allowed = ", ".join(sorted(ENTITY_ACTION_EFFECT_SPECS))
-        raise ValueError(
-            f"unsupported entity_action_code {entity_action_code}; allowed=[{allowed}]"
-        )
+        codes = ", ".join(sorted(ENTITY_ACTION_EFFECT_SPECS))
+        raise ValueError(f"unsupported entity_action_code {entity_action_code}; allowed=[{codes}]")
     _expected_type, expected_status = spec
     allowed = allowed_entity_target_types(entity_action_code)
     prefix, separator, target = canonical_target.partition(":")

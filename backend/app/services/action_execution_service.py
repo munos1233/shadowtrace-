@@ -8,9 +8,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import InstrumentedAttribute
 
 from app.adapters.factory import MOCK_TOOL_PROVIDER, disposition_provider_name
 from app.core.config import get_settings, is_mock_tool_mode
@@ -18,12 +19,14 @@ from app.core.errors import EventNotFoundError, InvalidStateTransitionError, Val
 from app.core.event_bus import EventBus
 from app.db import models as orm
 from app.models.action import TERMINAL_DISPOSITION_TOOL, Action
+from app.models.approval import ApprovalDecisionKind
 from app.models.disposition import SourceObjectLocator
 from app.models.enums import (
     ActionCategory,
     ActionExecutionPhase,
     ActionLevel,
     ActionStatus,
+    DispositionIntentKind,
     EventStatus,
     ExecutionJobStatus,
     ExecutionOwner,
@@ -34,7 +37,11 @@ from app.models.enums import (
 )
 from app.models.execution import ActionExecutionJob, ExecutionActionView, ExecutionSummary
 from app.models.ids import new_disposition_id, new_job_id
-from app.models.workflow import validate_action_status_transition, validate_job_status_transition
+from app.models.workflow import (
+    AUTO_APPROVABLE_ACTION_LEVELS,
+    validate_action_status_transition,
+    validate_job_status_transition,
+)
 from app.services.context_service import EventContextStore
 from app.services.disposition_command_factory import (
     DispositionCommandFactory,
@@ -73,21 +80,36 @@ _RECLAIMABLE_ACTION_CATEGORIES = (
 )
 
 
-async def _has_active_outbox(session: AsyncSession, action_id: str) -> bool:
-    count = await session.scalar(
-        select(func.count())
-        .select_from(orm.DispositionOutbox)
-        .where(
-            orm.DispositionOutbox.action_id == action_id,
-            or_(
-                orm.DispositionOutbox.delivery_status.in_(tuple(_ACTIVE_OUTBOX_DELIVERY)),
-                orm.DispositionOutbox.probe_dispatch_state.in_(("queued", "in_flight", "unknown")),
-                # 互斥回执终止投递，但不能释放执行任务供重新领取。
-                orm.DispositionOutbox.last_error_code == "conflicting_receipts",
+def _outbox_barrier(
+    action_id: str | InstrumentedAttribute[str],
+    *,
+    include_readback: bool = True,
+) -> ColumnElement[bool]:
+    outbox = orm.DispositionOutbox
+    blocked = or_(
+        outbox.delivery_status.in_(tuple(_ACTIVE_OUTBOX_DELIVERY)),
+        # 互斥回执已终止投递，但不能释放执行任务，也不能投影先前的成功。
+        outbox.last_error_code == "conflicting_receipts",
+    )
+    if include_readback:
+        # 只认持久化的受理事实。进程重启后当前适配器配置可能已经改变。
+        blocked = or_(
+            blocked,
+            and_(
+                outbox.intent_kind == DispositionIntentKind.ENTITY_ACTION_SUBMIT.value,
+                outbox.delivery_status == OutboxDeliveryStatus.DELIVERED.value,
+                outbox.latest_writeback_status == WritebackStatus.ACCEPTED.value,
             ),
         )
+    return select(outbox.action_id).where(outbox.action_id == action_id, blocked).exists()
+
+
+async def _has_active_outbox(
+    session: AsyncSession, action_id: str, *, include_readback: bool = False
+) -> bool:
+    return bool(
+        await session.scalar(select(_outbox_barrier(action_id, include_readback=include_readback)))
     )
-    return bool(count)
 
 
 def _action_from_row(row: orm.Action) -> Action:
@@ -472,8 +494,33 @@ class ActionExecutionService:
         UNKNOWN for human confirmation instead of blindly re-executing.
         """
         action_row = await session.get(orm.Action, action.action_id, with_for_update=True)
-        assert action_row is not None
+        locked_job = await session.get(
+            orm.ActionExecutionJob, job_row.job_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            action_row is None
+            or locked_job is None
+            or locked_job.event_id != action_row.event_id
+            or locked_job.action_id != action_row.action_id
+            or action_row.event_id != action.event_id
+            or action_row.execution_job_id not in {None, locked_job.job_id}
+            or action_row.idempotency_key not in {None, locked_job.idempotency_key}
+            or (
+                action_row.execution_owner == ExecutionOwner.XDR_MANAGED.value
+                and locked_job.idempotency_key
+                != (action_row.idempotency_key or f"{action_row.action_id}:xdr")
+            )
+            or action_row.provider_name not in {None, locked_job.provider_name}
+            or (
+                get_settings().disposition_adapter_kind.strip().lower() == "adapter"
+                and locked_job.provider_name != action.provider_name
+            )
+        ):
+            raise ValidationError("幂等键已被其他事件、动作或适配器占用")
+        job_row = locked_job
         action_row.execution_job_id = job_row.job_id
+        if await _has_active_outbox(session, action_row.action_id, include_readback=True):
+            return
         current = ActionStatus(action_row.status)
         job_status = ExecutionJobStatus(job_row.status)
         if job_status is ExecutionJobStatus.UNKNOWN or job_status not in {
@@ -519,8 +566,16 @@ class ActionExecutionService:
         )
 
     async def _execute_xdr_managed(self, action: Action, *, operator: str) -> None:
+        from app.services.approval_engine import has_registered_provider
+
         job_id = new_job_id()
         settings = get_settings()
+        provider = self._xdr_job_provider_name()
+        if (
+            settings.disposition_adapter_kind.strip().lower() == "adapter"
+            or has_registered_provider(action)
+        ) and action.provider_name != provider:
+            raise ValidationError("已批准的执行方与当前适配器不一致")
         lease_seconds = settings.action_execution_lease_seconds
         now = datetime.now(UTC)
         locator, source_record_id = await self._resolve_source(action)
@@ -563,7 +618,7 @@ class ActionExecutionService:
                         job_id=job_id,
                         event_id=action.event_id,
                         action_id=action.action_id,
-                        provider_name=self._xdr_job_provider_name(),
+                        provider_name=provider,
                         idempotency_key=idempotency_key,
                         status=ExecutionJobStatus.RUNNING.value,
                         claimed_by=operator,
@@ -758,9 +813,11 @@ class ActionExecutionService:
                         details={"action_id": action_id},
                     )
                 action = _action_from_row(row)
-                from app.services.approval_engine import _latest_approval
+                from app.services.approval_engine import _latest_approval, approved_for_dispatch
 
                 approval = await _latest_approval(session, row)
+                if not approved_for_dispatch(action, approval):
+                    raise ValidationError("执行缺少有效的当前适配器审批")
                 approval_detail = approval.detail if approval and approval.decided_at else None
                 validate_approval_binding(action, approval_detail)
                 if action.status is not ActionStatus.APPROVED:
@@ -1095,6 +1152,39 @@ class ActionExecutionService:
         return summary
 
 
+def _reclaimable_action() -> ColumnElement[bool]:
+    action = orm.Action
+    return and_(
+        action.status == ActionStatus.EXECUTING.value,
+        action.execution_phase == ActionExecutionPhase.IMMEDIATE.value,
+        action.action_category.in_(_RECLAIMABLE_ACTION_CATEGORIES),
+        action.action_level.in_([level.value for level in ActionLevel]),
+        action.superseded_by_revision.is_(None),
+        ~_outbox_barrier(action.action_id),
+    )
+
+
+def _execution_binding() -> ColumnElement[bool]:
+    # 两张表各有事件外键，单独按 job_id 或 action_id 查找不能证明关联正确。
+    action, job = orm.Action, orm.ActionExecutionJob
+    return and_(
+        job.job_id == action.execution_job_id,
+        job.event_id == action.event_id,
+        job.action_id == action.action_id,
+        or_(action.provider_name.is_(None), action.provider_name == job.provider_name),
+        or_(
+            action.idempotency_key == job.idempotency_key,
+            and_(
+                action.idempotency_key.is_(None),
+                or_(
+                    action.execution_owner.is_distinct_from(ExecutionOwner.XDR_MANAGED.value),
+                    job.idempotency_key == action.action_id + ":xdr",
+                ),
+            ),
+        ),
+    )
+
+
 async def reconcile_stale_executions_for_event(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -1102,67 +1192,78 @@ async def reconcile_stale_executions_for_event(
     limit: int = 20,
     force: bool = False,
 ) -> int:
-    """Module-level stale execution reconcile (ISSUE-173 / ISSUE-302 CLOSED gate)."""
+    """在同一事务内按原审批、回执、租约和作业绑定恢复执行状态。"""
     settings = get_settings()
-    if not force and not settings.action_execution_reconcile_enabled:
+    if limit <= 0 or (not force and not settings.action_execution_reconcile_enabled):
         return 0
     now = datetime.now(UTC)
-    max_attempts = settings.action_execution_max_attempts
     lease_seconds = settings.action_execution_lease_seconds
-    reconciled = 0
-    async with session_factory() as session:
-        async with session.begin():
-            job_query = (
-                select(orm.ActionExecutionJob)
-                .where(
-                    orm.ActionExecutionJob.status.in_(
-                        (
-                            ExecutionJobStatus.QUEUED.value,
-                            ExecutionJobStatus.RUNNING.value,
-                        )
+    stale_before = now - timedelta(seconds=lease_seconds)
+    action, job = orm.Action, orm.ActionExecutionJob
+    eligible = _reclaimable_action()
+    if event_id is not None:
+        eligible = and_(eligible, action.event_id == event_id)
+    active = (ExecutionJobStatus.QUEUED.value, ExecutionJobStatus.RUNNING.value)
+    results = tuple(status.value for status in ExecutionJobStatus if status.value not in active)
+    # 先过滤阻塞项再限量，避免前一页待回执任务长期占满回收名额。
+    # 内连接只锁定身份吻合的作业和动作，未创建作业的领取空窗另行处理。
+    linked = (
+        select(action, job)
+        .join(job, _execution_binding())
+        .where(
+            eligible,
+            or_(
+                job.status.in_(results),
+                and_(
+                    job.status.in_(active),
+                    or_(
+                        job.lease_expires_at < now,
+                        and_(
+                            job.lease_expires_at.is_(None),
+                            job.updated_at <= stale_before,
+                            action.updated_at <= stale_before,
+                        ),
                     ),
-                    orm.ActionExecutionJob.lease_expires_at.is_not(None),
-                    orm.ActionExecutionJob.lease_expires_at < now,
-                )
-                .order_by(orm.ActionExecutionJob.updated_at.asc())
-                .limit(limit)
-                .with_for_update(skip_locked=True)
-            )
-            if event_id is not None:
-                job_query = job_query.where(orm.ActionExecutionJob.event_id == event_id)
-            job_rows = (await session.scalars(job_query)).all()
-            for job_row in job_rows:
-                if await _reclaim_stale_job_row(
-                    session,
-                    job_row,
-                    now=now,
-                    max_attempts=max_attempts,
-                ):
-                    reconciled += 1
-
-            action_query = (
-                select(orm.Action)
-                .where(
-                    orm.Action.status == ActionStatus.EXECUTING.value,
-                    orm.Action.execution_phase == ActionExecutionPhase.IMMEDIATE.value,
-                    orm.Action.action_category.in_(_RECLAIMABLE_ACTION_CATEGORIES),
-                )
-                .order_by(orm.Action.updated_at.asc())
-                .limit(limit)
-                .with_for_update(skip_locked=True)
-            )
-            if event_id is not None:
-                action_query = action_query.where(orm.Action.event_id == event_id)
-            action_rows = (await session.scalars(action_query)).all()
-            for action_row in action_rows:
-                if await _reclaim_stale_executing_action(
-                    session,
-                    action_row,
-                    now=now,
-                    lease_seconds=lease_seconds,
-                    max_attempts=max_attempts,
-                ):
-                    reconciled += 1
+                ),
+            ),
+        )
+        .order_by(job.updated_at, job.job_id)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    unlinked = (
+        select(action)
+        .where(
+            eligible,
+            action.execution_job_id.is_(None),
+            action.updated_at <= stale_before,
+            ~select(job.job_id).where(job.action_id == action.action_id).exists(),
+        )
+        .order_by(action.updated_at, action.action_id)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    reconciled = 0
+    async with session_factory() as session, session.begin():
+        for action_row, job_row in (await session.execute(linked)).all():
+            if await _reclaim_stale_executing_action(
+                session,
+                action_row,
+                now=now,
+                lease_seconds=lease_seconds,
+                max_attempts=settings.action_execution_max_attempts,
+                job_row=job_row,
+            ):
+                reconciled += 1
+        for unbound in (await session.scalars(unlinked)).all():
+            if await _reclaim_stale_executing_action(
+                session,
+                unbound,
+                now=now,
+                lease_seconds=lease_seconds,
+                max_attempts=settings.action_execution_max_attempts,
+            ):
+                reconciled += 1
     if reconciled:
         logger.info("reconcile_stale_executions reclaimed=%s event_id=%s", reconciled, event_id)
     return reconciled
@@ -1177,50 +1278,85 @@ async def _reclaim_stale_job_row(
 ) -> bool:
     if job_row.lease_expires_at is None or job_row.lease_expires_at >= now:
         return False
-    current = ExecutionJobStatus(job_row.status)
-    if current not in {ExecutionJobStatus.QUEUED, ExecutionJobStatus.RUNNING}:
+    action = await session.scalar(
+        select(orm.Action)
+        .join(orm.ActionExecutionJob, _execution_binding())
+        .where(_reclaimable_action(), orm.ActionExecutionJob.job_id == job_row.job_id)
+        .with_for_update(skip_locked=True)
+    )
+    if action is None:
         return False
-    if await _has_active_outbox(session, job_row.action_id):
-        return False
+    return await _reclaim_stale_executing_action(
+        session,
+        action,
+        job_row=job_row,
+        now=now,
+        max_attempts=max_attempts,
+        lease_seconds=get_settings().action_execution_lease_seconds,
+    )
 
-    if job_row.attempt >= max_attempts:
+
+def _reclaim_job(
+    job: orm.ActionExecutionJob, *, now: datetime, max_attempts: int, retry_allowed: bool
+) -> ActionStatus:
+    current = ExecutionJobStatus(job.status)
+    if current not in {ExecutionJobStatus.QUEUED, ExecutionJobStatus.RUNNING}:
+        return _map_job_to_action_status(current)
+    # 先判断旧次数，再分配下一次。不能把刚分配的最后一次误算成已耗尽。
+    if job.attempt >= max_attempts:
         target = ExecutionJobStatus.TIMED_OUT
         validate_job_status_transition(
-            current,
-            target,
-            lease_expired_reclaim=(current is ExecutionJobStatus.QUEUED),
+            current, target, lease_expired_reclaim=current is ExecutionJobStatus.QUEUED
         )
-        job_row.status = target.value
-        job_row.claimed_by = None
-        job_row.lease_expires_at = None
-        job_row.provider_message = "lease_expired_max_attempts"
-        job_row.finished_at = now
-        job_row.updated_at = now
-        action_row = await session.get(orm.Action, job_row.action_id, with_for_update=True)
-        if action_row is not None and ActionStatus(action_row.status) is ActionStatus.EXECUTING:
-            validate_action_status_transition(
-                ActionCategory(action_row.action_category),
-                ActionStatus.EXECUTING,
-                ActionStatus.FAILED,
+        job.status = target.value
+        job.provider_message = "lease_expired_max_attempts"
+        job.finished_at = now
+        result = ActionStatus.FAILED
+    elif not retry_allowed:
+        # 失去审批依据的执行不能重新入队。运行中任务结果不明，未启动任务取消领取。
+        target = (
+            ExecutionJobStatus.UNKNOWN
+            if current is ExecutionJobStatus.RUNNING
+            else ExecutionJobStatus.CANCELLED
+        )
+        validate_job_status_transition(current, target)
+        job.status = target.value
+        job.provider_message = "lease_expired_approval_unavailable"
+        if target is ExecutionJobStatus.CANCELLED:
+            job.finished_at = now
+        result = ActionStatus.UNKNOWN
+    else:
+        if current is ExecutionJobStatus.RUNNING:
+            validate_job_status_transition(
+                current, ExecutionJobStatus.QUEUED, lease_expired_reclaim=True
             )
-            action_row.status = ActionStatus.FAILED.value
-            action_row.execution_job_id = None
-            action_row.executed_at = now
-            action_row.updated_at = now
-        return True
+            job.status = ExecutionJobStatus.QUEUED.value
+        job.attempt += 1
+        result = ActionStatus.APPROVED
+    job.claimed_by = None
+    job.lease_expires_at = None
+    job.updated_at = now
+    return result
 
-    if current is ExecutionJobStatus.RUNNING:
-        validate_job_status_transition(
-            current,
-            ExecutionJobStatus.QUEUED,
-            lease_expired_reclaim=True,
-        )
-        job_row.status = ExecutionJobStatus.QUEUED.value
-    job_row.claimed_by = None
-    job_row.lease_expires_at = None
-    job_row.attempt = int(job_row.attempt) + 1
-    job_row.updated_at = now
-    return True
+
+async def _retry_approval_current(session: AsyncSession, row: orm.Action) -> bool:
+    from app.services.approval_engine import _latest_approval, approved_for_dispatch
+
+    record = await _latest_approval(session, row)
+    if record is None:
+        return False
+    vote = (record.detail or {}).get("idempotency")
+    return bool(
+        record.decided_at
+        and record.operator
+        and record.decision == ApprovalDecisionKind.REQUIRE_APPROVAL.value
+        and record.required_level == row.action_level
+        and record.event_id == row.event_id
+        and record.plan_revision == row.plan_revision
+        and isinstance(vote, dict)
+        and vote.get("operation") == "approve"
+        and approved_for_dispatch(_action_from_row(row), record)
+    )
 
 
 async def _reclaim_stale_executing_action(
@@ -1230,71 +1366,83 @@ async def _reclaim_stale_executing_action(
     now: datetime,
     lease_seconds: float,
     max_attempts: int,
+    job_row: orm.ActionExecutionJob | None = None,
 ) -> bool:
-    if ActionStatus(action_row.status) is not ActionStatus.EXECUTING:
-        return False
-    if action_row.action_category not in _RECLAIMABLE_ACTION_CATEGORIES:
-        return False
-    if action_row.execution_phase != ActionExecutionPhase.IMMEDIATE.value:
+    from app.services.approval_engine import has_registered_provider
+
+    if (
+        action_row.status != ActionStatus.EXECUTING.value
+        or action_row.action_category not in _RECLAIMABLE_ACTION_CATEGORIES
+        or action_row.execution_phase != ActionExecutionPhase.IMMEDIATE.value
+        or action_row.superseded_by_revision is not None
+    ):
         return False
 
-    job_row = None
-    if action_row.execution_job_id:
-        job_row = await session.get(orm.ActionExecutionJob, action_row.execution_job_id)
-        if job_row is not None:
-            job_status = ExecutionJobStatus(job_row.status)
-            if job_status in {
-                ExecutionJobStatus.SUCCESS,
-                ExecutionJobStatus.PARTIAL_SUCCESS,
-                ExecutionJobStatus.FAILED,
-                ExecutionJobStatus.TIMED_OUT,
-                ExecutionJobStatus.CANCELLED,
-            }:
-                target = _map_job_to_action_status(job_status)
-                validate_action_status_transition(
-                    ActionCategory(action_row.action_category),
-                    ActionStatus.EXECUTING,
-                    target,
-                )
-                action_row.status = target.value
-                action_row.executed_at = now
-                action_row.updated_at = now
-                return True
-            if (
-                job_row.lease_expires_at is not None
-                and job_row.lease_expires_at >= now
-                and job_status in {ExecutionJobStatus.QUEUED, ExecutionJobStatus.RUNNING}
-            ):
-                return False
-
-    if await _has_active_outbox(session, action_row.action_id):
-        return False
-
-    if job_row is None:
-        stale_after = action_row.updated_at + timedelta(seconds=lease_seconds)
-        if stale_after > now:
+    cutoff = now - timedelta(seconds=lease_seconds)
+    if action_row.execution_job_id is not None:
+        if job_row is None:
+            job_row = await session.scalar(
+                select(orm.ActionExecutionJob)
+                .join(orm.Action, _execution_binding())
+                .where(orm.Action.action_id == action_row.action_id)
+                .with_for_update(skip_locked=True)
+            )
+        if job_row is None:
             return False
-    elif job_row.attempt >= max_attempts:
-        validate_action_status_transition(
-            ActionCategory(action_row.action_category),
-            ActionStatus.EXECUTING,
-            ActionStatus.FAILED,
+        if job_row.status in {ExecutionJobStatus.QUEUED.value, ExecutionJobStatus.RUNNING.value}:
+            if job_row.lease_expires_at is None:
+                if max(action_row.updated_at, job_row.updated_at) > cutoff:
+                    return False
+            elif job_row.lease_expires_at >= now:
+                return False
+    elif action_row.updated_at > cutoff or await session.scalar(
+        select(orm.ActionExecutionJob.job_id)
+        .where(orm.ActionExecutionJob.action_id == action_row.action_id)
+        .limit(1)
+    ):
+        return False
+
+    # 行锁获取后使用新的语句快照再查一遍，覆盖候选查询期间刚归档的回执。
+    if await _has_active_outbox(session, action_row.action_id, include_readback=True):
+        return False
+
+    level = ActionLevel(action_row.action_level)
+    may_retry = job_row is None or (
+        job_row.status in {ExecutionJobStatus.QUEUED.value, ExecutionJobStatus.RUNNING.value}
+        and job_row.attempt < max_attempts
+    )
+    requires_approval = level not in AUTO_APPROVABLE_ACTION_LEVELS or (
+        action_row.execution_owner == ExecutionOwner.XDR_MANAGED.value
+        and (
+            get_settings().disposition_adapter_kind.strip().lower() == "adapter"
+            or has_registered_provider(action_row)
         )
-        action_row.status = ActionStatus.FAILED.value
-        action_row.execution_job_id = None
-        action_row.executed_at = now
-        action_row.updated_at = now
-        return True
+    )
+    approved = (
+        may_retry and requires_approval and await _retry_approval_current(session, action_row)
+    )
+    retry_allowed = not requires_approval or approved
+    if job_row is None:
+        target = ActionStatus.APPROVED if retry_allowed else ActionStatus.UNKNOWN
+    else:
+        target = _reclaim_job(
+            job_row, now=now, max_attempts=max_attempts, retry_allowed=retry_allowed
+        )
 
     validate_action_status_transition(
         ActionCategory(action_row.action_category),
         ActionStatus.EXECUTING,
-        ActionStatus.APPROVED,
-        lease_expired_reclaim=True,
+        target,
+        action_level=level,
+        has_approval_evidence=approved,
+        lease_expired_reclaim=target is ActionStatus.APPROVED,
     )
-    action_row.status = ActionStatus.APPROVED.value
-    action_row.execution_job_id = None
+    action_row.status = target.value
     action_row.updated_at = now
+    if target is ActionStatus.APPROVED:
+        action_row.execution_job_id = None
+    elif target is not ActionStatus.UNKNOWN:
+        action_row.executed_at = (job_row.finished_at if job_row else None) or now
     return True
 
 

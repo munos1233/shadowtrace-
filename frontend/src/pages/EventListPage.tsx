@@ -10,6 +10,8 @@
   4. Falls back to polling when socket is unavailable (ISSUE-067 mechanism).
 */
 
+import { usableChannel } from "../utils/adapterChannel";
+import AdapterStatus from "../components/event/AdapterStatus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -32,14 +34,17 @@ import type {
   EventListParams,
   EventStatus,
   EventType,
-  InvestigationHealthConfig,
   Severity,
 } from "../types/event";
-import { listEvents, triggerInvestigation, getHealth } from "../services/eventApi";
-import { useCeleryInvestigationTasks } from "../hooks/useCeleryInvestigationTasks";
-import type { RegisterCeleryTrackInput } from "../hooks/useCeleryInvestigationTasks";
 import {
-  isCeleryTaskMode,
+  getInvestigationCapability,
+  listEvents,
+  triggerInvestigation,
+  type InvestigationCapability,
+} from "../services/eventApi";
+import { useInvestigationTasks } from "../hooks/useCeleryInvestigationTasks";
+import {
+  acceptedTask, validCapability,
   isTerminalTaskState,
   labelTaskState,
 } from "../utils/investigationTaskTracking";
@@ -103,43 +108,20 @@ export default function EventListPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
-  const [fullLoopAvailable, setFullLoopAvailable] = useState(false);
-  const [investigationHealth, setInvestigationHealth] = useState<InvestigationHealthConfig | null>(
-    null,
-  );
-  const [investigationHealthLoaded, setInvestigationHealthLoaded] = useState(false);
-  const [investigationHealthFailed, setInvestigationHealthFailed] = useState(false);
-  const pendingCeleryTracksRef = useRef<RegisterCeleryTrackInput[]>([]);
-  const [investigateModalOpen, setInvestigateModalOpen] = useState(false);
-  const [pendingInvestigateEventId, setPendingInvestigateEventId] = useState<string | null>(
-    null,
-  );
+  const [pendingInvestigateEventId, setPendingInvestigateEventId] = useState<string | null>(null);
+  const [capability, setCapability] = useState<InvestigationCapability | null>(null);
+  const [capabilityError, setCapabilityError] = useState("");
+  const capabilityRequest = useRef(0);
+  const canAnalyze = capability?.can_analyze === true && !capability.active_task;
+  const fullLoopAvailable = canAnalyze && usableChannel(capability) && capability.can_propose_response === true &&
+    capability.analysis_mode === "full_loop" && capability.orchestration_mode !== "analysis_only";
   const [includeResponseExecution, setIncludeResponseExecution] = useState(false);
   // Default ON so investigate can leave REPORTING and reach CLOSED (API default).
   const [generateReport, setGenerateReport] = useState(true);
 
-  const celeryPollingEnabled =
-    isCeleryTaskMode(investigationHealth?.task_mode) ||
-    (investigationHealthLoaded && investigationHealthFailed);
-  const { tracksByEventId, registerTrack } = useCeleryInvestigationTasks(
-    celeryPollingEnabled,
-  );
+
   const notifiedTerminalTasksRef = useRef<Set<string>>(new Set());
   const notifiedPollInterruptedRef = useRef<Set<string>>(new Set());
-
-  const flushPendingCeleryTracks = useCallback(() => {
-    if (
-      !isCeleryTaskMode(investigationHealth?.task_mode) &&
-      !investigationHealthFailed
-    ) {
-      pendingCeleryTracksRef.current = [];
-      return;
-    }
-    for (const input of pendingCeleryTracksRef.current) {
-      registerTrack(input);
-    }
-    pendingCeleryTracksRef.current = [];
-  }, [investigationHealth?.task_mode, investigationHealthFailed, registerTrack]);
 
   // Keep latest items in a ref so the socket handler (registered once) can
   // mutate without stale-closure issues.
@@ -184,6 +166,8 @@ export default function EventListPage() {
     if (view === "all") void loadEvents(filtersRef.current);
     else setGroupRefresh((n) => n + 1);
   }, [view, loadEvents]);
+
+  const { tracksByEventId, registerTrack, clearTrack, refreshSoon } = useInvestigationTasks(true, refreshBoard);
 
   // ---- Socket subscription (global) ------------------------------------
   useEffect(() => {
@@ -295,47 +279,60 @@ export default function EventListPage() {
   }, [setSearchParams, view]);
 
   // ---- Trigger investigation -----------------------------------------
-  useEffect(() => {
-    void (async () => {
-      try {
-        const res = await getHealth();
-        const investigation = res.data.investigation;
-        setInvestigationHealth(investigation ?? null);
-        setFullLoopAvailable(investigation?.full_loop_available === true);
-        setInvestigationHealthFailed(false);
-      } catch {
-        setInvestigationHealth(null);
-        setFullLoopAvailable(false);
-        setInvestigationHealthFailed(true);
-      } finally {
-        setInvestigationHealthLoaded(true);
+  // 能力仅属于本次选择的事件。取消、切换和重试都会作废先前的请求。
+  const handleTrigger = useCallback(async (eventId: string) => {
+    const request = ++capabilityRequest.current;
+    setPendingInvestigateEventId(eventId);
+    setIncludeResponseExecution(false);
+    setGenerateReport(true);
+    setCapability(null);
+    setCapabilityError("");
+    try {
+      const { data } = await getInvestigationCapability(eventId);
+      if (request !== capabilityRequest.current) return;
+      if (!validCapability(data, eventId)) throw new Error("invalid investigation capability");
+      if (data.active_task) registerTrack(data.active_task);
+      else clearTrack(eventId);
+      setCapability(data);
+    } catch (error) {
+      if (request !== capabilityRequest.current) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status ?? 0)) {
+        clearTrack(eventId);
+        refreshSoon();
       }
-    })();
-  }, []);
+      setCapabilityError(
+        error instanceof ApiError && (error.status === 403 || error.status === 404)
+          ? "事件不存在或无权调查"
+          : "无法确认此事件的调查能力",
+      );
+    }
+  }, [clearTrack, registerTrack, refreshSoon]);
 
-  useEffect(() => {
-    if (!investigationHealthLoaded) return;
-    flushPendingCeleryTracks();
-  }, [investigationHealthLoaded, flushPendingCeleryTracks]);
+  const closeModal = useCallback(() => {
+    ++capabilityRequest.current;
+    setPendingInvestigateEventId(null);
+    setCapability(null);
+  }, []);
 
   // Surface terminal celery task states once (do not infer event success from task).
   useEffect(() => {
-    if (!celeryPollingEnabled) return;
     for (const track of tracksByEventId.values()) {
       if (!isTerminalTaskState(track.state)) continue;
       const key = `${track.task_id}:${track.state}`;
       if (notifiedTerminalTasksRef.current.has(key)) continue;
       notifiedTerminalTasksRef.current.add(key);
-      if (track.state === "SUCCESS") {
+      if (track.state === "SUCCESS" && track.event_status !== "failed") {
         message.info(
           `调查任务 ${track.task_id} 已完成（${labelTaskState(track.state)}），请关注事件状态更新。`,
           4,
         );
-      } else if (track.state === "FAILURE") {
+      } else if (track.state === "FAILURE" || track.event_status === "failed") {
         message.warning(
           `调查任务 ${track.task_id} 失败，请查看事件详情或后端日志。`,
           5,
         );
+      } else if (track.state === "SKIPPED") {
+        message.warning(`事件 ${track.event_id} 的调查任务已跳过，请刷新后核对。`);
       } else if (track.state === "UNKNOWN") {
         message.warning(
           `调查任务 ${track.task_id} 状态未知，请通过事件 ${track.event_id} 状态确认进度。`,
@@ -343,10 +340,9 @@ export default function EventListPage() {
         );
       }
     }
-  }, [celeryPollingEnabled, tracksByEventId, message]);
+  }, [tracksByEventId, message]);
 
   useEffect(() => {
-    if (!celeryPollingEnabled) return;
     for (const track of tracksByEventId.values()) {
       if (!track.poll_interrupted) continue;
       if (notifiedPollInterruptedRef.current.has(track.task_id)) continue;
@@ -356,67 +352,41 @@ export default function EventListPage() {
         5,
       );
     }
-  }, [celeryPollingEnabled, tracksByEventId, message]);
+  }, [tracksByEventId, message]);
 
   const runInvestigation = useCallback(
-    async (eventId: string, withResponse: boolean, withReport: boolean) => {
+    async (allowed: InvestigationCapability, withResponse: boolean, withReport: boolean) => {
+      const eventId = allowed.event_id;
       setTriggeringIds((prev) => new Set(prev).add(eventId));
       try {
         const res = await triggerInvestigation(eventId, {
           includeResponseExecution: withResponse,
           generateReport: withReport,
+          evidenceVersion: allowed.evidence_version,
+          policyVersion: allowed.policy_version,
         });
-        const data = res.data;
-        const newStatus = (data?.status as EventStatus) ?? "triaging";
-        setGroupRefresh((n) => n + 1);
-        setItems((prev) =>
-          prev.map((it) =>
-            it.event_id === eventId ? { ...it, status: newStatus } : it,
-          ),
-        );
-        if (data.task_id) {
-          const trackInput: RegisterCeleryTrackInput = {
-            event_id: data.event_id,
-            task_id: data.task_id,
-            intent_id: data.intent_id ?? null,
-            state: "PENDING",
-          };
-          if (celeryPollingEnabled) {
-            registerTrack(trackInput);
-          } else if (!investigationHealthLoaded) {
-            pendingCeleryTracksRef.current.push(trackInput);
-          }
-          const showCeleryAcceptedToast =
-            celeryPollingEnabled || !investigationHealthLoaded;
-          if (showCeleryAcceptedToast) {
-            message.success(
-              withResponse
-                ? `事件 ${eventId} 已受理完整调查（task: ${data.task_id}）`
-                : `事件 ${eventId} 已受理仅分析调查（task: ${data.task_id}）`,
-            );
-          } else {
-            message.success(
-              withResponse
-                ? `事件 ${eventId} 已触发完整调查（含处置方案）`
-                : `事件 ${eventId} 已触发仅分析调查`,
-            );
-          }
-        } else {
-          message.success(
-            withResponse
-              ? `事件 ${eventId} 已触发完整调查（含处置方案）`
-              : `事件 ${eventId} 已触发仅分析调查`,
-          );
+        const track = acceptedTask(res.data, eventId);
+        refreshSoon();
+        if (!track) {
+          message.error("调查回执与事件、任务模式或轮次不匹配，请刷新后核对");
+          return;
         }
+        registerTrack(track);
+        const mode = withResponse ? "完整调查（含处置方案）" : "仅分析调查";
+        const channel = track.task_mode === "celery" ? "Celery" : "后台任务";
+        message.success(`事件 ${eventId} 已受理${mode}（${channel}）`);
       } catch (err: unknown) {
+        refreshSoon();
         if (
           err instanceof ApiError &&
           (err.error_code === "investigation_in_progress" ||
             err.error_code === "conflict")
         ) {
           message.warning(`事件 ${eventId} 已在研判流程中，请勿重复触发。`);
+        } else if (err instanceof ApiError && err.error_code === "investigation_preview_changed") {
+          message.warning("调查证据或策略已变更，请重新预览后再提交。");
         } else if (err instanceof ApiError && err.error_code === "full_loop_unavailable") {
-          message.error("当前部署为 analysis_only 模式，无法发起完整调查。");
+          message.error("当前事件或部署仅支持 analysis_only 模式，无法发起完整调查。");
         } else {
           // Fallback: any other failure (503 task_unavailable, validation,
           // 5xx, unexpected) must be visible — a silent failure looks like the
@@ -435,26 +405,15 @@ export default function EventListPage() {
         });
       }
     },
-    [message, celeryPollingEnabled, investigationHealthLoaded, registerTrack],
+    [message, registerTrack, refreshSoon],
   );
 
-  const handleTrigger = useCallback(
-    (eventId: string) => {
-      setPendingInvestigateEventId(eventId);
-      setIncludeResponseExecution(false);
-      setGenerateReport(true);
-      setInvestigateModalOpen(true);
-    },
-    [],
-  );
-
-  const handleConfirmInvestigate = useCallback(async () => {
-    const eventId = pendingInvestigateEventId;
-    if (!eventId) return;
-    setInvestigateModalOpen(false);
-    setPendingInvestigateEventId(null);
-    await runInvestigation(eventId, includeResponseExecution, generateReport);
-  }, [pendingInvestigateEventId, includeResponseExecution, generateReport, runInvestigation]);
+  const handleConfirmInvestigate = async () => {
+    if (!capability || capability.event_id !== pendingInvestigateEventId || !canAnalyze ||
+        (includeResponseExecution && !fullLoopAvailable)) return;
+    closeModal();
+    await runInvestigation(capability, includeResponseExecution, generateReport);
+  };
 
   const handleRowClick = useCallback(
     (eventId: string) => {
@@ -581,7 +540,7 @@ export default function EventListPage() {
             onPageChange={handlePageChange}
             onTriggerInvestigation={handleTrigger}
             triggeringIds={triggeringIds}
-            celeryTracksByEventId={tracksByEventId}
+            tracksByEventId={tracksByEventId}
             onRowClick={handleRowClick}
           />
         </Card>
@@ -594,6 +553,7 @@ export default function EventListPage() {
           refresh={groupRefresh}
           onPageChange={handlePageChange}
           onInvestigate={handleTrigger}
+          tracksByEventId={tracksByEventId}
           triggeringIds={triggeringIds}
           onDetail={handleRowClick}
         />
@@ -601,27 +561,47 @@ export default function EventListPage() {
 
       <Modal
         title="选择调查模式"
-        open={investigateModalOpen}
-        onCancel={() => {
-          setInvestigateModalOpen(false);
-          setPendingInvestigateEventId(null);
-        }}
+        open={pendingInvestigateEventId !== null}
+        onCancel={closeModal}
+        okButtonProps={{ disabled: !canAnalyze || (includeResponseExecution && !fullLoopAvailable) }}
         onOk={() => void handleConfirmInvestigate()}
         okText="开始调查"
         cancelText="取消"
         data-testid="investigate-mode-modal"
       >
-        <Typography.Paragraph type="secondary">
-          默认「仅分析」会生成报告并在分析完成后尝试 CLOSED（可取消勾选「同时生成分析报告」，关闭后调查停在
-          REPORTING），也不会产生待审批动作；「分析并生成处置方案」
-          会继续进入 ResponseAgent 与审批流程（L2+ 或策略要求审批的处置动作会进入待审批）。
-        </Typography.Paragraph>
+        {capabilityError ? (
+          <div role="alert">
+            {capabilityError}
+            <AntButton type="link" onClick={() => pendingInvestigateEventId && void handleTrigger(pendingInvestigateEventId)}>
+              重试
+            </AntButton>
+          </div>
+        ) : !capability ? (
+          <Typography.Paragraph role="status">正在核对此事件的调查能力…</Typography.Paragraph>
+        ) : capability.active_task ? (
+          <Typography.Paragraph role="status">此事件已受理调查，正在跟踪任务进度。</Typography.Paragraph>
+        ) : !canAnalyze ? (
+          <Typography.Paragraph type="warning" role="alert">此事件暂不可调查。</Typography.Paragraph>
+        ) : (
+          <Typography.Paragraph type="secondary">
+            仅分析会收集证据并评估风险。生成处置方案还会进入响应与审批流程，执行权限由后端再次核对。
+          </Typography.Paragraph>
+        )}
+        {capability && <div style={{ marginBottom: 10 }}>
+          <Space wrap>
+            <AdapterStatus channel={capability} />
+            <Typography.Text>执行方式 · {capability.task_mode === "celery" ? "Celery" : "后台任务"}</Typography.Text>
+          </Space>
+        </div>}
+        {capability && capability.disabled_reasons.length > 0 && (
+          <Typography.Paragraph type="secondary">{capability.disabled_reasons.join("、")}</Typography.Paragraph>
+        )}
         <Radio.Group
           value={includeResponseExecution ? "full" : "analysis_only"}
           onChange={(e) => setIncludeResponseExecution(e.target.value === "full")}
         >
           <Space direction="vertical">
-            <Radio value="analysis_only" data-testid="investigate-mode-analysis-only">
+            <Radio value="analysis_only" disabled={!canAnalyze} data-testid="investigate-mode-analysis-only">
               仅分析（默认）
             </Radio>
             <Radio
@@ -630,17 +610,15 @@ export default function EventListPage() {
               data-testid="investigate-mode-full-loop"
             >
               分析并生成处置方案
-              {!fullLoopAvailable
-                ? investigationHealthFailed
-                  ? "（调查健康检查失败）"
-                  : investigationHealth?.orchestration_mode === "analysis_only"
-                    ? "（当前 ORCHESTRATION_MODE=analysis_only 不可用）"
-                    : "（完整调查暂不可用）"
-                : ""}
+              {capability && !fullLoopAvailable &&
+                (capability.orchestration_mode === "analysis_only"
+                  ? "（当前 ORCHESTRATION_MODE=analysis_only 不可用）"
+                  : "（当前事件不支持）")}
             </Radio>
           </Space>
         </Radio.Group>
         <Checkbox
+          disabled={!canAnalyze}
           checked={generateReport}
           onChange={(e) => setGenerateReport(e.target.checked)}
           style={{ marginTop: 12 }}
@@ -651,14 +629,14 @@ export default function EventListPage() {
             （默认开启；关闭则调查停在 REPORTING，不会 CLOSED）
           </Typography.Text>
         </Checkbox>
-        {investigationHealth?.approval_policy_version ? (
+        {capability?.approval_policy_version ? (
           <Typography.Paragraph
             type="secondary"
             style={{ marginTop: 12, marginBottom: 0 }}
             data-testid="investigation-policy-version"
           >
-            审批策略版本：{investigationHealth.approval_policy_version}
-            {investigationHealth.auto_response_enabled ? " · 自动响应已启用" : ""}
+            审批策略版本：{capability.approval_policy_version}
+            {fullLoopAvailable && capability.auto_response_enabled ? " · 自动响应已启用" : ""}
           </Typography.Paragraph>
         ) : null}
       </Modal>

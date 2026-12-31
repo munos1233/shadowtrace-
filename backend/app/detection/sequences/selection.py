@@ -2,21 +2,24 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from datetime import timedelta
-from typing import Any
+from collections.abc import Iterator
+from datetime import datetime, timedelta
 
+from app.detection.sequences.evidence import Point
 from app.detection.sequences.privileges import assessed
 from app.detection.sequences.releases import (
     ACCOUNT_EXFIL_SEQUENCE_V1,
     GEO_SENSITIVE_SEQUENCE_V1,
+    SequenceRelease,
     eligible_rows,
     eligible_step,
 )
 from app.detection.sequences.risk import HISTORY_BONUS, score_chain
 from app.detection.sequences.volume import UploadIndex, compatible, expand, metered, task
+from app.models.behavior_observation import BehaviorObservation
 
 
-def _rank(chain, release):
+def _rank(chain: list[Point], release: SequenceRelease) -> tuple[int, int]:
     # 同一分区的信任加分、端侧绑定加分对各链相同。历史偏离是唯一与读取量
     # 有关的动态项，保留所有有机会在应用历史后胜出的链。
     score = score_chain(chain, release, trusted=False)[0]
@@ -31,11 +34,17 @@ def _rank(chain, release):
     return score, amount if type(amount) is int else 0
 
 
-def _paths(rows, release, window, *, steps=None):
+def _paths(
+    rows: list[Point],
+    release: SequenceRelease,
+    window: float,
+    *,
+    steps: tuple[dict[str, object], ...] | None = None,
+) -> Iterator[list[Point]]:
     # 各种权限方向与等级的可达性分别计算，避免迟到的弱变更挤掉有效授权。
     if steps is None and len(release.sequence_steps) == 4:
-        variants = defaultdict(list)
-        common = []
+        variants: defaultdict[tuple[str | None, str | None], list[Point]] = defaultdict(list)
+        common: list[Point] = []
         for r in rows:
             if r.action == "privilege_change":
                 a = r.normalized_attributes
@@ -43,13 +52,13 @@ def _paths(rows, release, window, *, steps=None):
             else:
                 common.append(r)
         for variant in variants.values():
-            yield from _paths([*common, *variant], release, window, steps=release.sequence_steps)
+            yield from _paths(common + variant, release, window, steps=release.sequence_steps)
         return
     # 从每条读取（无读取时从终步）向前取最晚可达前缀。更早前驱无法使
     # 过期的相邻间隔或总窗重新有效。严格不等排除同一时刻的虚假先后。
     actions = [step["action"] for step in steps or release.sequence_steps]
-    by_action = defaultdict(list)
-    scoped = defaultdict(list)
+    by_action: defaultdict[object, list[Point]] = defaultdict(list)
+    scoped: defaultdict[tuple[object, str | None], list[Point]] = defaultdict(list)
     for row in rows:
         by_action[row.action].append(row)
         scoped[row.action, task(row)].append(row)
@@ -58,11 +67,11 @@ def _paths(rows, release, window, *, steps=None):
     span = timedelta(seconds=window)
     pivot = len(actions) - (2 if uploads else 1)
 
-    def clock(row):
+    def clock(row: Point) -> datetime:
         return row.observed_at
 
     # 读取引用的授权不能被稍后另一笔同等级授权覆盖。按授权标识直接取证。
-    if len(actions) == 4:
+    if len(actions) == 4 and uploads is not None:
         linked = {
             row.normalized_attributes["grant_alias"]: row
             for row in by_action["privilege_change"]
@@ -115,10 +124,10 @@ def _paths(rows, release, window, *, steps=None):
             for _, upload, run in uploads.after(point, scope):
                 end = clock(upload)
                 if end - clock(point) <= gap and end - clock(path[0]) <= span:
-                    yield [*path, uploads.point(upload, run)]
+                    yield path + [uploads.point(upload, run)]
 
 
-def paired_paths(context):
+def paired_paths(context: list[BehaviorObservation]) -> Iterator[list[BehaviorObservation]]:
     # 已同时命中两条短规则时，单独用原有规则条件验证共同登录、读取、上传。
     # 不能因较早的微量新地址上传挤掉原本可达的大额非新地址上传。
     geo, account = GEO_SENSITIVE_SEQUENCE_V1, ACCOUNT_EXFIL_SEQUENCE_V1
@@ -134,17 +143,19 @@ def paired_paths(context):
     )
 
 
-def _refs(chain):
+def _refs(chain: list[Point]) -> tuple[str, ...]:
     return tuple(o.observation_id for o in chain)
 
 
-def select_evidence(rows, release, window, triggers):
+def select_evidence(
+    rows: list[Point], release: SequenceRelease, window: float, triggers: list[list[Point]]
+) -> Iterator[tuple[list[Point], list[Point]]]:
     """返回实际选证与对应的触发链。输入为同一主体已准入的有序去重步骤。"""
     triggers = [assessed(chain) for chain in triggers if compatible(chain)]
     # 同分优先复用原触发，避免凭空拆分独立命中。每个整数分值只存一个代表。
-    winners: dict[int, tuple[int, list[Any]]] = {}
+    winners: dict[int, tuple[int, list[Point]]] = {}
 
-    def consider(chain):
+    def consider(chain: list[Point]) -> None:
         score, quantity = _rank(chain, release)
         if score not in winners or quantity > winners[score][0]:
             winners[score] = quantity, chain
@@ -182,4 +193,4 @@ def select_evidence(rows, release, window, triggers):
                     _, trigger = selected.pop(original)
         selected[refs] = path, trigger
     for path, trigger in selected.values():
-        yield [*path[:-1], expand(path[-1])], [*trigger[:-1], expand(trigger[-1])]
+        yield path[:-1] + [expand(path[-1])], trigger[:-1] + [expand(trigger[-1])]

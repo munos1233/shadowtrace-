@@ -11,6 +11,7 @@ import {
 import { approveAction, rejectAction } from "../services/eventApi";
 import { socketClient } from "../services/socketClient";
 import type { SocketEvent } from "../types/socket";
+import { ApprovalReceiptError, hasApprovalId, matchesDecision, type ApprovalMode } from "../utils/approvalDecision";
 
 export interface ApprovalDecisionBody {
   approval_id?: string;
@@ -61,12 +62,14 @@ interface ApprovalState {
   _applySocketEvent: (event: SocketEvent) => void;
 }
 
-function removeDecision(queue: Queue, id: string): Queue {
-  const found = queue.items.some((action) => action.action_id === id);
+function invalidateDecision(queue: Queue, id: string, active: boolean, approvalId?: string): Queue {
+  // Socket 通知没有轮次，只让当前页失效并重读。隐藏页不再轮询，需清除旧缓存。
+  const items = queue.items.filter((row) =>
+    row.action_id !== id || (approvalId ? row.approval_id !== approvalId : active));
   return {
     ...queue,
-    items: queue.items.filter((action) => action.action_id !== id),
-    total: found ? Math.max(0, queue.total - 1) : queue.total,
+    items,
+    total: Math.max(0, queue.total - (queue.items.length - items.length)),
     loading: false,
     invalidated: true,
   };
@@ -88,17 +91,35 @@ export const useApprovalStore = create<ApprovalState>((set, get) => {
     set({ _refreshTimer: timer });
   }
 
-  function decided(id: string, eventId?: string) {
+  function decided(id: string, eventId?: string, approvalId?: string) {
     const { eventScope, approvalDeadlines, eventQueue, globalQueue } = get();
     const affectsScope = !eventId || eventId === eventScope;
     const deadlines = { ...approvalDeadlines };
-    delete deadlines[id];
+    const globalNext = invalidateDecision(globalQueue, id, !eventScope, approvalId);
+    const eventNext = affectsScope ? invalidateDecision(eventQueue, id, !!eventScope, approvalId) : eventQueue;
+    const stillPending = (row: PendingApproval) => row.action_id === id;
+    if (![globalNext, eventNext].some((queue) => queue.items.some(stillPending))) delete deadlines[id];
     set({
       approvalDeadlines: deadlines,
-      globalQueue: removeDecision(globalQueue, id),
-      eventQueue: affectsScope ? removeDecision(eventQueue, id) : eventQueue,
+      globalQueue: globalNext,
+      eventQueue: eventNext,
     });
     if (!eventScope || affectsScope) scheduleRefresh();
+  }
+
+  async function decide(mode: ApprovalMode, actionId: string, body: ApprovalDecisionBody) {
+    const { approval_id, decision_id } = body;
+    if (!hasApprovalId(approval_id) || !hasApprovalId(decision_id)) {
+      throw new Error("审批轮次或决定标识无效，请刷新。");
+    }
+    const send = mode === "approve" ? approveAction : rejectAction;
+    const response = await send(actionId, body);
+    if (response?.status !== 200 || !matchesDecision(actionId, mode, response.data)
+      || response.data.decision_id !== decision_id) {
+      throw new ApprovalReceiptError();
+    }
+    decided(actionId, undefined, approval_id);
+    return response.data;
   }
 
   return {
@@ -172,17 +193,8 @@ export const useApprovalStore = create<ApprovalState>((set, get) => {
       return request;
     },
 
-    async approve(actionId, body) {
-      const { data } = await approveAction(actionId, body);
-      decided(actionId);
-      return data;
-    },
-
-    async reject(actionId, body) {
-      const { data } = await rejectAction(actionId, body);
-      decided(actionId);
-      return data;
-    },
+    approve: (actionId, body) => decide("approve", actionId, body),
+    reject: (actionId, body) => decide("reject", actionId, body),
 
     initGlobalListener() {
       socketClient.connect();
@@ -244,7 +256,7 @@ export function currentApproverDisplay(): string {
   return (
     import.meta.env.VITE_AUTH_SUBJECT ??
     import.meta.env.VITE_APPROVER_DISPLAY ??
-    "审批员 (dev)"
+    "当前登录用户（服务端核验）"
   );
 }
 
@@ -272,18 +284,21 @@ export function formatDispositionPreview(
   if (!ref || Object.keys(ref).length === 0) return "—";
   const parts: string[] = [];
   for (const key of [
+    "source_product",
+    "connector_id",
+    "source_kind",
+    "source_object_type",
+    "source_object_id",
     "source_record_id",
     "object_type",
     "object_id",
     "field",
-    "value",
   ]) {
     const val = ref[key];
-    if (val !== undefined && val !== null && val !== "") {
+    if ((typeof val === "string" && val !== "") || typeof val === "number") {
       parts.push(`${key}=${String(val)}`);
     }
   }
   if (parts.length > 0) return parts.join("; ");
-  const raw = JSON.stringify(ref);
-  return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw;
+  return "未提供可展示的来源标识";
 }

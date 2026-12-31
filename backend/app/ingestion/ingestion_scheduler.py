@@ -1,4 +1,4 @@
-"""Mock XDR ingestion scheduler — wraps ``SourceIngester.poll()`` (ISSUE-107 / #611).
+"""Registered source ingestion scheduler — wraps ``SourceIngester.poll()`` (ISSUE-107 / #611).
 
 Poll logic, watermark, and checkpoint semantics live in ``SourceIngester`` only.
 This module adds scheduling guards, advisory locking, and optional Redis counters.
@@ -53,7 +53,7 @@ class IngestionRunResult(BaseModel):
 
 
 class IngestionScheduler:
-    """Run one guarded Mock XDR poll cycle."""
+    """执行已登记来源的单轮轮询。"""
 
     def __init__(
         self,
@@ -101,7 +101,7 @@ class IngestionScheduler:
                 )
                 summary = await ingester.poll(
                     adapter,
-                    _ALL_SOURCE_KINDS,
+                    getattr(adapter, "object_kinds", _ALL_SOURCE_KINDS),
                     batch_size=_DEFAULT_BATCH_SIZE,
                 )
                 await self._record_stats(summary)

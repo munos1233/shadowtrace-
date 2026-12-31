@@ -24,7 +24,7 @@ export default defineConfig({
   workers: 1,
   timeout: 120_000,
   expect: { timeout: 30_000 },
-  reporter: [["list"], ["html", { open: "never", outputFolder: "playwright-report" }]],
+  reporter: [["list"], ["html", { open: "never", outputFolder: path.join(__dirname, "playwright-report") }]],
   globalSetup: path.join(__dirname, "fixtures", "seed.ts"),
   outputDir: path.join(__dirname, "test-results"),
   use: {
@@ -44,6 +44,5 @@ export default defineConfig({
   ],
   metadata: {
     backendBaseUrl: BACKEND_BASE_URL,
-    authToken: AUTH_TOKEN,
   },
 });

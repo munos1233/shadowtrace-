@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import case, func, literal_column, or_, select, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    SQLColumnExpression,
+    case,
+    func,
+    literal_column,
+    or_,
+    select,
+    tuple_,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import InstrumentedAttribute, aliased
+from sqlalchemy.sql.selectable import FromClause
 
 from app.db import models as orm
 
@@ -69,7 +80,7 @@ async def reserve(
     return result
 
 
-def current_evidence(ids):
+def current_evidence(ids: SQLColumnExpression[Any]) -> ColumnElement[bool]:
     """即使消费者尚未赶上，更正已提交的旧证据也不能用于当前研判。"""
     evidence = func.jsonb_array_elements_text(ids).table_valued("value")
     row = orm.BehaviorObservation
@@ -97,23 +108,23 @@ def current_evidence(ids):
     return active
 
 
-def _move_conflict(evidence):
+def _move_conflict(evidence: FromClause) -> ColumnElement[bool]:
     """反证已提交而消费者尚未发布时也隐藏失效对象链，只对改名步骤做索引探测。"""
     obs = orm.BehaviorObservation
     peer = aliased(obs, name="other_move")
     newer = aliased(obs)
     # 与 ix_probe_fact_link 的表达式相同，索引召回后仍比较完整对象、观察者和配对。
-    boot = literal_column(
+    boot: ColumnElement[str] = literal_column(
         "coalesce(nullif(other_move.normalized_attributes->>'boot_id',''),"
         "other_move.normalized_attributes#>>'{attributes,boot_id}')"
     )
-    link = literal_column(
+    link: ColumnElement[str] = literal_column(
         "left(coalesce(other_move.normalized_attributes#>>'{attributes,conn_id}',"
         "other_move.normalized_attributes#>>'{attributes,fileObjectId}'),512)"
     )
     a, b = obs.normalized_attributes, peer.normalized_attributes
 
-    def value(data, field):
+    def value(data: InstrumentedAttribute[dict[str, Any]], field: str) -> ColumnElement[str]:
         return func.coalesce(data[field].astext, data[("attributes", field)].astext)
 
     return (
@@ -171,11 +182,11 @@ def _move_conflict(evidence):
     )
 
 
-def current_candidate():
+def current_candidate() -> ColumnElement[bool]:
     # 两种来源引用都要检查。旧候选可能没有有序列表，JSON null 不当作数组展开。
     provenance = orm.CandidateDetection.provenance
 
-    def check(ids):
+    def check(ids: ColumnElement[Any]) -> ColumnElement[bool]:
         array = case((func.jsonb_typeof(ids) == "array", ids))
         refs = func.jsonb_array_elements_text(array).table_valued("value")
         obs = orm.BehaviorObservation
@@ -217,7 +228,9 @@ def current_candidate():
     )
 
 
-async def archive_cross(db, row, revision, reason):
+async def archive_cross(
+    db: AsyncSession, row: orm.CrossDomainIncident, revision: int, reason: str
+) -> None:
     # 必须先冻结旧候选，才能更新同一有序引用的策略或回收在线索引。
     candidate = orm.CandidateDetection
     ids = sorted(set(row.candidate_ids or []))
@@ -276,12 +289,17 @@ async def archive_cross(db, row, revision, reason):
 
 
 def archive(
-    db: AsyncSession, row: orm.CrossDomainIncident, revision: int, reason: str, *, frozen=None
+    db: AsyncSession,
+    row: orm.CrossDomainIncident,
+    revision: int,
+    reason: str,
+    *,
+    frozen: dict[str, Any] | None = None,
 ) -> None:
     if row.publication_version >= revision:
         raise StaleSnapshot()
     # 仅冻结已公开的案件字段和证据引用。原始观察、人工结论保留各自的访问边界。
-    snapshot_body = {} if frozen is None else {"candidate_evidence": frozen}
+    snapshot_body: dict[str, Any] = {} if frozen is None else {"candidate_evidence": frozen}
     for field in row.__table__.columns:
         if field.name == "weak_context":
             continue

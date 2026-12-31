@@ -11,7 +11,9 @@ import json
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.audit_export import legacy_identity_v1 as legacy
 from app.audit_export.contract import EXCEPTIONS as _EXCEPTIONS
+from app.audit_export.identity import PlatformIdentity, SessionBindingV2
 from app.models.behavior_observation import BehaviorEntityRef
 
 ACCOUNT_AUDIT = "account_audit"
@@ -33,27 +35,51 @@ _CATEGORIES = {
 }
 
 
+LocalUser = int | tuple[str, str]
+
+
+def local_user(attrs: dict[str, Any]) -> LocalUser | None:
+    """本地身份只在命名空间和设备内比较，旧版数字与新版字符串绝不相等。"""
+    binding = attrs.get("binding")
+    if isinstance(binding, dict) and "identity_version" in binding:
+        if binding["identity_version"] == 2 and legacy.USER_FIELD not in attrs:
+            try:
+                signed = SessionBindingV2.model_validate(binding)
+            except ValueError:
+                return None
+            return signed.namespace, signed.local_user_id
+        if binding["identity_version"] != 1:
+            return None
+    return legacy.local_user(attrs)
+
+
 def process_key(device: str, attrs: dict[str, Any]) -> str | None:
-    """与签发声明使用完全相同的进程身份；不从包名或网络地址推导。"""
-    nested = attrs.get("attributes") if isinstance(attrs.get("attributes"), dict) else {}
-    data = {**nested, **attrs}
-    keys = (
-        "boot_id",
-        "process_observer_id",
-        "uid",
-        "pid",
-        "process_start_ticks",
-        "process_exec_generation",
-    )
-    values = [data.get(k) for k in keys]
-    if not device or not all(isinstance(v, str) and v for v in values[:2]):
+    """仅用于唤醒相关会话。强关联还要由上下文查询核验来源与全部代次字段。"""
+    nested = attrs.get("attributes")
+    if not isinstance(nested, dict):
+        nested = {}
+    if "platform_identity" in attrs:
+        # 适配连接名与设备可以不同，设备必须由适配器明确声明。
+        explicit_device = attrs.get("device_id")
+        if not isinstance(explicit_device, str) or not explicit_device:
+            return None
+        try:
+            return PlatformIdentity.model_validate(attrs["platform_identity"]).process_key(
+                explicit_device
+            )
+        except ValueError:
+            return None
+    if "identity_version" in attrs:
+        try:
+            return SessionBindingV2.model_validate(attrs).process_key(device)
+        except ValueError:
+            return None
+    if "identity_version" in nested or "platform_identity" in nested:
         return None
-    if not all(type(v) is int and v > 0 for v in values[2:]) or values[2] < 200000:
-        return None
-    return _fingerprint(json.dumps([device, *values], separators=(",", ":")))
+    return legacy.process_key(device, {**nested, **attrs})
 
 
-def _exception_reason(name, action, source):
+def _exception_reason(name: str, action: str, source: dict[str, Any]) -> str:
     if name == "shared_device":
         return "device_shared" if action in _LOGIN else "action_mismatch"
     if name in ("vpn", "legitimate_roam", "shared_egress"):
@@ -105,7 +131,7 @@ def _exception_reason(name, action, source):
     return "outside_window"
 
 
-def _alias(source, kind, value):
+def _alias(source: dict[str, Any], kind: str, value: object) -> str:
     # 给工作台展示租户与信任域内的脱敏别名，不回传实际资源及地址。
     authority = (
         ("realm", source["audit_realm"])
@@ -120,7 +146,7 @@ def _alias(source, kind, value):
 
 
 def project_audit_source(
-    product: str, normalized: dict[str, Any], *, verified=False
+    product: str, normalized: dict[str, Any], *, verified: bool = False
 ) -> dict[str, Any]:
     """Return observation attributes. Action stays absent until every required field is present."""
     accounts = _accounts(normalized)
@@ -233,9 +259,9 @@ def project_audit_source(
     if device and (product == ACCOUNT_AUDIT or verified):
         projected["trusted_device_fingerprint"] = _fingerprint(device)
         # 必须是账号审计显式提供的设备本地用户。业务账号、UID、包名均不换算。
-        local_user = normalized.get("ohos_user_id")
-        if type(local_user) is int and 0 <= local_user <= 2**31 - 1:
-            projected["ohos_user_id"] = local_user
+        user = local_user(normalized)
+        if isinstance(user, int):
+            projected[legacy.USER_FIELD] = user
     destination = _text(normalized.get("destination"))
     if destination and product == UPLOAD_AUDIT:
         projected["destination_fingerprint"] = _fingerprint(destination)
@@ -273,7 +299,7 @@ def project_audit_source(
             and destination
             and direction in _DIRECTIONS
         ):
-            reason = None
+            review_reason: str | None = None
             if "result" in normalized and not isinstance(normalized["result"], str):
                 return projected
             if result in ("failure", "denied"):
@@ -284,17 +310,17 @@ def project_audit_source(
                 # 同时缺传输量和结果时只留观察，尚无证据支持一次上传尝试。
                 return projected
             if result != "success":
-                reason = "result_unconfirmed"
+                review_reason = "result_unconfirmed"
             elif verified and projected.get("volume_kind") == "retry":
                 # 重试保留凭证，既不新增字节，也不把重试时刻当作一次独立成功。
-                reason = "repeated_part"
+                review_reason = "repeated_part"
             elif not quantity:
-                reason = "quantity_unknown"
+                review_reason = "quantity_unknown"
             elif projected.get("upload_bytes", 0) <= 1 and projected.get("object_count", 0) <= 1:
-                reason = "minimal_volume"
-            if reason:
+                review_reason = "minimal_volume"
+            if review_reason:
                 projected.update(
-                    action="egress_review", category="transfer_review", review_reason=reason
+                    action="egress_review", category="transfer_review", review_reason=review_reason
                 )
                 return projected
     if verified and requested == "sensitive_access" and projected.get("object_class") == "ordinary":

@@ -17,7 +17,9 @@ Usage (host, against a running stack)::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -58,6 +60,27 @@ class DynamicEvalApiError(RuntimeError):
     """HTTP / contract failure during dynamic eval."""
 
 
+def _identifier(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        raise DynamicEvalApiError(f"missing or invalid {name}")
+    return value
+
+
+def demo_capability(client: DynamicEvalClient, event_id: str) -> dict[str, Any]:
+    """模拟标识和操作者权限均取自目标事件，不能从部署配置推断。"""
+    _identifier(event_id, "event_id")
+    view = client.get_json(f"/api/v1/events/{event_id}/investigation-capability")
+    if (
+        not isinstance(view, dict)
+        or view.get("event_id") != event_id
+        or view.get("configured") is not True
+        or view.get("simulated") is not True
+        or view.get("can_review_evidence") is not True
+    ):
+        raise DynamicEvalApiError(f"not an authorized simulation event: {event_id}")
+    return view
+
+
 def unwrap_event_detail_payload(
     payload: Any,
     *,
@@ -86,8 +109,7 @@ def unwrap_event_detail_payload(
 
     if expected_event_id is not None and event_id != expected_event_id:
         raise DynamicEvalApiError(
-            f"event_id mismatch for GET detail: expected {expected_event_id!r}, "
-            f"got {event_id!r}"
+            f"event_id mismatch for GET detail: expected {expected_event_id!r}, got {event_id!r}"
         )
     return event
 
@@ -143,14 +165,10 @@ class DynamicEvalClient:
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     payload = {"raw": raw.decode("utf-8", errors="replace")}
                 if exc.code >= 500 and attempt < max_retries:
-                    last_exc = DynamicEvalApiError(
-                        f"HTTP {exc.code} {method} {path}: {payload}"
-                    )
+                    last_exc = DynamicEvalApiError(f"HTTP {exc.code} {method} {path}: {payload}")
                     time.sleep(2**attempt)
                     continue
-                raise DynamicEvalApiError(
-                    f"HTTP {exc.code} {method} {path}: {payload}"
-                ) from exc
+                raise DynamicEvalApiError(f"HTTP {exc.code} {method} {path}: {payload}") from exc
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 last_exc = exc
                 if attempt < max_retries:
@@ -182,11 +200,15 @@ def is_human_gated_action(action: dict[str, Any]) -> bool:
 def select_pending_actions(actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deterministic pending human-gated actions (L2 preferred, then by id)."""
     pending = [a for a in actions if is_human_gated_action(a)]
+    if (
+        any(type(a.get("plan_revision")) is not int or a["plan_revision"] < 1 for a in pending)
+        or len({a["plan_revision"] for a in pending}) > 1
+    ):
+        raise DynamicEvalApiError("mixed or invalid plan revisions")
     return sorted(
         pending,
         key=lambda a: (
             0 if str(a.get("action_level", "")).lower() == "l2" else 1,
-            int(a.get("plan_revision") or 0),
             str(a.get("action_id") or ""),
         ),
     )
@@ -200,6 +222,7 @@ def list_event_actions(
     page_size: int = 50,
 ) -> list[dict[str, Any]]:
     """List actions for *event_id*, walking every page until *total* is reached."""
+    _identifier(event_id, "event_id")
     page = 1
     collected: list[dict[str, Any]] = []
     total: int | None = None
@@ -210,34 +233,67 @@ def list_event_actions(
         path = f"/api/v1/events/{event_id}/actions?{urlencode(params)}"
         payload = client.get_json(path)
         items = payload.get("items") if isinstance(payload, dict) else None
-        if not isinstance(items, list):
-            raise DynamicEvalApiError(
-                f"unexpected actions payload for {event_id}: {payload!r}"
-            )
-        page_items = [item for item in items if isinstance(item, dict)]
-        collected.extend(page_items)
-        if total is None and isinstance(payload, dict) and payload.get("total") is not None:
-            try:
-                total = int(payload["total"])
-            except (TypeError, ValueError) as exc:
-                raise DynamicEvalApiError(
-                    f"invalid actions total for {event_id}: {payload.get('total')!r}"
-                ) from exc
-        if total is not None and len(collected) >= total:
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise DynamicEvalApiError(f"unexpected actions payload for {event_id}: {payload!r}")
+        reported = payload.get("total")
+        if (
+            type(reported) is not int
+            or (total is not None and reported != total)
+            or len(collected) + len(items) > reported
+            or payload.get("page", page) != page
+            or any(item.get("event_id") != event_id for item in items)
+        ):
+            raise DynamicEvalApiError(f"inconsistent actions page for {event_id}")
+        total = reported
+        collected.extend(items)
+        if len(collected) == total:
             return collected
-        if total is None and len(page_items) < page_size:
-            return collected
-        if not page_items:
-            if total is not None and len(collected) < total:
-                raise DynamicEvalApiError(
-                    f"actions pagination truncated for {event_id}: "
-                    f"collected={len(collected)} total={total} empty page={page}"
-                )
-            return collected
+        if not items:
+            raise DynamicEvalApiError(f"actions pagination truncated for {event_id}")
         page += 1
-    raise DynamicEvalApiError(
-        f"actions pagination exceeded 50 pages for {event_id}"
-    )
+    raise DynamicEvalApiError(f"actions pagination exceeded 50 pages for {event_id}")
+
+
+@dataclass(frozen=True)
+class ApprovalTarget:
+    action_id: str
+    approval_id: str
+    action_level: str
+    scope: str
+
+
+def freeze_pending(event_id: str, actions: list[dict[str, Any]]) -> tuple[ApprovalTarget, ...]:
+    """冻结本次选择，批内任一行无效时禁止提交整批。"""
+    targets = []
+    action_ids: set[str] = set()
+    approval_ids: set[str] = set()
+    for action in select_pending_actions(actions):
+        action_id = _identifier(action.get("action_id"), "action_id")
+        approval_id = _identifier(action.get("approval_id"), "approval_id")
+        if (
+            action_id in action_ids
+            or approval_id in approval_ids
+            or action.get("event_id") != event_id
+            or action.get("superseded_by_revision") is not None
+            or action.get("provider_name") != "mock_xdr"
+            or action.get("action_category") != "response"
+            or not action.get("action_fingerprint")
+            or not action.get("tool_name")
+        ):
+            raise DynamicEvalApiError(f"invalid demo approval for {event_id}: {action_id}")
+        action_ids.add(action_id)
+        approval_ids.add(approval_id)
+        # 用完整行校验同一轮中的目标、参数、计划版本和执行主体，忽略 JSON 键顺序。
+        encoded = json.dumps(action, sort_keys=True, separators=(",", ":")).encode()
+        targets.append(
+            ApprovalTarget(
+                action_id,
+                approval_id,
+                action.get("action_level", ""),
+                hashlib.sha256(encoded).hexdigest(),
+            )
+        )
+    return tuple(targets)
 
 
 def decide_action(
@@ -246,18 +302,92 @@ def decide_action(
     *,
     decision: str,
     comment: str,
-    decision_id: str | None = None,
+    decision_id: str,
+    approval_id: str,
 ) -> dict[str, Any]:
     decision_norm = decision.strip().lower()
     if decision_norm not in {"approve", "reject"}:
         raise ValueError("decision must be 'approve' or 'reject'")
-    body: dict[str, Any] = {"comment": comment}
-    if decision_id:
-        body["decision_id"] = decision_id
+    _identifier(action_id, "action_id")
+    body = {
+        "comment": comment,
+        "decision_id": decision_id,
+        "approval_id": _identifier(approval_id, "approval_id"),
+    }
     resp = client.post_json(f"/api/v1/actions/{action_id}/{decision_norm}", body)
-    if resp.status >= 400:
-        raise DynamicEvalApiError(f"{decision_norm} {action_id} failed: {resp.data}")
-    return resp.data if isinstance(resp.data, dict) else {"raw": resp.data}
+    data = resp.data
+    if (
+        resp.status != 200
+        or not isinstance(data, dict)
+        or data.get("action_id") != action_id
+        or data.get("decision_id") != decision_id
+        or data.get("status") != ("approved" if decision_norm == "approve" else "rejected")
+        or data.get("resume_status") not in (None, "ok", "skipped", "deferred")
+        or data.get("degraded")
+    ):
+        raise DynamicEvalApiError(f"invalid decision or failed resume: {action_id} {approval_id}")
+    return data
+
+
+def _check_demo_operations(
+    client: DynamicEvalClient, view: dict[str, Any], actions: list[dict[str, Any]]
+) -> None:
+    operations = view.get("response_operations")
+    if not isinstance(operations, list) or not operations:
+        raise DynamicEvalApiError("no authorized demo operations")
+    for action in select_pending_actions(actions):
+        tool = action["tool_name"]
+        kind = action.get("target_type")
+        target = action.get("target")
+        if not isinstance(target, str) or not target.strip():
+            raise DynamicEvalApiError("missing response target")
+        if tool != "update_source_event_disposition":
+            if not any(
+                isinstance(op, dict)
+                and op.get("operation_code") == tool
+                and op.get("target_type") == kind
+                for op in operations
+            ):
+                raise DynamicEvalApiError(f"unauthorized operation and target type: {tool}")
+            continue
+        # 终态回写不属于实体工具。分别检查模拟提供方的能力及事件实际来源，
+        # 不把部署级连接器展示 ID 当成具体场景的来源 ID。
+        event_id = view["event_id"]
+        payload = client.get_json("/api/v1/connectors")
+        connectors = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(connectors, list) or not any(
+            isinstance(item, dict)
+            and item.get("simulated") is True
+            and item.get("configured") is True
+            and item.get("source_product") == "mock_xdr"
+            and (item.get("capabilities") or {}).get("EVENT_DISPOSITION") == "SUPPORTED"
+            for item in connectors
+        ):
+            raise DynamicEvalApiError("mock event disposition unavailable")
+        event = unwrap_event_detail_payload(
+            client.get_json(f"/api/v1/events/{event_id}"), expected_event_id=event_id
+        )
+        ref = event.get("creation_source_ref")
+        frozen = action.get("disposition_source_ref")
+        keys = (
+            "source_product",
+            "source_tenant_id",
+            "connector_id",
+            "source_kind",
+            "source_object_id",
+        )
+        if (
+            kind != "source_object"
+            or action.get("execution_phase") != "post_verify"
+            or action.get("execution_owner") != "xdr_managed"
+            or not isinstance(ref, dict)
+            or not isinstance(frozen, dict)
+            or ref.get("source_product") != "mock_xdr"
+            or ref.get("source_object_id") != target
+            or ref.get("connector_id") != view.get("connector_id")
+            or any(not ref.get(k) or frozen.get(k) != ref[k] for k in keys)
+        ):
+            raise DynamicEvalApiError("terminal disposition does not match event source")
 
 
 def approve_or_reject_pending(
@@ -267,25 +397,38 @@ def approve_or_reject_pending(
     decision: str = "approve",
     comment: str = "ISSUE-256 dynamic-eval scripted decision (not approval timeout)",
     decision_id_prefix: str = "dyn-eval",
+    selected: tuple[ApprovalTarget, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Decide all currently waiting human-gated actions for *event_id*."""
-    actions = list_event_actions(client, event_id, status="waiting_approval")
-    pending = select_pending_actions(actions)
+    """仅决定首次选中的模拟审批。遇到撤销、换轮或对象变化时中止。"""
+    if selected is None:
+        selected = freeze_pending(event_id, list_event_actions(client, event_id))
+    if not selected:
+        return []
+    view = demo_capability(client, event_id)
+    actions = list_event_actions(client, event_id)
+    if freeze_pending(event_id, actions) != selected:
+        raise DynamicEvalApiError(f"pending approval selection changed: {event_id}")
+    _check_demo_operations(client, view, actions)
     outcomes: list[dict[str, Any]] = []
-    for idx, action in enumerate(pending):
-        action_id = str(action["action_id"])
-        decision_id = f"{decision_id_prefix}-{event_id}-{idx}-{action_id[-8:]}"
+    decision = decision.strip().lower()
+    for action in selected:
+        # 以审批轮次为幂等边界。列表排序、其他行消失或 HTTP 重试均不改变键。
+        identity = [event_id, action.action_id, action.approval_id, decision]
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        decision_id = f"{decision_id_prefix}-{digest}"
         result = decide_action(
             client,
-            action_id,
+            action.action_id,
             decision=decision,
             comment=comment,
             decision_id=decision_id,
+            approval_id=action.approval_id,
         )
         outcomes.append(
             {
-                "action_id": action_id,
-                "action_level": action.get("action_level"),
+                "action_id": action.action_id,
+                "approval_id": action.approval_id,
+                "action_level": action.action_level,
                 "decision": decision,
                 "api": result,
             }
@@ -347,8 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not outcomes:
             print(
-                "[dynamic-eval-approve] no waiting_approval human-gated actions "
-                f"on {args.event_id}"
+                f"[dynamic-eval-approve] no waiting_approval human-gated actions on {args.event_id}"
             )
         for row in outcomes:
             print(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 PARAMETER = "PERSIST_PARAM_MODIFIED"
 
@@ -22,11 +23,11 @@ _FIELDS = {
 }
 
 
-def _mapping(value):
+def _mapping(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _marked(row):
+def _marked(row: dict[str, Any]) -> bool:
     return (
         row.get("source_event_name") == PARAMETER
         or _mapping(row.get("source")).get("eventName") == PARAMETER
@@ -38,7 +39,7 @@ def _marked(row):
     )
 
 
-def is_parameter(value):
+def is_parameter(value: object) -> bool:
     """兼容冻结事件、来源、行为观察、工作记忆及旧版仅有聚合键的记录。"""
     if not isinstance(value, dict):
         return False
@@ -50,7 +51,7 @@ def is_parameter(value):
     return False
 
 
-def parameter_fields(value: dict) -> dict:
+def parameter_fields(value: dict[str, Any]) -> dict[str, Any]:
     """不递归复制任意原文。观察者、候选与主体始终分开，旧规则不能授予处置权限。"""
     attrs = _mapping(value.get("attributes"))
     frame = _mapping(attrs.get("raw_alert_snapshot")) or value
@@ -130,15 +131,15 @@ def parameter_fields(value: dict) -> dict:
     return result
 
 
-def safe_fields(value):
+def safe_fields(value: dict[str, Any]) -> dict[str, Any]:
     return parameter_fields(value) if is_parameter(value) else value
 
 
-def safe_snapshot(value):
+def safe_snapshot(value: dict[str, Any]) -> dict[str, Any]:
     if not is_parameter(value):
         return value
     # 工作记忆可能同时携带旧的顶层 normalized 和冻结副本，二者不能互相绕过。
-    result = {
+    result: dict[str, Any] = {
         k: value[k]
         for k in (
             "creation_source_ref",
@@ -162,7 +163,7 @@ def safe_snapshot(value):
     return result
 
 
-def safe_context(value):
+def safe_context(value: dict[str, Any]) -> dict[str, Any]:
     if isinstance(value, dict) and is_parameter(value.get("source_snapshot")):
         result = {**value, "source_snapshot": safe_snapshot(value["source_snapshot"])}
         if isinstance(result.get("event"), dict):
@@ -171,7 +172,7 @@ def safe_context(value):
     return value
 
 
-def safe_derived(value, frozen):
+def safe_derived(value: Any, frozen: Any) -> Any:
     """清除旧报告、解释和工作记忆中的原文副本，不就地改动历史对象。"""
     if not is_parameter(frozen):
         return value
@@ -190,7 +191,7 @@ def safe_derived(value, frozen):
                 literals.add(text)
     literals.discard("")
 
-    def project(item, depth):
+    def project(item: Any, depth: int) -> Any:
         if depth > 24:
             return None
         if isinstance(item, str):

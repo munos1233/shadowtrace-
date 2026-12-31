@@ -1,6 +1,6 @@
 # ============================================================================
 # ShadowTrace core docker-compose
-# Core services: postgres, redis, backend, frontend
+# Core development services: postgres, redis, mock-xdr, backend, frontend
 # ============================================================================
 
 services:
@@ -31,6 +31,24 @@ services:
       timeout: 3s
       retries: 10
 
+  # 开发模拟服务独立运行。Mock 读取和回执验证复用同一个内存状态。
+  mock-xdr:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    environment:
+      SKIP_DB_MIGRATE: "true"
+      SEED_PLAYBOOK_RELEASE: "false"
+    command: ["python", "-m", "uvicorn", "app.mock_xdr.api:app", "--host", "0.0.0.0",
+              "--port", "8100", "--workers", "1"]
+    ports:
+      - "127.0.0.1:${MOCK_XDR_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/mock-xdr/v1/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
   backend:
     build:
       context: ..
@@ -43,12 +61,13 @@ services:
       SOURCE_MODE: mock_xdr
       DISPOSITION_MODE: mock_xdr
       DISPOSITION_ADAPTER_KIND: mock
+      DISPOSITION_BASE_URL: http://mock-xdr:8100
       AUTO_INVESTIGATE_ENABLED: "true"
       AUTO_INVESTIGATE_MIN_SEVERITY: high
       NEO4J_ENABLED: "false"
       TASK_MODE: ${TASK_MODE:-background}
       CELERY_BROKER_URL: redis://redis:6379/0
-      DEV_AUTH_TOKENS: '{"bootstrap-token":{"subject":"bootstrap","roles":["analyst","admin","approver","disposition_operator"],"tenant_id":"tenant-a"},"e2e-token":{"subject":"e2e-operator","display_name":"E2E Operator","roles":["analyst","approver"],"tenant_id":"tenant-a"}}'
+      DEV_AUTH_TOKENS: '{"bootstrap-token":{"subject":"bootstrap","roles":["analyst","admin","approver","disposition_operator"],"tenant_id":"tenant-demo"},"e2e-token":{"subject":"e2e-operator","display_name":"E2E Operator","roles":["analyst","approver"],"tenant_id":"tenant-demo"}}'
       SEED_PLAYBOOK_RELEASE: ${SEED_PLAYBOOK_RELEASE:-true}
       PLAYBOOK_REQUIRED: ${PLAYBOOK_REQUIRED:-false}
       CHANGE_WINDOW_BASELINE_PATH: /app/data/organization/change_windows.json
@@ -58,6 +77,8 @@ services:
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:
+      mock-xdr:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       redis:
@@ -72,13 +93,13 @@ services:
   frontend:
     build:
       context: ../frontend
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.demo
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
         VITE_SOCKET_URL: ${VITE_SOCKET_URL:-}
         VITE_DEV_AUTH_TOKEN: ${VITE_DEV_AUTH_TOKEN:-e2e-token}
-        VITE_AUTH_SUBJECT: ${VITE_AUTH_SUBJECT:-bootstrap}
-        VITE_APPROVER_DISPLAY: ${VITE_APPROVER_DISPLAY:-Bootstrap Operator}
+        VITE_AUTH_SUBJECT: ${VITE_AUTH_SUBJECT:-e2e-operator}
+        VITE_APPROVER_DISPLAY: ${VITE_APPROVER_DISPLAY:-E2E Operator}
         VITE_EVENT_CHAT_ENABLED: ${VITE_EVENT_CHAT_ENABLED:-true}
     ports:
       - "${FRONTEND_PORT:-3000}:80"
@@ -106,6 +127,7 @@ services:
       SOURCE_MODE: mock_xdr
       DISPOSITION_MODE: mock_xdr
       DISPOSITION_ADAPTER_KIND: mock
+      DISPOSITION_BASE_URL: http://mock-xdr:8100
       NEO4J_ENABLED: "false"
       TASK_MODE: celery
       CELERY_BROKER_URL: redis://redis:6379/0
@@ -119,7 +141,7 @@ services:
         "python", "-m", "celery",
         "-A", "app.core.celery_app",
         "worker",
-        "-Q", "investigation",
+        "-Q", "investigation,ingestion",
         "-n", "investigation@%h",
         "-c", "2",
         "--prefetch-multiplier=1",

@@ -47,31 +47,33 @@ COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}" \
   COMPOSE_PROFILE="demo" \
   OBS_COMPOSE_FILE="${OBS_COMPOSE_FILE}" \
   BACKEND_PORT="${BACKEND_PORT}" \
-  PYTHON="${PYTHON:-}" \
+  BOOTSTRAP_AUTH_TOKEN="${BOOTSTRAP_AUTH_TOKEN:-bootstrap-token}" \
   bash "${ROOT}/scripts/celery_worker_smoke.sh"
 
 echo "[smoke-demo] ingestion scheduler worker ..."
-scheduler_id="$(compose_cmd ps -q scheduler-worker 2>/dev/null | head -1 || true)"
-if [[ -z "${scheduler_id}" ]]; then
-  echo "[smoke-demo] ERROR: scheduler-worker container not found (run make up-demo)" >&2
+worker_id="$(compose_cmd ps -q worker)"
+if [[ -z "${worker_id}" ]]; then
+  echo "[smoke-demo] ERROR: worker container not found (run make up-demo)" >&2
   exit 1
 fi
-scheduler_host="$(docker exec "${scheduler_id}" hostname)"
-if ! docker exec "${scheduler_id}" python -m celery -A app.core.celery_app inspect ping \
-  -d "ingestion-scheduler@${scheduler_host}" -t 10; then
-  echo "[smoke-demo] ERROR: scheduler-worker celery ping failed" >&2
-  exit 1
-fi
-beat_id="$(compose_cmd ps -q scheduler-beat 2>/dev/null | head -1 || true)"
+worker_host="$(docker exec "${worker_id}" hostname)"
+docker exec "${worker_id}" python -m celery -A app.core.celery_app inspect active_queues \
+  -d "investigation@${worker_host}" -t 10 --json | python3 -c "
+import json, sys
+entries = json.load(sys.stdin)[sys.argv[1]]
+if not {'investigation', 'ingestion'} <= {item['name'] for item in entries}:
+    raise SystemExit('worker must consume both investigation and ingestion')
+" "investigation@${worker_host}"
+beat_id="$(compose_cmd ps -q beat)"
 if [[ -z "${beat_id}" ]]; then
-  echo "[smoke-demo] ERROR: scheduler-beat container not found" >&2
+  echo "[smoke-demo] ERROR: beat container not found" >&2
   exit 1
 fi
-if ! docker exec "${beat_id}" python -c "import pathlib; raise SystemExit(0 if b'beat' in pathlib.Path('/proc/1/cmdline').read_bytes() else 1)"; then
-  echo "[smoke-demo] ERROR: scheduler-beat process not running" >&2
+if ! docker exec "${beat_id}" python -c "import pathlib; raise SystemExit(0 if b'beat' in pathlib.Path('/proc/1/cmdline').read_bytes().split(bytes([0])) else 1)"; then
+  echo "[smoke-demo] ERROR: beat process not running" >&2
   exit 1
 fi
-echo "  ok: scheduler beat + ingestion worker healthy"
+echo "  ok: beat + investigation and ingestion queues healthy"
 
 echo "[smoke-demo] core bootstrap smoke (requires make bootstrap-demo / bootstrap-demo-analysis) ..."
 if ! BACKEND_PORT="${BACKEND_PORT}" FRONTEND_PORT="${FRONTEND_PORT}" MOCK_XDR_PORT="${MOCK_XDR_PORT}" \

@@ -645,7 +645,11 @@ class DetectionRuleRuntimeService:
         )
 
     async def list_weak_contexts(
-        self, source_tenant_id: str, *, package_id=None, detection_scope_id=None
+        self,
+        source_tenant_id: str,
+        *,
+        package_id: str | None = None,
+        detection_scope_id: str | None = None,
     ) -> list[dict[str, object]]:
         async with self._session_factory() as session:
             note = orm.SequenceWeakContext
@@ -657,13 +661,22 @@ class DetectionRuleRuntimeService:
                 if not package or package.source_tenant_id != source_tenant_id:
                     return []
                 from sqlalchemy import tuple_
+
                 keys = [
-                    (r["detection_scope_id"], r["rule_id"], r["rule_version"],
-                     r["match_criteria"]["sequence_hash"])
-                    for r in package.rules if r.get("operator") == "event_sequence"
+                    (
+                        r["detection_scope_id"],
+                        r["rule_id"],
+                        r["rule_version"],
+                        r["match_criteria"]["sequence_hash"],
+                    )
+                    for r in package.rules
+                    if r.get("operator") == "event_sequence"
                 ]
-                filters.append(tuple_(note.detection_scope_id, note.rule_id, note.rule_version,
-                                      note.sequence_hash).in_(keys))
+                filters.append(
+                    tuple_(
+                        note.detection_scope_id, note.rule_id, note.rule_version, note.sequence_hash
+                    ).in_(keys)
+                )
             rows = list(
                 await session.scalars(
                     select(orm.SequenceWeakContext)

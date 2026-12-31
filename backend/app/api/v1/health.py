@@ -140,9 +140,13 @@ async def live() -> dict[str, str]:
 
 @router.get("/ready")
 @router.get("/health")
-async def ready(settings: Annotated[Settings, Depends(get_settings)], response: Response) -> dict[str, str]:
-    ok = (await check_postgres(settings.database_url) == "ok"
-          and await check_redis(settings.redis_url) == "ok")
+async def ready(
+    settings: Annotated[Settings, Depends(get_settings)], response: Response
+) -> dict[str, str]:
+    ok = (
+        await check_postgres(settings.database_url) == "ok"
+        and await check_redis(settings.redis_url) == "ok"
+    )
     response.status_code = 200 if ok else 503
     return {"status": "ok" if ok else "unavailable"}
 
@@ -150,7 +154,7 @@ async def ready(settings: Annotated[Settings, Depends(get_settings)], response: 
 @router.get("/ops/correlation")
 async def correlation(
     response: Response, principal: Annotated[Principal, require_roles(ROLE_ADMIN)]
-) -> dict:
+) -> dict[str, Any]:
     """按需读取关联积压，不等待模型或其他健康探测。"""
     from app.db.session import get_session_factory
     from app.services.correlation_health import snapshot
@@ -169,7 +173,7 @@ async def weak_references(
     principal: Annotated[Principal, require_roles(ROLE_ADMIN)],
     after: Annotated[str | None, Query(max_length=256)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
-) -> dict:
+) -> dict[str, Any]:
     from app.db.session import get_session_factory
     from app.services.shadow_governance import weak_page
 
@@ -183,8 +187,9 @@ async def weak_references(
     return page
 
 
-@router.get("/ops/health", dependencies=[require_roles(ROLE_ADMIN)])
+@router.get("/ops/health")
 async def health(
+    principal: Annotated[Principal, require_roles(ROLE_ADMIN)],
     settings: Annotated[Settings, Depends(get_settings)],
     response: Response,
 ) -> dict[str, Any]:
@@ -202,20 +207,28 @@ async def health(
     change_window_baseline = await _check_change_window_baseline(settings)
 
     from app.adapters.factory import (
+        adapter_view,
         disposition_adapter_component,
         source_adapter_component,
     )
 
-    source_adapter = source_adapter_component(settings)
-    disposition_adapter = disposition_adapter_component(settings)
+    view = adapter_view(settings)
+    source_adapter = source_adapter_component(settings, view)
+    disposition_adapter = disposition_adapter_component(settings, view)
     tool_provider = _component_summary(
-        status="ok" if settings.tool_mode == "mock" else "degraded",
+        status="simulated" if view.simulated else "degraded",
         mode=settings.tool_mode,
         capability={
-            "query": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
-            "response": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
-            "verification": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
-            "rollback": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
+            "query": "SUPPORTED" if view.simulated and settings.tool_mode == "mock" else "UNKNOWN",
+            "response": "SUPPORTED"
+            if view.simulated and settings.tool_mode == "mock"
+            else "UNKNOWN",
+            "verification": "SUPPORTED"
+            if view.simulated and settings.tool_mode == "mock"
+            else "UNKNOWN",
+            "rollback": "SUPPORTED"
+            if view.simulated and settings.tool_mode == "mock"
+            else "UNKNOWN",
         },
     )
 
@@ -331,7 +344,8 @@ async def health(
         "version": settings.app_version,
         "investigation": {
             "orchestration_mode": settings.orchestration_mode,
-            "full_loop_available": settings.orchestration_mode.strip().lower() != "analysis_only",
+            "full_loop_available": settings.orchestration_mode.strip().lower() != "analysis_only"
+            and view.manifest.online,
             "task_mode": (settings.task_mode or "background").strip().lower(),
             "auto_investigate_enabled": settings.auto_investigate_enabled,
             "auto_response_enabled": settings.auto_response_enabled,

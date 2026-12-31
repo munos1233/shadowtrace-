@@ -14,6 +14,30 @@ vi.mock("../../src/stores/approvalStore", async (importOriginal) => {
 });
 
 describe("ApprovalActionModal", () => {
+  it("sends one decision on a double confirmation", async () => {
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ApprovalActionModal open actionId="act-1" mode="approve" loading={false}
+        onConfirm={onConfirm} onCancel={vi.fn()} />,
+    );
+    const button = screen.getByRole("button", { name: /批\s*准/ });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+  });
+
+  it("does not turn a whitespace-only rejection into a decision without a comment", async () => {
+    const onConfirm = vi.fn();
+    render(
+      <ApprovalActionModal open actionId="act-1" mode="reject" loading={false}
+        onConfirm={onConfirm} onCancel={vi.fn()} />,
+    );
+    fireEvent.change(screen.getByPlaceholderText("请填写拒绝原因"), { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: /拒\s*绝/ }));
+    expect(await screen.findByText("拒绝必须填写原因")).toBeDefined();
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
   it("shows read-only approver and passes approve comment", async () => {
     const onConfirm = vi.fn();
     render(

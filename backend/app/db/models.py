@@ -12,9 +12,9 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
-    DDL,
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -28,6 +28,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -37,14 +38,14 @@ from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
 _TS = DateTime(timezone=True)
 
 
-
-
-
 class SecurityEvent(Base):
     __tablename__ = "security_event"
     __table_args__ = (
-        Index("ix_event_correlation", text("(creation_source_ref->>'source_tenant_id')"),
-              text("(creation_source_ref->>'source_object_id')")),
+        Index(
+            "ix_event_correlation",
+            text("(creation_source_ref->>'source_tenant_id')"),
+            text("(creation_source_ref->>'source_object_id')"),
+        ),
     )
 
     event_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -87,10 +88,13 @@ class SecurityEvent(Base):
     investigation_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
 
 
-for statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
-    event.listen(
-        SecurityEvent.__table__, "after_create", DDL(statement).execute_if(dialect="postgresql")
-    )
+def _install_evidence_clock(target: Any, connection: Connection, **kwargs: Any) -> None:
+    if connection.dialect.name == "postgresql":
+        for statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
+            connection.execute(text(statement))
+
+
+event.listen(SecurityEvent.__table__, "after_create", _install_evidence_clock)
 
 
 class SourceObject(Base):
@@ -102,8 +106,13 @@ class SourceObject(Base):
 
     __tablename__ = "source_object"
     __table_args__ = (
-        Index("ix_trusted_audit_health", "source_tenant_id", "source_product", "ingested_at",
-              postgresql_where=text("source_object_type='trusted-audit-v1' AND source_kind='log'")),
+        Index(
+            "ix_trusted_audit_health",
+            "source_tenant_id",
+            "source_product",
+            "ingested_at",
+            postgresql_where=text("source_object_type='trusted-audit-v1' AND source_kind='log'"),
+        ),
         UniqueConstraint(
             "source_product",
             "source_tenant_id",
@@ -155,7 +164,6 @@ class SourceObject(Base):
     updated_at: Mapped[datetime] = mapped_column(
         _TS, server_default=func.now(), onupdate=func.now(), nullable=False
     )
-
 
 
 class SourceConnector(Base):
@@ -215,7 +223,15 @@ class SourceEventLink(Base):
     """Links a source object to an internal event with a role + promotion status."""
 
     __tablename__ = "source_event_link"
+    auto_checked_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     __table_args__ = (
+        Index(
+            "ix_provisional_auto_due",
+            text("auto_checked_at NULLS FIRST"),
+            "created_at",
+            "id",
+            postgresql_where=text("role='provisional'"),
+        ),
         UniqueConstraint("source_record_id", "event_id", name="uq_source_event_link_pair"),
     )
 
@@ -371,7 +387,6 @@ class ActionTargetResult(Base):
     artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # Provider raw result retained here (internal only).
     raw_result: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
-
 
 
 class DispositionOutbox(Base):
@@ -730,42 +745,92 @@ class BehaviorObservation(Base):
     __tablename__ = "behavior_observation"
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_behavior_observation_idempotency_key"),
-        *(Index(f"ix_audit_health_{clock}", "source_tenant_id", "source_product", "connector_id",
-                text("(normalized_attributes->>'trusted_device_fingerprint')"), clock,
-                postgresql_where=text("source_object_type='trusted-audit-v1' AND source_kind='log'"))
-          for clock in ("observed_at", "ingested_at")),
-        Index("ix_audit_read_history", "source_tenant_id",
-              text("(normalized_attributes->>'account_id')"),
-              text("(normalized_attributes->>'trusted_device_fingerprint')"),
-              text("observed_at DESC"), text("observation_id DESC"),
-              postgresql_where=text("source_product='business_audit'")),
-        Index("ix_observation_superseded", "supersedes_observation_id",
-              postgresql_where=text("supersedes_observation_id IS NOT NULL")),
-        Index("ix_observation_process", "source_tenant_id", "connector_id",
-              text("(coalesce(normalized_attributes->>'pid', "
-                   "normalized_attributes#>>'{attributes,pid}'))"),
-              text("(coalesce(normalized_attributes->>'process_start_ticks', "
-                   "normalized_attributes#>>'{attributes,process_start_ticks}'))"),
-              text("(coalesce(nullif(normalized_attributes->>'boot_id',''), "
-                   "normalized_attributes#>>'{attributes,boot_id}'))")),
-        Index("ix_observation_audit", "source_tenant_id", "source_product",
-              text("(normalized_attributes->>'account_id')")),
-        Index("ix_audit_process_binding", "source_tenant_id",
-              text("(normalized_attributes->>'binding_key')"), "observed_at",
-              postgresql_where=text("normalized_attributes->>'binding_key' IS NOT NULL")),
-        Index("ix_observation_binding", "source_tenant_id",
-              text("(normalized_attributes->>'trusted_device_fingerprint')"),
-              postgresql_where=text(
-                  "normalized_attributes->>'trusted_device_fingerprint' IS NOT NULL"
-              )),
-        Index("ix_audit_session_window", "source_tenant_id",
-              text("(normalized_attributes->>'account_id')"),
-              text("(coalesce(normalized_attributes->>'session_id',''))"), "observed_at"),
-        Index("ix_observation_session", "source_tenant_id",
-              text("(normalized_attributes->>'session_id')"),
-              postgresql_where=text("normalized_attributes->>'session_id' IS NOT NULL")),
-        Index("ix_observation_cursor", "source_tenant_id", "detection_scope_id",
-              "ingested_at", "observation_id"),
+        *(
+            Index(
+                f"ix_audit_health_{clock}",
+                "source_tenant_id",
+                "source_product",
+                "connector_id",
+                text("(normalized_attributes->>'trusted_device_fingerprint')"),
+                clock,
+                postgresql_where=text(
+                    "source_object_type='trusted-audit-v1' AND source_kind='log'"
+                ),
+            )
+            for clock in ("observed_at", "ingested_at")
+        ),
+        Index(
+            "ix_audit_read_history",
+            "source_tenant_id",
+            text("(normalized_attributes->>'account_id')"),
+            text("(normalized_attributes->>'trusted_device_fingerprint')"),
+            text("observed_at DESC"),
+            text("observation_id DESC"),
+            postgresql_where=text("source_product='business_audit'"),
+        ),
+        Index(
+            "ix_observation_superseded",
+            "supersedes_observation_id",
+            postgresql_where=text("supersedes_observation_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_observation_process",
+            "source_tenant_id",
+            "connector_id",
+            text(
+                "(coalesce(normalized_attributes->>'pid', "
+                "normalized_attributes#>>'{attributes,pid}'))"
+            ),
+            text(
+                "(coalesce(normalized_attributes->>'process_start_ticks', "
+                "normalized_attributes#>>'{attributes,process_start_ticks}'))"
+            ),
+            text(
+                "(coalesce(nullif(normalized_attributes->>'boot_id',''), "
+                "normalized_attributes#>>'{attributes,boot_id}'))"
+            ),
+        ),
+        Index(
+            "ix_observation_audit",
+            "source_tenant_id",
+            "source_product",
+            text("(normalized_attributes->>'account_id')"),
+        ),
+        Index(
+            "ix_audit_process_binding",
+            "source_tenant_id",
+            text("(normalized_attributes->>'binding_key')"),
+            "observed_at",
+            postgresql_where=text("normalized_attributes->>'binding_key' IS NOT NULL"),
+        ),
+        Index(
+            "ix_observation_binding",
+            "source_tenant_id",
+            text("(normalized_attributes->>'trusted_device_fingerprint')"),
+            postgresql_where=text(
+                "normalized_attributes->>'trusted_device_fingerprint' IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_audit_session_window",
+            "source_tenant_id",
+            text("(normalized_attributes->>'account_id')"),
+            text("(coalesce(normalized_attributes->>'session_id',''))"),
+            "observed_at",
+        ),
+        Index(
+            "ix_observation_session",
+            "source_tenant_id",
+            text("(normalized_attributes->>'session_id')"),
+            postgresql_where=text("normalized_attributes->>'session_id' IS NOT NULL"),
+        ),
+        Index(
+            "ix_observation_cursor",
+            "source_tenant_id",
+            "detection_scope_id",
+            "ingested_at",
+            "observation_id",
+        ),
         Index(
             "ix_behavior_observation_tenant_scope_observed",
             "source_tenant_id",
@@ -820,15 +885,34 @@ class CorrelationEntry(Base):
 
     __tablename__ = "correlation_entry"
     __table_args__ = (
-        Index("ix_context_window", "source_tenant_id", "device_key",
-              "observed_at", "observation_id",
-              postgresql_where=text("device_key IS NOT NULL")),
-        Index("ix_context_session", "source_tenant_id", "device_key", "session_key", "observed_at",
-              postgresql_where=text("session_key IS NOT NULL")),
-        Index("ix_correlation_ready", "ready_at", "observation_id",
-              postgresql_where=text("ready_at IS NOT NULL")),
-        Index("ix_correlation_device", "source_tenant_id", "device_key",
-              postgresql_where=text("device_key IS NOT NULL")),
+        Index(
+            "ix_context_window",
+            "source_tenant_id",
+            "device_key",
+            "observed_at",
+            "observation_id",
+            postgresql_where=text("device_key IS NOT NULL"),
+        ),
+        Index(
+            "ix_context_session",
+            "source_tenant_id",
+            "device_key",
+            "session_key",
+            "observed_at",
+            postgresql_where=text("session_key IS NOT NULL"),
+        ),
+        Index(
+            "ix_correlation_ready",
+            "ready_at",
+            "observation_id",
+            postgresql_where=text("ready_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_correlation_device",
+            "source_tenant_id",
+            "device_key",
+            postgresql_where=text("device_key IS NOT NULL"),
+        ),
     )
     observation_id: Mapped[str] = mapped_column(
         ForeignKey("behavior_observation.observation_id", ondelete="CASCADE"), primary_key=True
@@ -841,6 +925,7 @@ class CorrelationEntry(Base):
     ready_at: Mapped[datetime | None] = mapped_column(_TS)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     queued_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    covered_revision: Mapped[int | None] = mapped_column(BigInteger)
     rebuild: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
 
 
@@ -1030,10 +1115,16 @@ class CandidateDetection(Base):
     __tablename__ = "candidate_detection"
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_candidate_detection_idempotency_key"),
-        Index("ix_candidate_observations", text("(provenance->'observation_ids')"),
-              postgresql_using="gin"),
-        Index("ix_candidate_ordered", text("(provenance->'ordered_observation_ids')"),
-              postgresql_using="gin"),
+        Index(
+            "ix_candidate_observations",
+            text("(provenance->'observation_ids')"),
+            postgresql_using="gin",
+        ),
+        Index(
+            "ix_candidate_ordered",
+            text("(provenance->'ordered_observation_ids')"),
+            postgresql_using="gin",
+        ),
         Index(
             "ix_candidate_detection_tenant_scope_cutoff",
             "source_tenant_id",
@@ -1141,9 +1232,7 @@ class SequenceWeakContext(Base):
     """Same-host context that is not a strong sequence hit."""
 
     __tablename__ = "sequence_weak_context"
-    __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_sequence_weak_context_key"),
-    )
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_sequence_weak_context_key"),)
 
     reference_count: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     first_seen: Mapped[datetime | None] = mapped_column(_TS)
@@ -1185,9 +1274,6 @@ class IncidentRevision(Base):
     case_version: Mapped[str | None] = mapped_column(String(64))
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     retired_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
-
-
-
 
 
 class AuditSessionBaseline(Base):
@@ -1341,12 +1427,28 @@ class InvestigationIntent(Base):
     """PostgreSQL durable auto-investigate intent/outbox (ISSUE-108 / #612)."""
 
     __tablename__ = "investigation_intent"
+    admission_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    task_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    requested_tenant_id: Mapped[str | None] = mapped_column(String, nullable=True)
     __table_args__ = (
         UniqueConstraint(
             "event_id",
             "intent_kind",
             "intent_version",
             name="uq_investigation_intent_event_kind_version",
+        ),
+        CheckConstraint(
+            "task_mode IS NULL OR task_mode IN ('background','celery')",
+            name="ck_investigation_task_mode",
+        ),
+        Index(
+            "ix_investigation_inline_due",
+            "updated_at",
+            "intent_id",
+            postgresql_where=text(
+                "task_mode = 'background' AND intent_kind = 'http_investigate' "
+                "AND status IN ('pending', 'retry', 'started')"
+            ),
         ),
         Index("ix_investigation_intent_status_updated", "status", "updated_at"),
         Index("ix_investigation_intent_claim_expires", "claim_expires_at"),
@@ -1741,6 +1843,49 @@ __all__ = [
     "ShadowQueryArtifactORM",
     "ShadowRunORM",
 ]
+
+
+class IncidentModelReview(Base):
+    """每次人工委托一行。案件重算或撤回后保留审阅轨迹，不级联抹除。"""
+
+    __tablename__ = "incident_model_review"
+    __table_args__ = (
+        Index(
+            "uq_incident_review_active",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("state <> 'failed'"),
+        ),
+        Index(
+            "ix_incident_review_history", "source_tenant_id", "incident_id", "publication_version"
+        ),
+        CheckConstraint("state IN ('running','completed','failed')", name="ck_review_state"),
+        CheckConstraint(
+            "publication_version > 0 AND length(btrim(reason)) > 0", name="ck_review_basis"
+        ),
+        CheckConstraint(
+            "(state = 'completed') = (result IS NOT NULL) AND "
+            "(state = 'running') = (finished_at IS NULL)",
+            name="ck_review_result",
+        ),
+    )
+
+    review_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    source_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    incident_id: Mapped[str] = mapped_column(String, nullable=False)
+    publication_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    lease_until: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(_TS)
 
 
 class IncidentWorkLog(Base):

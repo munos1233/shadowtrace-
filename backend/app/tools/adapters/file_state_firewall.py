@@ -73,6 +73,8 @@ class FileStateFirewallAdapter(BaseToolAdapter):
         required_capabilities=["entity_response"],
         side_effect_level=SideEffectLevel.HIGH,
         action_level=ActionLevel.L2,
+        # 提交只返回已受理，终态由后续独立的作业查询确认。
+        async_mode=True,
         target_types=["ip"],
         input_schema=BlockIpInput.model_json_schema(),
         output_schema={"$ref": "ActionExecutionJob"},

@@ -179,7 +179,9 @@ def event_summary_from_security_event(row: orm.SecurityEvent) -> EventSummary:
     return EventSummary(
         event_id=row.event_id,
         event_type=EventType(row.event_type),
-        title=parameter_view.TITLE if parameter_view.is_parameter(getattr(row, "raw_alert_snapshot", None)) else row.title,
+        title=parameter_view.TITLE
+        if parameter_view.is_parameter(getattr(row, "raw_alert_snapshot", None))
+        else row.title,
         status=EventStatus(row.status),
         severity=Severity(row.severity),
         risk_score=row.risk_score,

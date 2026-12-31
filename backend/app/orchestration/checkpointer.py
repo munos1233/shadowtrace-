@@ -421,7 +421,8 @@ class RedisCheckpointer(BaseCheckpointSaver[str]):
             # Keep the last local checkpoint readable. New durable writes stay
             # refused in _persist_locked so a failed publish cannot look committed.
             logger.warning(
-                "checkpoint read after persistence failure; returning last local checkpoint thread_id=%s",
+                "checkpoint read after persistence failure; returning last local checkpoint "
+                "thread_id=%s",
                 thread_id,
             )
 

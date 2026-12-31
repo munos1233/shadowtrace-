@@ -115,7 +115,7 @@ export default function StorylineTimeline({
         setLoadState(notReady ? "not_ready" : "error");
       }
     }
-  }, [controlled, controlledStoryline, eventId, refreshToken]);
+  }, [controlled, controlledStoryline, eventId]);
 
   useEffect(() => {
     void load();

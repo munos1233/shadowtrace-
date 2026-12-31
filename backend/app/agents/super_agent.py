@@ -35,6 +35,7 @@ from app.agents.rag_agent import RAGAgent
 from app.core.config import TaskMode, get_settings
 from app.core.errors import (
     DependencyUnavailableError,
+    InvalidStateTransitionError,
     InvestigationInProgressError,
     InvestigationLeaseLostError,
     ShadowTraceError,
@@ -567,9 +568,14 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         except Exception as exc:
             if lifecycle_started:
                 await self._publish_agent_failed(lifecycle_input, str(exc))
-            await self._transition(
-                event_id, EventStatus.FAILED, reason="exception", ec=event_context
-            )
+            try:
+                await self._transition(
+                    event_id, EventStatus.FAILED, reason="exception", ec=event_context
+                )
+            except InvalidStateTransitionError as repeated:
+                # 图已记录失败时保留原始异常和审计原因，不以重复迁移错误覆盖。
+                if repeated.current != EventStatus.FAILED or repeated.target != EventStatus.FAILED:
+                    raise
             await self._persist_failure_context(event_id, event_context)
             raise
         finally:
@@ -1558,7 +1564,9 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         Does not mark the event FAILED. The task owner still chooses recovery
         or a terminal status.
         """
-        ec = event_context if event_context is not None and event_context.event is not None else None
+        ec = (
+            event_context if event_context is not None and event_context.event is not None else None
+        )
         if self.context_store is not None:
             getter = getattr(self.context_store, "get_full_context", None)
             if getter is not None:
@@ -1589,7 +1597,9 @@ class SuperAgent(BaseAgent[SuperAgentInput, AgentOutput]):
         event_context: EventContext | None,
     ) -> None:
         """Write the context that existed when the run failed."""
-        ec = event_context if event_context is not None and event_context.event is not None else None
+        ec = (
+            event_context if event_context is not None and event_context.event is not None else None
+        )
         if self._investigation_graph is not None and self.context_store is not None:
             getter = getattr(self.context_store, "get_full_context", None)
             if getter is not None:
@@ -1833,7 +1843,10 @@ def _triage_from_context(
     event_type = ec.event.event_type if ec.event is not None else None
     if event_type is None and isinstance(ec.source_snapshot, dict):
         event_type = stored_event_type(
-            {"source_snapshot": ec.source_snapshot, "event_id": ec.event.event_id if ec.event else ""}
+            {
+                "source_snapshot": ec.source_snapshot,
+                "event_id": ec.event.event_id if ec.event else "",
+            }
         )
     if event_type is None:
         logger.warning(

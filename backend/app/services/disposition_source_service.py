@@ -185,8 +185,13 @@ class DispositionSourceService:
                     source_tenant_id=source_obj.source_tenant_id,
                     connector_id=source_obj.connector_id,
                     source_kind=SourceObjectKind(source_obj.source_kind),
+                    source_object_type=source_obj.source_object_type,
                     source_object_id=source_obj.source_object_id,
                 )
+                try:
+                    self._resolve_adapter(locator)
+                except AdapterNotFoundError as exc:
+                    raise DispositionPermissionDenied("未注册该来源的处置适配器") from exc
                 row.disposition_source_ref = locator.model_dump(mode="json")
                 row.row_version = current_version + 1
 
@@ -308,4 +313,4 @@ class DispositionSourceService:
                 "disposition source_product is required",
                 details={"connector_id": locator.connector_id},
             )
-        return self._adapters.get(product)
+        return self._adapters.resolve(locator)

@@ -110,7 +110,7 @@ def _probe_option(text: str) -> bool:
 def sanitize_probe_event(frame: dict[str, Any]) -> dict[str, Any]:
     def mask_assignments(text: str) -> str:
         # 只跳过敏感值，普通参数中嵌套的 URL 仍要逐键检查。
-        parts = []
+        parts: list[str] = []
         cursor = 0
         for match in _PROBE_KV.finditer(text):
             if match.start() < cursor or not _probe_key(match["key"]):

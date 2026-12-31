@@ -93,7 +93,7 @@ export default function MainLayout() {
             fontWeight: 500,
           }}
         >
-          <span>ShadowTrace — 多 Agent 安全运营系统</span>
+          <span>ShadowTrace — 面向国产操作系统的可信 AI 审计</span>
           <Space size="middle">
             <GlobalSearchBox />
             <Badge count={unreadCount} overflowCount={99} onClick={handleBellClick}>

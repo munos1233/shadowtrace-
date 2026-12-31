@@ -10,10 +10,12 @@ from app.models.enums import DispositionPolicy, SourceObjectKind
 _FILE_MANUAL_TYPES: frozenset[str] = frozenset({"file", "manual"})
 # Legacy vendor products are retired and never treated as an active live source.
 _RETIRED_VENDOR_PRODUCTS: frozenset[str] = frozenset({"sangfor_xdr"})
-_LIVE_SOURCE_MODES: frozenset[str] = frozenset({"live", "live_xdr"})
+_LIVE_SOURCE_MODES: frozenset[str] = frozenset({"live", "live_xdr", "adapter"})
 _LIVE_SOURCE_PRODUCTS: frozenset[str] = frozenset()
 _MOCK_PRODUCTS: frozenset[str] = frozenset({"mock_xdr"})
 _MOCK_MODES: frozenset[str] = frozenset({"mock_xdr"})
+
+
 def is_live_ingest_source(
     *,
     source_type: str | None = None,

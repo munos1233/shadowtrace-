@@ -8,6 +8,8 @@ const ACTION_ID = "act-inline";
 
 const WAITING_ACTION = {
   action_id: ACTION_ID,
+  approval_id: "inline-cycle-1",
+  plan_revision: 1,
   event_id: EVENT_ID,
   action_level: "l4",
   action_category: "response",
@@ -24,6 +26,7 @@ const WAITING_ACTION = {
 
 const APPROVED_ACTION = {
   ...WAITING_ACTION,
+  approval_id: null,
   status: "approved",
   updated_at: "2026-08-05T09:05:00Z",
 };
@@ -113,7 +116,8 @@ test.describe("ISSUE-207 · inline approval in event detail", () => {
     await page.route("**/api/v1/actions/*/approve**", async (route) => {
       approveCalled = true;
       decided = true;
-      const body = route.request().postDataJSON() as { decision_id?: string };
+      const body = route.request().postDataJSON() as { decision_id?: string; approval_id?: string };
+      expect(body.approval_id).toBe(WAITING_ACTION.approval_id);
       expect(body.decision_id).toBeTruthy();
       await route.fulfill({
         status: 200,

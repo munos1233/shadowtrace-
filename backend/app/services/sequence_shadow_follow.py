@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 from sqlalchemy import (
     String,
@@ -12,6 +12,7 @@ from sqlalchemy import (
     any_,
     bindparam,
     delete,
+    false,
     func,
     literal,
     literal_column,
@@ -21,6 +22,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql import ColumnElement
 
 from app.core.errors import ValidationError
 from app.db import models as orm
@@ -49,6 +51,15 @@ from app.services.detection_rule_service import row_to_detection_rule_package
 SHADOW_PAGE = 256
 
 
+class ShadowStats(TypedDict, total=False):
+    processed: int
+    replayed: int
+    errors: int
+    scanned: int
+    limited_rules: int
+    first_unread: str
+
+
 def schedule_sequence_shadow(session_factory: async_sessionmaker[AsyncSession]) -> None:
     # 唤醒只作提示。工作项已随观察提交，重启和丢失通知均由数据库兜底。
     from app.services.correlation_worker import wake_worker
@@ -73,7 +84,7 @@ async def advance_shadow(
     session_factory: async_sessionmaker[AsyncSession],
     moment: datetime,
     pending: tuple[str, ...] = (),
-    progress: dict | None = None,
+    progress: dict[str, ShadowStats] | None = None,
 ) -> dict[str, int]:
     rows = list(
         await session.scalars(
@@ -136,9 +147,9 @@ async def _catch_rule(
     rule: DetectionRuleDefinition,
     now: datetime,
     pending: tuple[str, ...],
-    stats: dict | None = None,
+    stats: ShadowStats | None = None,
     *,
-    replay_only=False,
+    replay_only: bool = False,
 ) -> dict[str, int]:
     release_hash = str((rule.match_criteria or {}).get("sequence_hash") or "")
     max_gap = int((rule.match_criteria or {}).get("max_step_gap_seconds") or 86_400)
@@ -228,41 +239,45 @@ async def _catch_rule(
 
 
 async def _evaluate(
-    session,
-    runtime,
-    package,
-    rule,
-    now,
-    cursor,
-    ready,
-    cursor_page,
-    future,
-    max_gap,
-    release_hash,
-    gap,
-):
+    session: AsyncSession,
+    runtime: DetectionRuleRuntimeService,
+    package: DetectionRulePackage,
+    rule: DetectionRuleDefinition,
+    now: datetime,
+    cursor: orm.SequenceShadowCursor,
+    ready: list[Any],
+    cursor_page: list[Any],
+    future: Any,
+    max_gap: Any,
+    release_hash: str,
+    gap: orm.DetectionRuleRuntimeError | None,
+) -> dict[str, int]:
     # 更正可能移动事件时间。以失效前的原窗口重找已入库的替代步骤，不能要求
     # 新匹配本身包含更正记录。已引用步骤仍参与重选，成功后再原子替换差集。
     replaced = [r.supersedes_observation_id for r in ready if r.supersedes_observation_id]
     usable = list(ready)
     if replaced:
-        old = orm.BehaviorObservation
+        lineage_row = orm.BehaviorObservation
         # 连续更正可能把中间版本也替代。沿同一租户的替代边取回原时间，
         # 只读取轻量引用，UNION 同时阻止损坏的循环边无止境展开。
-        fields = (old.observation_id, old.observed_at, old.supersedes_observation_id)
+        fields = (
+            lineage_row.observation_id,
+            lineage_row.observed_at,
+            lineage_row.supersedes_observation_id,
+        )
         lineage = (
             select(*fields)
             .where(
-                old.observation_id
+                lineage_row.observation_id
                 == any_(bindparam("replaced_ids", replaced, type_=ARRAY(String))),
-                old.source_tenant_id == package.source_tenant_id,
+                lineage_row.source_tenant_id == package.source_tenant_id,
             )
             .cte("lineage", recursive=True)
         )
         lineage = lineage.union(
             select(*fields)
-            .join(lineage, old.observation_id == lineage.c.supersedes_observation_id)
-            .where(old.source_tenant_id == package.source_tenant_id)
+            .join(lineage, lineage_row.observation_id == lineage.c.supersedes_observation_id)
+            .where(lineage_row.source_tenant_id == package.source_tenant_id)
         )
         usable.extend(
             await session.execute(select(lineage.c.observation_id, lineage.c.observed_at))
@@ -271,7 +286,7 @@ async def _evaluate(
     context_rows = await _context_observations(session, package, rule, usable, now, max_gap)
     segments, blocked = _split_under_limit(context_rows, rule.max_observation_scan)
 
-    async def failure(category):
+    async def failure(category: str) -> dict[str, int]:
         inputs = sorted({r.observation_id for r in ready})
         key = (
             f"{cursor.cursor_id}|{package.package_id}|{package.package_version}|"
@@ -318,7 +333,7 @@ async def _evaluate(
         limit = rule.max_observation_scan
         segments = [blocked[pos : pos + limit] for pos in range(0, len(blocked), limit)]
     changed = {r.observation_id for r in ready}
-    members = {}
+    members: dict[tuple[str, str], dict[str, Any]] = {}
     operator = EventSequenceOperator()
     candidates = 0
     old = await _existing(session, package, rule, [*context_rows, *usable])
@@ -369,7 +384,7 @@ async def _evaluate(
                     **match.sequence_provenance,
                 }
             )
-            material = dict(
+            material: dict[str, Any] = dict(
                 source_tenant_id=package.source_tenant_id,
                 detection_scope_id=rule.detection_scope_id,
                 cutoff_at=now,
@@ -478,7 +493,7 @@ async def _cursor(
     return created
 
 
-def _actions(rule):
+def _actions(rule: DetectionRuleDefinition) -> ColumnElement[bool]:
     actions = {
         action
         for step in rule.match_criteria.get("sequence_steps", [])
@@ -496,7 +511,7 @@ def _actions(rule):
             & (row.normalized_attributes["result"].astext == "success")
         )
         if "egress" in actions
-        else False
+        else false()
     )
     # 旧签发投影把越界例外写成了空动作，重解释时必须一并召回。
     return or_(
@@ -515,7 +530,7 @@ async def _new_observations(
     rule: DetectionRuleDefinition,
     cursor: orm.SequenceShadowCursor,
     pending: tuple[str, ...],
-    stats: dict | None,
+    stats: ShadowStats | None,
 ) -> tuple[list[Any], list[Any]]:
     filters = [
         orm.BehaviorObservation.source_tenant_id == package.source_tenant_id,
@@ -641,7 +656,7 @@ async def _existing(
 ) -> dict[str, Any]:
     """用已有 GIN 索引按当前窗口找待对账候选，不载入该规则的全部历史。"""
     candidate = orm.CandidateDetection
-    existing = {}
+    existing: dict[str, Any] = {}
     for offset in range(0, len(context_rows), 2048):
         ids = [row.observation_id for row in context_rows[offset : offset + 2048]]
         keys = bindparam("context_ids", ids, type_=ARRAY(String))

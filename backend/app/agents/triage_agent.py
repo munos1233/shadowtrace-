@@ -560,7 +560,9 @@ class TriageAgent(BaseAgent[TriageAgentInput, TriageResult]):
                 ):
                     event_type = extraction.llm_event_type
                     degradation_reasons.append("event_type_from_llm_fallback")
-                    summary_notes.append(f"Event type adopted from LLM fallback: {event_type.value}.")
+                    summary_notes.append(
+                        f"Event type adopted from LLM fallback: {event_type.value}."
+                    )
                     await self._persist_event_type_audit_flag(
                         input.event_id,
                         "event_type_from_llm_fallback",

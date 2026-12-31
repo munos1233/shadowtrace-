@@ -5,7 +5,7 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.errors import ConfigurationError
@@ -64,6 +64,15 @@ class TaskMode(StrEnum):
     CELERY = "celery"
 
 
+class SiteModelPrice(BaseModel):
+    """运营方按部署模型声明的每千 token 美元单价。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+    prompt_per_1k: float = Field(gt=0, le=1_000_000)
+    completion_per_1k: float = Field(gt=0, le=1_000_000)
+    price_version: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
+
+
 class Settings(BaseSettings):
     """Runtime configuration. Defaults target Docker Compose service names."""
 
@@ -102,6 +111,12 @@ class Settings(BaseSettings):
     opensearch_index_prefix: str = Field(default="shadowtrace", alias="OPENSEARCH_INDEX_PREFIX")
 
     source_mode: str = Field(default="mock_xdr", alias="SOURCE_MODE")
+    adapter_name: str = Field(default="", alias="SOC_ADAPTER_NAME")
+    adapter_version: str = Field(default="", alias="SOC_ADAPTER_VERSION")
+    adapter_tenant: str = Field(default="", alias="SOC_ADAPTER_TENANT")
+    adapter_connector: str = Field(default="", alias="SOC_ADAPTER_CONNECTOR")
+    adapter_operations: str = Field(default="", alias="SOC_ADAPTER_OPERATIONS")
+
     source_read_only: bool = Field(default=True, alias="SOURCE_READ_ONLY")
 
     tool_mode: str = Field(default="mock", alias="TOOL_MODE")
@@ -167,6 +182,24 @@ class Settings(BaseSettings):
     llm_primary_model: str = Field(default="mock-model", alias="LLM_PRIMARY_MODEL")
     llm_fallback_models: str = Field(default="", alias="LLM_FALLBACK_MODELS")
     llm_timeout_seconds: int = Field(default=90, alias="LLM_TIMEOUT_SECONDS")
+    llm_model_prices: dict[str, SiteModelPrice] = Field(
+        default_factory=dict, max_length=64, alias="LLM_MODEL_PRICES"
+    )
+
+    @field_validator("llm_model_prices")
+    @classmethod
+    def validate_site_prices(cls, prices: dict[str, SiteModelPrice]) -> dict[str, SiteModelPrice]:
+        for name in prices:
+            if (
+                not name
+                or len(name) > 256
+                or name.strip() != name
+                or "," in name
+                or name.lower() in {"mock", "mock-model", "fixture-model"}
+            ):
+                raise ValueError("模型定价必须指定独立、非模拟的部署名")
+        return prices
+
     tenant_daily_token_budget: int = Field(default=5_000_000, alias="TENANT_DAILY_TOKEN_BUDGET")
     device_burst_token_budget: int = Field(default=200_000, alias="DEVICE_BURST_TOKEN_BUDGET")
     manual_review_reserve_tokens: int = Field(default=20_000, alias="MANUAL_REVIEW_RESERVE_TOKENS")
@@ -221,7 +254,6 @@ class Settings(BaseSettings):
             "short_text."
         ),
     )
-
 
     @field_validator("llm_probe_method", mode="before")
     @classmethod
@@ -705,6 +737,40 @@ class Settings(BaseSettings):
         violations: list[str] = []
         if _normalize_mode_value(self.disposition_mode) == "live":
             violations.append("disposition_mode=live: unregistered adapter")
+        mode = _normalize_mode_value(self.disposition_mode)
+        kind = _normalize_mode_value(self.disposition_adapter_kind)
+        source = _normalize_mode_value(self.source_mode)
+        if source == "adapter" or kind == "adapter":
+            if source != "adapter" or (mode, kind) not in {
+                ("disabled", "disabled"),
+                ("live_xdr", "adapter"),
+            }:
+                violations.append("SDK requires an explicitly paired source and disposition")
+            if (
+                not self.source_read_only
+                or self.simulation_enabled
+                or self.auto_response_enabled
+                or _normalize_mode_value(self.tool_mode) != "live"
+            ):
+                violations.append("SDK requires read-only source, live tools and manual approval")
+            if kind == "adapter" and not self.adapter_operations.strip():
+                violations.append("SDK writes require an explicit operation allowlist")
+            if not violations:
+                from app.adapters.disposition.base import BaseDispositionAdapter
+                from app.adapters.extension import installed
+
+                plugin = installed(self)
+                if kind == "adapter" and (
+                    not isinstance(plugin.disposition, BaseDispositionAdapter)
+                    or plugin.disposition.name != self.adapter_name
+                ):
+                    violations.append("SDK disposition is not registered")
+        if (mode == "disabled") != (kind == "disabled"):
+            violations.append("disabled disposition requires matching mode and adapter")
+        if mode == "disabled" and (
+            self.allow_live_side_effects or self.allow_xdr_writeback or self.auto_response_enabled
+        ):
+            violations.append("disabled disposition forbids live effects and automatic response")
         return violations
 
     def production_fail_closed_violations(self) -> list[str]:
@@ -724,6 +790,24 @@ class Settings(BaseSettings):
             violations.append("DEV_AUTH_TOKENS set: dev-token auth forbidden in production")
         if self.simulation_enabled:
             violations.append("simulation_enabled=true")
+        if _normalize_mode_value(self.source_mode) not in {"trusted_audit", "adapter"}:
+            violations.append("production requires a registered source")
+        pair = (
+            _normalize_mode_value(self.disposition_mode),
+            _normalize_mode_value(self.disposition_adapter_kind),
+        )
+        if pair not in {("disabled", "disabled"), ("live_xdr", "http"), ("live_xdr", "adapter")}:
+            violations.append("unregistered production disposition")
+        if pair == ("live_xdr", "http") and (
+            not self.disposition_base_url.startswith("https://")
+            or not self.disposition_credential_ref
+            or not os.environ.get(self.disposition_credential_ref)
+        ):
+            violations.append("production HTTP requires an HTTPS endpoint and credential reference")
+        if _normalize_mode_value(self.tool_mode) != "live":
+            violations.append("production requires live tools")
+        if not self.trusted_auth_proxy_enabled:
+            violations.append("production requires a trusted identity proxy")
         if _looks_mock(self.source_mode, "source_mode"):
             violations.append(f"source_mode={self.source_mode}")
         if _looks_mock(self.tool_mode, "tool_mode"):

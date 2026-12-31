@@ -21,7 +21,6 @@ from app.services import cross_context
 from app.services import cross_domain_case as cross
 from app.services.sequence_shadow_follow import catch_up_sequence_shadow
 from tests.unit import core_db_fixtures as sh
-from tests.unit.core_db_fixtures import audit_db, shadow_db
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
 

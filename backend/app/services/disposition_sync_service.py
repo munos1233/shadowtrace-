@@ -26,7 +26,6 @@ from app.adapters.disposition.error_classification import (
 from app.adapters.registry import DispositionAdapterRegistry
 from app.core.config import get_settings
 from app.core.errors import (
-    AdapterNotFoundError,
     DependencyUnavailableError,
     EventNotFoundError,
     GuardrailViolationError,
@@ -45,11 +44,13 @@ from app.core.metrics import (
 )
 from app.core.telemetry import disposition_span
 from app.db import models as orm
+from app.models.action import TERMINAL_DISPOSITION_TOOL, Action
 from app.models.disposition import (
     DispositionCommand,
     DispositionOutboxRecord,
     DispositionReceipt,
     EntityEffectCompletion,
+    SourceObjectLocator,
     parse_entity_effect_target,
 )
 from app.models.enums import (
@@ -61,6 +62,7 @@ from app.models.enums import (
     ExecutionSubstate,
     OutboxDeliveryStatus,
     TargetExecutionStatus,
+    TargetWritebackStatus,
     WritebackStatus,
 )
 from app.models.execution import ActionExecutionJob, TargetExecutionResult
@@ -130,6 +132,8 @@ class _PausedLookupClaim:
     command: DispositionCommand
     adapter: BaseDispositionAdapter
     provider_job_id: str | None
+    provider_writeback_id: str | None = None
+    receipt_sequence: int | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +172,383 @@ def _new_outbox_id() -> str:
 def _payload_sha256(payload: dict[str, Any]) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _registered_adapter() -> bool:
+    return get_settings().disposition_adapter_kind.strip().lower() == "adapter"
+
+
+async def _latest_receipt_sequence(session: AsyncSession, writeback_id: str) -> int | None:
+    # 回执表只追加。持有 outbox 行锁时用复合主键复核读回所依据的版本。
+    sequence: int | None = await session.scalar(
+        select(orm.DispositionReceipt.sequence)
+        .where(orm.DispositionReceipt.writeback_id == writeback_id)
+        .order_by(orm.DispositionReceipt.sequence.desc())
+        .limit(1)
+    )
+    return sequence
+
+
+def _validate_provider_receipt(
+    command: DispositionCommand,
+    receipt: DispositionReceipt,
+    *,
+    expected_writeback_id: str | None = None,
+    expected_job_id: str | None = None,
+    lookup_candidate: bool = False,
+) -> None:
+    # 外部编号校验必须发生在转为本地编号之前。来源不明不能按失败重发，也不能当成功。
+    if not _registered_adapter():
+        return
+    entity = command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
+    targets = {target.canonical_target for target in command.target_results}
+    actual = {target.canonical_target for target in receipt.target_results}
+    if (
+        receipt.simulated
+        or not receipt.writeback_id.strip()
+        or len(receipt.writeback_id) > 256
+        or sanitize_raw_result({"provider_writeback_id": receipt.writeback_id}).get(
+            "provider_writeback_id"
+        )
+        != receipt.writeback_id
+        or receipt.action_id != command.action_id
+        or receipt.disposition_id != command.disposition_id
+        or receipt.source_record_id != command.source_locator.source_object_id
+        or (expected_writeback_id and receipt.writeback_id != expected_writeback_id)
+        or (expected_job_id and receipt.provider_job_id != expected_job_id)
+        or len(actual) != len(receipt.target_results)
+        or not actual.issubset(targets)
+        or receipt.status in {WritebackStatus.PENDING, WritebackStatus.SENDING}
+        or (
+            entity
+            and (
+                receipt.status in {WritebackStatus.CONFIRMED, WritebackStatus.PARTIAL}
+                or any(
+                    item.status is TargetWritebackStatus.CONFIRMED
+                    for item in receipt.target_results
+                )
+                or (
+                    receipt.status is WritebackStatus.ACCEPTED
+                    and any(
+                        item.status
+                        in {TargetWritebackStatus.FAILED, TargetWritebackStatus.CONFLICT}
+                        for item in receipt.target_results
+                    )
+                )
+            )
+        )
+        or (
+            receipt.status is WritebackStatus.CONFIRMED
+            and not lookup_candidate
+            and (
+                receipt.confirmation_evidence is not ConfirmationEvidence.READBACK_VERIFIED
+                or not receipt.provider_record_id
+                or not receipt.confirmed_at
+                or any(
+                    item.status is not TargetWritebackStatus.CONFIRMED
+                    for item in receipt.target_results
+                )
+            )
+        )
+    ):
+        raise DependencyUnavailableError("适配器回执的来源、执行标识、目标或证据不匹配")
+
+
+def _submitted_receipt(
+    command: DispositionCommand, receipt: DispositionReceipt
+) -> DispositionReceipt:
+    if (
+        not _registered_adapter()
+        or command.intent_kind is not DispositionIntentKind.EVENT_STATUS_UPDATE
+        or receipt.status is not WritebackStatus.CONFIRMED
+    ):
+        return receipt
+    # 供应商在提交响应中自报完成时，保留外部编号和原始状态，再独立核验。
+    # 读回暂不可用则继续轮询已受理记录，不能丢失编号后重发。
+    _validate_provider_receipt(command, receipt, lookup_candidate=True)
+    return receipt.model_copy(
+        update={
+            "status": WritebackStatus.ACCEPTED,
+            "confirmed_at": None,
+            "confirmation_evidence": None,
+            "raw_result": {
+                **receipt.raw_result,
+                "provider_submission_status": receipt.status.value,
+            },
+        }
+    )
+
+
+async def _checked_lookup(
+    adapter: BaseDispositionAdapter,
+    command: DispositionCommand,
+    receipt: DispositionReceipt,
+    *,
+    expected_writeback_id: str | None,
+    expected_job_id: str | None,
+    independent: bool = False,
+) -> DispositionReceipt:
+    # 查单报告完成只能触发原操作的独立读回，不代表相应状态已得到核实。
+    needs_observation = (
+        _registered_adapter() and not independent and receipt.status is WritebackStatus.CONFIRMED
+    )
+    _validate_provider_receipt(
+        command,
+        receipt,
+        expected_job_id=expected_job_id,
+        expected_writeback_id=expected_writeback_id,
+        lookup_candidate=needs_observation,
+    )
+    if not needs_observation:
+        return receipt
+    if (
+        command.intent_kind is not DispositionIntentKind.EVENT_STATUS_UPDATE
+        or not adapter.capabilities().supports_readback_confirmation
+    ):
+        raise DependencyUnavailableError("不支持独立状态确认")
+    observed = await adapter.confirm_readback(command)
+    if observed is None or observed.status is not WritebackStatus.CONFIRMED:
+        raise DependencyUnavailableError("查单终态尚无独立证据")
+    _validate_provider_receipt(
+        command,
+        observed,
+        expected_job_id=receipt.provider_job_id,
+        expected_writeback_id=receipt.writeback_id,
+    )
+    return observed
+
+
+def _entity_job_key(action: Action) -> str:
+    # 人工草案有显式键。旧动作未指定键时，本地作业与出站指令的后缀不同。
+    return action.idempotency_key or f"{action.action_id}:xdr"
+
+
+def _approved_command_matches(
+    action: Action,
+    command: DispositionCommand,
+    outbox: orm.DispositionOutbox | DispositionOutboxRecord,
+) -> bool:
+    if (
+        command.closure_cycle != action.plan_revision
+        or outbox.closure_cycle != command.closure_cycle
+        or outbox.idempotency_key != command.idempotency_key
+        or outbox.last_error_code == "conflicting_receipts"
+    ):
+        return False
+    if command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT:
+        target = f"{action.target_type}:{action.target}"
+        return (
+            command.idempotency_key == (action.idempotency_key or f"{action.action_id}:entity")
+            and getattr(command.operation_params, "entity_action_code", None) == action.tool_name
+            and getattr(command.operation_params, "canonical_target", None) == target
+            and len(command.target_results) == 1
+            and command.target_results[0].canonical_target == target
+        )
+    if command.intent_kind is DispositionIntentKind.EVENT_STATUS_UPDATE:
+        return (
+            action.tool_name == TERMINAL_DISPOSITION_TOOL
+            and not command.target_results
+            and command.idempotency_key
+            == (action.idempotency_key or f"{action.action_id}:terminal")
+            and getattr(command.operation_params, "target_disposition", None)
+            in action.approved_terminal_dispositions
+        )
+    return False
+
+
+async def _outbox_binding_current(
+    session: AsyncSession,
+    outbox: orm.DispositionOutbox,
+    command: DispositionCommand,
+    *,
+    submitting: bool = False,
+    accepted: orm.DispositionReceipt | None = None,
+) -> bool:
+    from app.services.action_draft_service import source_revision_digest
+    from app.services.action_mapper import action_from_orm
+    from app.services.approval_engine import _latest_approval, approved_for_dispatch
+
+    row = await session.get(orm.Action, outbox.action_id)
+    if row is None or outbox.superseded_by_disposition_id is not None:
+        return False
+    if not _registered_adapter():
+        # 切换或停用供应商后，旧的 SDK 命令不能按无绑定历史命令处理。
+        # 本地工具的执行结果回写仍由原有回写策略判断。
+        if row.execution_owner != ExecutionOwner.XDR_MANAGED.value:
+            return command.execution_owner is not ExecutionOwner.XDR_MANAGED
+        from app.adapters.factory import disposition_provider_name
+
+        if row.provider_name and row.provider_name != disposition_provider_name(get_settings()):
+            return False
+        latest = await _latest_approval(session, row)
+        return approved_for_dispatch(action_from_orm(row), latest)
+    action = action_from_orm(row)
+    approval = await _latest_approval(session, row)
+    if (
+        not approved_for_dispatch(action, approval)
+        or approval is None
+        or action.superseded_by_revision is not None
+        or command.action_id != action.action_id
+        or command.disposition_id != outbox.disposition_id
+        or action.event_id != outbox.event_id
+        or command.source_locator != action.disposition_source_ref
+        or command.execution_owner is not ExecutionOwner.XDR_MANAGED
+        or command.intent_kind.value != outbox.intent_kind
+        or not _approved_command_matches(action, command, outbox)
+        or outbox.command_payload_sha256 != _payload_sha256(outbox.command_payload)
+    ):
+        return False
+    if command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT:
+        if not action.execution_job_id:
+            return False
+        job = await session.get(orm.ActionExecutionJob, action.execution_job_id)
+        if (
+            job is None
+            or job.action_id != action.action_id
+            or job.event_id != action.event_id
+            or job.provider_name != action.provider_name
+            or job.idempotency_key != _entity_job_key(action)
+            or (
+                accepted is not None
+                and (
+                    accepted.provider_job_id != job.provider_job_id
+                    or accepted.writeback_id != (job.raw_result or {}).get("writeback_id")
+                    or (accepted.raw_result or {}).get("provider_writeback_id")
+                    != (job.raw_result or {}).get("provider_writeback_id")
+                    or (job.raw_result or {}).get("simulated") is not False
+                )
+            )
+            or (
+                submitting
+                and job.status
+                not in {ExecutionJobStatus.QUEUED.value, ExecutionJobStatus.RUNNING.value}
+            )
+        ):
+            return False
+    if not submitting:
+        return True
+    event = await session.get(orm.SecurityEvent, outbox.event_id, with_for_update=True)
+    source = await session.get(orm.SourceObject, outbox.source_record_id, with_for_update=True)
+    if (
+        event is None
+        or event.closed_at is not None
+        or source is None
+        or source.current_concurrency_token != command.source_concurrency_token
+        or any(
+            getattr(source, key) != getattr(command.source_locator, key)
+            for key in (
+                "source_product",
+                "source_tenant_id",
+                "connector_id",
+                "source_kind",
+                "source_object_id",
+            )
+        )
+    ):
+        return False
+    if event.disposition_source_ref:
+        if command.source_locator != SourceObjectLocator.model_validate(
+            event.disposition_source_ref
+        ):
+            return False
+    elif event.current_primary_source_record_id != outbox.source_record_id:
+        return False
+    detail = approval.detail or {}
+    return not detail.get("manual_draft") or (
+        detail.get("source_record_id") == outbox.source_record_id
+        and detail.get("source_revision") == source_revision_digest(source)
+        and approval.operator == command.operator_id
+    )
+
+
+def verified_sdk_effect(
+    action: Action, job: ActionExecutionJob | None, outboxes: list[Any]
+) -> bool | None:
+    """只认独立读回后持久化的执行证据。非 SDK 动作沿用原验证路径。"""
+    if (
+        action.execution_owner is not ExecutionOwner.XDR_MANAGED
+        or action.action_category.value != "response"
+    ):
+        return None
+    if not _registered_adapter():
+        from app.adapters.factory import disposition_provider_name
+
+        if action.provider_name and action.provider_name != disposition_provider_name(
+            get_settings()
+        ):
+            return False
+        return None
+    settings = get_settings()
+    source = action.disposition_source_ref
+    if (
+        source is None
+        or source.source_product != settings.adapter_name
+        or source.source_tenant_id != settings.adapter_tenant
+        or source.connector_id != settings.adapter_connector
+        or not action.execution_job_id
+        or action.status is not ActionStatus.SUCCESS
+        or action.superseded_by_revision is not None
+        or job is None
+        or job.job_id != action.execution_job_id
+        or job.action_id != action.action_id
+        or job.event_id != action.event_id
+        or job.status is not ExecutionJobStatus.SUCCESS
+        or job.provider_name != action.provider_name
+        or job.provider_name != source.source_product
+        or job.idempotency_key != _entity_job_key(action)
+        or job.raw_result.get("simulated") is not False
+        or job.raw_result.get("adapter_version") != settings.adapter_version
+        or len(job.target_results) != 1
+    ):
+        return False
+    active = [
+        row
+        for row in outboxes
+        if row.intent_kind == DispositionIntentKind.ENTITY_ACTION_SUBMIT.value
+        and not row.superseded_by_disposition_id
+    ]
+    if len(active) != 1:
+        return False
+    row = active[0]
+    target = job.target_results[0]
+    try:
+        effect = EntityEffectCompletion.model_validate(job.raw_result.get("effect_completion"))
+        command = DispositionCommand.model_validate(row.command_payload)
+        kind, subject, applied = parse_entity_effect_target(
+            effect.entity_action_code, effect.canonical_target
+        )
+    except (ValueError, TypeError):
+        return False
+    return bool(
+        effect.verified
+        and row.delivery_status == OutboxDeliveryStatus.DELIVERED.value
+        and row.latest_writeback_status == WritebackStatus.ACCEPTED.value
+        and row.command_payload_sha256 == _payload_sha256(row.command_payload)
+        and command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
+        and command.execution_owner is ExecutionOwner.XDR_MANAGED
+        and command.source_locator == source
+        and row.event_id == action.event_id
+        and _approved_command_matches(action, command, row)
+        and row.action_id == action.action_id == command.action_id == effect.action_id
+        and row.disposition_id == command.disposition_id == effect.disposition_id
+        and row.writeback_id == job.raw_result.get("writeback_id") == effect.writeback_id
+        and effect.provider_writeback_id == job.raw_result.get("provider_writeback_id")
+        and action.tool_name
+        == effect.entity_action_code
+        == getattr(command.operation_params, "entity_action_code", None)
+        and effect.target_type == action.target_type == kind
+        and effect.target == action.target == subject
+        and effect.applied_status == applied
+        and target.status is TargetExecutionStatus.SUCCESS
+        and target.canonical_target
+        == effect.canonical_target
+        == getattr(command.operation_params, "canonical_target", None)
+        and target.artifact_id == effect.provider_record_id
+        and target.raw_result.get("observed_version") == effect.observed_version
+        and target.raw_result.get("disposition_id") == row.disposition_id
+        and target.raw_result.get("writeback_id") == row.writeback_id
+        and target.raw_result.get("entity_action_code") == action.tool_name
+    )
 
 
 def _mirror_writeback_status_to_action(action: orm.Action | None, status: str) -> None:
@@ -667,10 +1048,12 @@ class DispositionSyncService:
             if outbox is None:
                 return None
 
+            command = DispositionCommand.model_validate(outbox.command_payload)
+            if not await _outbox_binding_current(session, outbox, command):
+                return WritebackStatus.UNKNOWN
             adapter = self._resolve_adapter(outbox)
             caps = adapter.capabilities()
             if caps.supports_status_query or caps.supports_lookup_by_idempotency:
-                command = DispositionCommand.model_validate(outbox.command_payload)
                 latest_receipt = await session.scalar(
                     select(orm.DispositionReceipt)
                     .where(orm.DispositionReceipt.writeback_id == writeback_id)
@@ -688,7 +1071,16 @@ class DispositionSyncService:
                     writeback_id=outbox.writeback_id,
                 ):
                     receipt: DispositionReceipt | None = None
-                    if caps.supports_lookup_by_idempotency:
+                    independent = False
+                    if (
+                        _registered_adapter()
+                        and command.intent_kind is DispositionIntentKind.EVENT_STATUS_UPDATE
+                        and outbox.latest_writeback_status == WritebackStatus.ACCEPTED.value
+                        and caps.supports_readback_confirmation
+                    ):
+                        receipt = await adapter.confirm_readback(command)
+                        independent = receipt is not None
+                    elif caps.supports_lookup_by_idempotency:
                         receipt = await adapter.lookup_submission(
                             command.idempotency_key,
                             command.source_locator,
@@ -696,6 +1088,36 @@ class DispositionSyncService:
                     if receipt is None and caps.supports_status_query and provider_job_id:
                         receipt = await adapter.get_status(provider_job_id)
                 if receipt is not None:
+                    try:
+                        receipt = await _checked_lookup(
+                            adapter,
+                            command,
+                            receipt,
+                            independent=independent,
+                            expected_job_id=provider_job_id,
+                            expected_writeback_id=(
+                                (latest_receipt.raw_result or {}).get("provider_writeback_id")
+                                if latest_receipt is not None
+                                else None
+                            ),
+                        )
+                    except DependencyUnavailableError:
+                        return WritebackStatus.UNKNOWN
+                    if _registered_adapter() and receipt.status not in {
+                        WritebackStatus.UNKNOWN,
+                        WritebackStatus(outbox.latest_writeback_status or "pending"),
+                    }:
+                        # 恢复时要保留外部编号和原始证据。单独的状态字符串不能作为完成证明。
+                        observed_from = outbox.latest_writeback_status
+                        observed_sequence = latest_receipt.sequence if latest_receipt else None
+                        await session.close()
+                        await self.update_writeback_status_from_lookup(
+                            writeback_id,
+                            receipt.status,
+                            observed=receipt,
+                            observed_from=observed_from,
+                            observed_sequence=observed_sequence,
+                        )
                     return receipt.status
 
             if not outbox.latest_writeback_status:
@@ -711,7 +1133,13 @@ class DispositionSyncService:
                 return WritebackStatus.UNKNOWN
 
     async def update_writeback_status_from_lookup(
-        self, writeback_id: str, status: WritebackStatus
+        self,
+        writeback_id: str,
+        status: WritebackStatus,
+        *,
+        observed: DispositionReceipt | None = None,
+        observed_from: str | None = None,
+        observed_sequence: int | None = None,
     ) -> None:
         """Update outbox writeback status from a provider-side lookup (ISSUE-062).
 
@@ -726,6 +1154,9 @@ class DispositionSyncService:
         ``abandon`` are accepted).  This method writes the resolved status
         directly without the adjudication gate.
         """
+        if _registered_adapter() and observed is None:
+            # SDK 查单时已原子落库，兼容旧恢复器随后仅带枚举值的重复调用。
+            return
         async with self._session_factory() as session:
             async with session.begin():
                 outbox = await session.scalar(
@@ -739,6 +1170,13 @@ class DispositionSyncService:
                         writeback_id,
                     )
                     return
+                if observed is None:
+                    from app.services.approval_engine import has_registered_provider
+
+                    bound = await session.get(orm.Action, outbox.action_id)
+                    if bound is None or has_registered_provider(bound):
+                        # 运行模式切换后，旧恢复器的状态枚举仍不能替代外部回执。
+                        return
                 # ISSUE-062 Blocker #1 fix: validate the state transition
                 # before writing the provider-resolved status.  The lookup
                 # result is accepted as evidence_adjudication because it comes
@@ -748,6 +1186,19 @@ class DispositionSyncService:
                     if outbox.latest_writeback_status
                     else WritebackStatus.PENDING
                 )
+                if observed is not None:
+                    command = DispositionCommand.model_validate(outbox.command_payload)
+                    if (
+                        outbox.latest_writeback_status != observed_from
+                        or current_status not in {WritebackStatus.ACCEPTED, WritebackStatus.UNKNOWN}
+                        or outbox.superseded_by_disposition_id is not None
+                        or observed.status != status
+                        or await _latest_receipt_sequence(session, writeback_id)
+                        != observed_sequence
+                        or not await _outbox_binding_current(session, outbox, command)
+                    ):
+                        raise WritebackConflictError("查单期间原命令、权限或回执已变化")
+                    parsed = await self._append_receipt(session, outbox, receipt=observed)
                 validate_writeback_status_transition(
                     current_status,
                     status,
@@ -757,7 +1208,7 @@ class DispositionSyncService:
                 outbox.updated_at = datetime.now(UTC)
                 # Fence undelivered outboxes when provider lookup proves terminal success
                 # so a concurrent operator-retry READY claim cannot re-egress (ISSUE-274).
-                if is_operator_retry_terminal_success(status):
+                if is_operator_retry_terminal_success(status) or observed is not None:
                     delivery = OutboxDeliveryStatus(outbox.delivery_status)
                     if delivery in {
                         OutboxDeliveryStatus.READY,
@@ -790,6 +1241,10 @@ class DispositionSyncService:
                 _mirror_writeback_status_to_action(action, status.value)
                 event_id = outbox.event_id
                 adapter_label = self._adapter_label(outbox)
+                if observed is not None and action is not None:
+                    await self._apply_receipt_execution_projection(
+                        session, action, outbox, command, parsed, adapter_label=adapter_label
+                    )
         record_writeback(status=status.value, adapter=adapter_label)
         await self._sync_writeback_summary(event_id)
         await self._maybe_resume(event_id)
@@ -1152,7 +1607,40 @@ class DispositionSyncService:
     async def process_ready_outboxes(self, *, limit: int = 10) -> int:
         delivered = await OutboxWorker(self).run_once(limit=limit)
         await self.reconcile_pending_entity_effects(limit=limit)
+        if _registered_adapter():
+            await self._reconcile_pending_event_readbacks(limit=limit)
         return delivered
+
+    async def _reconcile_pending_event_readbacks(self, *, limit: int) -> None:
+        # 仅补读已受理的事件状态。外部状态尚未可见时轮转到队尾，不能重复提交。
+        async with self._session_factory() as session, session.begin():
+            rows = (
+                await session.scalars(
+                    select(orm.DispositionOutbox)
+                    .where(
+                        orm.DispositionOutbox.intent_kind
+                        == DispositionIntentKind.EVENT_STATUS_UPDATE.value,
+                        orm.DispositionOutbox.delivery_status
+                        == OutboxDeliveryStatus.DELIVERED.value,
+                        orm.DispositionOutbox.latest_writeback_status
+                        == WritebackStatus.ACCEPTED.value,
+                        orm.DispositionOutbox.superseded_by_disposition_id.is_(None),
+                    )
+                    .order_by(orm.DispositionOutbox.updated_at, orm.DispositionOutbox.outbox_id)
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+            ).all()
+            writebacks = [row.writeback_id for row in rows]
+            for row in rows:
+                row.updated_at = datetime.now(UTC)
+        for writeback_id in writebacks:
+            try:
+                await self.lookup_writeback_status(writeback_id)
+            except Exception as exc:
+                logger.warning(
+                    "事件读回延期 writeback=%s error=%s", writeback_id, type(exc).__name__
+                )
 
     async def deliver_outbox(self, outbox_id: str) -> None:
         """Public entry point for synchronous outbox delivery (ISSUE-064).
@@ -1164,6 +1652,10 @@ class DispositionSyncService:
         ``submit`` runs inside the delivery transaction; retrying the whole
         method can double-submit after a post-submit deadlock.
         """
+        if _registered_adapter():
+            # 同步触发也先提交租约。进程在外部受理后崩溃时只能走查单，不能重新提交。
+            await OutboxWorker(self).run_once(limit=1, only_outbox_id=outbox_id)
+            return
         await self._deliver_outbox(outbox_id)
 
     async def _deliver_outbox(self, outbox_id: str) -> None:
@@ -1278,6 +1770,7 @@ class DispositionSyncService:
                 execution_owner = ExecutionOwner(raw_execution_owner)
                 try:
                     assert_writeback_side_effects_allowed(
+                        settings=get_settings(),
                         action_id=outbox.action_id,
                         execution_owner=execution_owner,
                     )
@@ -1319,7 +1812,11 @@ class DispositionSyncService:
                 # (APPROVED/EXECUTING/SUCCESS, not superseded).
                 # Fail-closed → DEAD_LETTER, never delivered.
                 if command.intent_kind in _DELIVERY_APPROVAL_RECHECK_INTENTS:
-                    if not _action_still_approved_for_delivery(action_row):
+                    if not _action_still_approved_for_delivery(
+                        action_row
+                    ) or not await _outbox_binding_current(
+                        session, outbox, command, submitting=True
+                    ):
                         logger.warning(
                             "outbox delivery blocked: approval revoked before delivery "
                             "outbox=%s action_id=%s status=%s superseded_by=%s",
@@ -1370,11 +1867,15 @@ class DispositionSyncService:
                         outbox_id,
                     )
                     return
-                existing_receipt_id = await session.scalar(
-                    select(orm.DispositionReceipt.writeback_id)
-                    .where(orm.DispositionReceipt.writeback_id == outbox.writeback_id)
-                    .limit(1)
+                receipt_query = select(orm.DispositionReceipt.writeback_id).where(
+                    orm.DispositionReceipt.writeback_id == outbox.writeback_id
                 )
+                if _registered_adapter() and existing_status is WritebackStatus.PENDING:
+                    # 仅在权威查询证明未受理并已回到 PENDING 时允许重试历史 UNKNOWN。
+                    receipt_query = receipt_query.where(
+                        orm.DispositionReceipt.status != WritebackStatus.UNKNOWN.value
+                    )
+                existing_receipt_id = await session.scalar(receipt_query.limit(1))
                 if existing_receipt_id is not None:
                     logger.info(
                         "outbox delivery skipped: receipt already stored outbox=%s",
@@ -1388,7 +1889,7 @@ class DispositionSyncService:
                     disposition_id=outbox.disposition_id,
                     writeback_id=outbox.writeback_id,
                 ):
-                    receipt = await adapter.submit(command)
+                    receipt = _submitted_receipt(command, await adapter.submit(command))
                 parsed_receipt = await self._append_receipt(session, outbox, receipt=receipt)
                 receipt = parsed_receipt
 
@@ -1400,6 +1901,7 @@ class DispositionSyncService:
                 # transition actually occurred (provider truth).
                 if (
                     command.intent_kind == DispositionIntentKind.EVENT_STATUS_UPDATE
+                    and receipt.status is WritebackStatus.ACCEPTED
                     and adapter.capabilities().supports_readback_confirmation
                 ):
                     try:
@@ -1412,6 +1914,14 @@ class DispositionSyncService:
                         ):
                             confirmed = await adapter.confirm_readback(command)
                         if confirmed is not None:
+                            _validate_provider_receipt(
+                                command,
+                                confirmed,
+                                expected_writeback_id=receipt.raw_result.get(
+                                    "provider_writeback_id"
+                                ),
+                                expected_job_id=receipt.provider_job_id,
+                            )
                             receipt = await self._append_receipt(
                                 session,
                                 outbox,
@@ -1501,14 +2011,12 @@ class DispositionSyncService:
         confirmation_evidence: ConfirmationEvidence | None = None,
         provider_message: str | None = None,
     ) -> DispositionReceipt:
-        seq_row = await session.scalar(
-            select(orm.DispositionReceipt.sequence)
-            .where(orm.DispositionReceipt.writeback_id == outbox.writeback_id)
-            .order_by(orm.DispositionReceipt.sequence.desc())
-            .limit(1)
-        )
+        seq_row = await _latest_receipt_sequence(session, outbox.writeback_id)
         sequence = int(seq_row or 0) + 1
         if receipt is not None:
+            _validate_provider_receipt(
+                DispositionCommand.model_validate(outbox.command_payload), receipt
+            )
             provider_writeback_id = receipt.writeback_id
             parsed = receipt.model_copy(
                 update={
@@ -1540,6 +2048,9 @@ class DispositionSyncService:
                 confirmed_at=now if status is WritebackStatus.CONFIRMED else None,
             )
         parsed = sanitize_disposition_receipt(parsed)
+        if receipt is not None and _registered_adapter() and parsed.truncated:
+            # 原始载荷超限可截断。独立读回必须使用的外部回执编号已经单独通过长度及脱敏校验。
+            parsed.raw_result["provider_writeback_id"] = receipt.writeback_id
         session.add(
             orm.DispositionReceipt(
                 writeback_id=parsed.writeback_id,
@@ -1588,7 +2099,9 @@ class DispositionSyncService:
 
         current = ActionStatus(action.status)
         if current is not ActionStatus.EXECUTING and not (
-            resolve_unknown and current is ActionStatus.UNKNOWN and receipt.status is not WritebackStatus.UNKNOWN
+            resolve_unknown
+            and current is ActionStatus.UNKNOWN
+            and receipt.status is not WritebackStatus.UNKNOWN
         ):
             return
         if receipt.status is WritebackStatus.ACCEPTED:
@@ -1621,6 +2134,9 @@ class DispositionSyncService:
         *,
         adapter_label: str,
     ) -> ActionExecutionJob | None:
+        if _registered_adapter() and receipt.status is WritebackStatus.UNKNOWN:
+            # 失联仅说明提交结果未知，保留执行任务等待查单，避免提前进入不可恢复的终态。
+            return None
         entity_effect_pending = (
             command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
             and receipt.status is WritebackStatus.ACCEPTED
@@ -1632,6 +2148,7 @@ class DispositionSyncService:
                 action,
                 receipt,
                 adapter_label=adapter_label,
+                resolve_unknown=_registered_adapter(),
             )
         return await self._persist_execution_job_from_receipt(
             session,
@@ -1661,12 +2178,13 @@ class DispositionSyncService:
         row = await session.get(orm.ActionExecutionJob, job_id, with_for_update=True)
         if row is None:
             return None
-        from app.providers.tools.mock_provider import map_disposition_receipt_to_job
         from app.services.action_execution_service import _apply_job_row
+        from app.services.receipt_projection import map_disposition_receipt_to_job
 
         current = ExecutionJobStatus(row.status)
         mapped = map_disposition_receipt_to_job(
             receipt,
+            provider_name=row.provider_name,
             event_id=outbox.event_id,
             idempotency_key=row.idempotency_key,
             job_id=job_id,
@@ -1677,7 +2195,6 @@ class DispositionSyncService:
                 "claimed_by": row.claimed_by,
                 "lease_expires_at": row.lease_expires_at,
                 "poll_after_ms": row.poll_after_ms,
-                "provider_name": row.provider_name,
             }
         )
         if (
@@ -1692,6 +2209,13 @@ class DispositionSyncService:
                 mapped.status,
                 provider_confirmed_terminal=receipt.status is WritebackStatus.CONFIRMED,
             )
+        # 实体受理结果留在回执，不能抢先占用执行结果的唯一位置。
+        if (
+            _registered_adapter()
+            and command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
+            and receipt.status is WritebackStatus.ACCEPTED
+        ):
+            mapped = mapped.model_copy(update={"target_results": []})
         if mapped.target_results:
             synced = await sync_target_results_in_tx(
                 session,
@@ -1707,7 +2231,6 @@ class DispositionSyncService:
                     receipt.writeback_id,
                 )
         _apply_job_row(row, mapped)
-        _ = command  # correlation for future live adapters
         return mapped
 
     @staticmethod
@@ -1715,25 +2238,19 @@ class DispositionSyncService:
         adapter: BaseDispositionAdapter,
         receipt: DispositionReceipt,
     ) -> bool:
-        """Call ``read_entity_effect_completion`` when the adapter declares it.
-
-        Layer 6a: live_xdr / SIMULATION_ENABLED=false must still invoke Sangfor
-        (and any other adapter that sets the flag). Mock-only job finishing stays
-        inside MockXDRDispositionAdapter.read_entity_effect_completion.
-        ``receipt`` is unused; kept so call sites stay stable.
-        """
+        """只按适配器声明的独立读回能力调度，不依赖平台名。"""
         _ = receipt
         return adapter.capabilities().supports_entity_effect_readback is True
 
     async def reconcile_pending_entity_effects(self, *, limit: int = 10) -> int:
         """Poll independently-applied provider effects for delivered entity commands."""
-        async with self._session_factory() as session:
+        async with self._session_factory() as session, session.begin():
             pending_projection = orm.ActionExecutionJob.raw_result[
                 "effect_projection_pending"
             ].as_boolean()
-            outbox_ids = list(
+            rows = list(
                 await session.scalars(
-                    select(orm.DispositionOutbox.outbox_id)
+                    select(orm.DispositionOutbox)
                     .join(
                         orm.Action,
                         orm.Action.action_id == orm.DispositionOutbox.action_id,
@@ -1749,6 +2266,7 @@ class DispositionSyncService:
                         == OutboxDeliveryStatus.DELIVERED.value,
                         orm.DispositionOutbox.latest_writeback_status
                         == WritebackStatus.ACCEPTED.value,
+                        orm.DispositionOutbox.superseded_by_disposition_id.is_(None),
                         or_(
                             orm.ActionExecutionJob.status.in_(
                                 [
@@ -1759,10 +2277,15 @@ class DispositionSyncService:
                             pending_projection.is_(True),
                         ),
                     )
-                    .order_by(orm.DispositionOutbox.created_at)
+                    .order_by(orm.DispositionOutbox.updated_at, orm.DispositionOutbox.outbox_id)
                     .limit(limit)
+                    .with_for_update(of=orm.DispositionOutbox, skip_locked=True)
                 )
             )
+            # 一批长期离线的目标不能阻塞其余已受理动作的读回。
+            outbox_ids = [row.outbox_id for row in rows]
+            for row in rows:
+                row.updated_at = datetime.now(UTC)
         reconciled = 0
         for outbox_id in outbox_ids:
             try:
@@ -1789,7 +2312,16 @@ class DispositionSyncService:
             )
             if action is None or receipt_row is None:
                 return False
+            if _registered_adapter() and (
+                receipt_row.action_id != outbox.action_id
+                or receipt_row.disposition_id != outbox.disposition_id
+                or receipt_row.source_record_id != outbox.source_record_id
+                or receipt_row.simulated
+            ):
+                return False
             command = DispositionCommand.model_validate(outbox.command_payload)
+            if not await _outbox_binding_current(session, outbox, command, accepted=receipt_row):
+                return False
             receipt = DispositionReceipt.model_validate(
                 {
                     "writeback_id": receipt_row.writeback_id,
@@ -1822,7 +2354,7 @@ class DispositionSyncService:
                 receipt,
                 adapter,
             )
-        except DependencyUnavailableError as exc:
+        except (DependencyUnavailableError, TimeoutError, OSError, ValueError) as exc:
             logger.warning(
                 "entity effect readback unavailable; will retry outbox=%s error=%s",
                 outbox_id,
@@ -1865,7 +2397,20 @@ class DispositionSyncService:
                     outbox_id,
                     with_for_update=True,
                 )
-                if locked_action is None or locked_outbox is None:
+                if (
+                    locked_action is None
+                    or locked_outbox is None
+                    or locked_action.execution_job_id != job_id
+                    or locked_outbox.writeback_id != receipt.writeback_id
+                    or locked_outbox.delivery_status != OutboxDeliveryStatus.DELIVERED.value
+                    or locked_outbox.latest_writeback_status != WritebackStatus.ACCEPTED.value
+                    or locked_outbox.command_payload != outbox.command_payload
+                    or await _latest_receipt_sequence(session, receipt.writeback_id)
+                    != receipt.sequence
+                    or not await _outbox_binding_current(
+                        session, locked_outbox, command, accepted=receipt_row
+                    )
+                ):
                     return False
                 if completion.verified:
                     projection = await self._finalize_entity_effect_completion(
@@ -1978,6 +2523,15 @@ class DispositionSyncService:
             return None
         if not self._entity_effect_readback_enabled(adapter, receipt):
             return None
+        if _registered_adapter():
+            # 外部接口只透出适配器自己的来源编号。回执主键与外部编号分别用于双向关联。
+            if receipt.source_record_id == "" or not receipt.raw_result.get(
+                "provider_writeback_id"
+            ):
+                raise DependencyUnavailableError("无法关联原始受理回执")
+            receipt = receipt.model_copy(
+                update={"source_record_id": command.source_locator.source_object_id}
+            )
         completion = await adapter.read_entity_effect_completion(command, receipt)
         return completion
 
@@ -2006,6 +2560,11 @@ class DispositionSyncService:
         return (
             completion.disposition_id == command.disposition_id
             and completion.action_id == action.action_id == command.action_id
+            and receipt.action_id == action.action_id
+            and receipt.disposition_id == command.disposition_id
+            and action.tool_name == entity_action_code
+            and action.target_type == expected_type
+            and action.target == expected_target
             and completion.writeback_id == receipt.writeback_id
             and completion.provider_writeback_id == provider_writeback_id
             and completion.entity_action_code == entity_action_code
@@ -2041,13 +2600,9 @@ class DispositionSyncService:
         )
         now = datetime.now(UTC)
         canonical_target = (
-            completion.canonical_target
-            if completion is not None and completion.canonical_target
-            else (
-                f"{action.target_type}:{action.target}"
-                if action.target_type and action.target
-                else (action.target or "")
-            )
+            f"{action.target_type}:{action.target}"
+            if action.target_type and action.target
+            else (action.target or "")
         )
         target_result = TargetExecutionResult(
             canonical_target=canonical_target,
@@ -2067,6 +2622,18 @@ class DispositionSyncService:
             targets=[target_result],
         )
         row.status = ExecutionJobStatus.UNKNOWN.value
+        # 无法确认的读回需要和作业在同一事务内收敛。受理中的命令不会被租约回收器重发。
+        if ActionStatus(action.status) is ActionStatus.EXECUTING:
+            from app.models.enums import ActionCategory
+            from app.models.workflow import validate_action_status_transition
+
+            validate_action_status_transition(
+                ActionCategory(action.action_category),
+                ActionStatus.EXECUTING,
+                ActionStatus.UNKNOWN,
+            )
+            action.status = ActionStatus.UNKNOWN.value
+            action.updated_at = now
         row.claimed_by = None
         row.lease_expires_at = None
         row.updated_at = now
@@ -2172,14 +2739,19 @@ class DispositionSyncService:
         row.updated_at = now
         row.provider_code = completion.provider_code
         row.provider_message = completion.provider_message
-        row.raw_result = sanitize_raw_result(
-            {
-                **dict(row.raw_result or {}),
-                "effect_completion": completion.model_dump(mode="json"),
-                "writeback_id": receipt.writeback_id,
-                "effect_projection_pending": True,
-                "simulated": receipt.simulated,
-            }
+        evidence = {
+            "effect_completion": completion.model_dump(mode="json"),
+            "writeback_id": receipt.writeback_id,
+            "provider_writeback_id": completion.provider_writeback_id,
+            "effect_projection_pending": True,
+            "simulated": receipt.simulated,
+        }
+        if _registered_adapter():
+            evidence["adapter_version"] = get_settings().adapter_version
+        combined = sanitize_raw_result({**dict(row.raw_result or {}), **evidence})
+        # 超长原始响应已单独留在回执中，优先保留读回证据和关联键。
+        row.raw_result = (
+            combined if "effect_completion" in combined else sanitize_raw_result(evidence)
         )
         if ActionStatus(action.status) is ActionStatus.EXECUTING:
             from app.models.enums import ActionCategory
@@ -2293,6 +2865,11 @@ class DispositionSyncService:
         session: AsyncSession,
         outbox: orm.DispositionOutbox,
     ) -> _OperatorRetryDecision:
+        command = DispositionCommand.model_validate(outbox.command_payload)
+        if not await _outbox_binding_current(session, outbox, command):
+            return _OperatorRetryDecision(
+                action=_OperatorRetryAction.BLOCKED, reason="适配器或审批绑定已变化"
+            )
         adapter = self._resolve_adapter(outbox)
         caps = adapter.capabilities()
         safe_retry = adapter.allows_safe_retry()
@@ -2311,7 +2888,6 @@ class DispositionSyncService:
                 ),
             )
 
-        command = DispositionCommand.model_validate(outbox.command_payload)
         receipt: DispositionReceipt | None = None
         lookup_degraded = False
         idempotency_lookup_done = False
@@ -2322,7 +2898,7 @@ class DispositionSyncService:
                     command.source_locator,
                 )
                 idempotency_lookup_done = True
-            if receipt is None and caps.supports_status_query:
+            if (receipt is None and caps.supports_status_query) or _registered_adapter():
                 latest_receipt = await session.scalar(
                     select(orm.DispositionReceipt)
                     .where(orm.DispositionReceipt.writeback_id == outbox.writeback_id)
@@ -2332,8 +2908,33 @@ class DispositionSyncService:
                 provider_job_id = (
                     latest_receipt.provider_job_id if latest_receipt is not None else None
                 )
-                if provider_job_id:
+                if receipt is None and caps.supports_status_query and provider_job_id:
                     receipt = await adapter.get_status(provider_job_id)
+                if (
+                    receipt is None
+                    and _registered_adapter()
+                    and latest_receipt is not None
+                    and (
+                        provider_job_id
+                        or (latest_receipt.raw_result or {}).get("provider_writeback_id")
+                    )
+                ):
+                    return _OperatorRetryDecision(
+                        action=_OperatorRetryAction.BLOCKED,
+                        reason="已记录外部编号，查单为空不能证明从未受理",
+                    )
+                if receipt is not None:
+                    receipt = await _checked_lookup(
+                        adapter,
+                        command,
+                        receipt,
+                        expected_job_id=provider_job_id,
+                        expected_writeback_id=(
+                            (latest_receipt.raw_result or {}).get("provider_writeback_id")
+                            if latest_receipt
+                            else None
+                        ),
+                    )
         except Exception as exc:
             logger.warning(
                 "operator retry lookup degraded writeback=%s: %s",
@@ -2361,7 +2962,7 @@ class DispositionSyncService:
                     reason="lookup still UNKNOWN; manual adjudication required",
                 )
             if receipt.status in {WritebackStatus.FAILED, WritebackStatus.PARTIAL}:
-                if safe_retry:
+                if safe_retry and not _registered_adapter():
                     return _OperatorRetryDecision(
                         action=_OperatorRetryAction.RE_ENQUEUE,
                         adapter_allows_safe_retry=True,
@@ -2394,15 +2995,9 @@ class DispositionSyncService:
 
     def _resolve_adapter(self, outbox: orm.DispositionOutbox) -> BaseDispositionAdapter:
         payload = outbox.command_payload or {}
-        locator = payload.get("source_locator") or {}
-        product = str(locator.get("source_product") or "mock_xdr")
-        try:
-            return self._adapters.get(product)
-        except AdapterNotFoundError:
-            names = self._adapters.list_names()
-            if len(names) == 1:
-                return self._adapters.get(names[0])
-            raise
+        return self._adapters.resolve(
+            SourceObjectLocator.model_validate(payload.get("source_locator"))
+        )
 
     async def _sync_writeback_summary(self, event_id: str) -> None:
         summary_payload: dict[str, Any] | None = None
@@ -2689,6 +3284,8 @@ class DispositionSyncService:
                 for row in rows:
                     try:
                         command = DispositionCommand.model_validate(row.command_payload)
+                        if not await _outbox_binding_current(session, row, command):
+                            raise DependencyUnavailableError("审批与适配器绑定已失效")
                         adapter = self._resolve_adapter(row)
                     except Exception as exc:
                         row.last_error_code = "lookup_claim_invalid"
@@ -2722,6 +3319,12 @@ class DispositionSyncService:
                             command_payload_sha256=row.command_payload_sha256,
                             command=command,
                             adapter=adapter,
+                            receipt_sequence=latest_receipt.sequence if latest_receipt else None,
+                            provider_writeback_id=(
+                                (latest_receipt.raw_result or {}).get("provider_writeback_id")
+                                if latest_receipt
+                                else None
+                            ),
                             provider_job_id=(
                                 latest_receipt.provider_job_id
                                 if latest_receipt is not None
@@ -2759,6 +3362,14 @@ class DispositionSyncService:
                     )
                 if lookup_receipt is None and caps.supports_status_query and claim.provider_job_id:
                     lookup_receipt = await claim.adapter.get_status(claim.provider_job_id)
+                if lookup_receipt is not None:
+                    lookup_receipt = await _checked_lookup(
+                        claim.adapter,
+                        claim.command,
+                        lookup_receipt,
+                        expected_writeback_id=claim.provider_writeback_id,
+                        expected_job_id=claim.provider_job_id,
+                    )
         except Exception as exc:
             logger.warning(
                 "paused outbox lookup degraded outbox=%s error=%s",
@@ -2774,6 +3385,12 @@ class DispositionSyncService:
             return _PausedLookupOutcome(
                 kind=_PausedLookupKind.FOUND,
                 receipt=lookup_receipt,
+            )
+        if _registered_adapter() and (claim.provider_job_id or claim.provider_writeback_id):
+            return _PausedLookupOutcome(
+                kind=_PausedLookupKind.DEGRADED,
+                error_code="lookup_inconclusive",
+                detail="已记录外部编号，查单为空不能证明从未受理",
             )
         if caps.supports_lookup_by_idempotency:
             return _PausedLookupOutcome(kind=_PausedLookupKind.NOT_FOUND)
@@ -2815,6 +3432,18 @@ class DispositionSyncService:
                 outbox.updated_at = now
                 action = await session.get(orm.Action, outbox.action_id, with_for_update=True)
 
+                if (
+                    await _latest_receipt_sequence(session, outbox.writeback_id)
+                    != claim.receipt_sequence
+                ):
+                    # 在途查单已过时，保留新回执状态，下一轮按新外部编号复核。
+                    return False, None, None
+                if not await _outbox_binding_current(session, outbox, claim.command):
+                    outcome = _PausedLookupOutcome(
+                        kind=_PausedLookupKind.DEGRADED,
+                        error_code="lookup_binding_changed",
+                        detail="查单期间审批或适配器绑定已变化",
+                    )
                 if outcome.kind is _PausedLookupKind.DEGRADED:
                     outbox.latest_writeback_status = WritebackStatus.UNKNOWN.value
                     outbox.last_error_code = outcome.error_code or "lookup_degraded"
@@ -3409,9 +4038,12 @@ class OutboxWorker:
     def __init__(self, service: DispositionSyncService) -> None:
         self._service = service
 
-    async def run_once(self, *, limit: int = 10) -> int:
-        await self._service.reconcile_paused_outboxes(limit=limit)
-        claimed = await self._claim_batch(limit=limit)
+    async def run_once(self, *, limit: int = 10, only_outbox_id: str | None = None) -> int:
+        if only_outbox_id is None:
+            await self._service.reconcile_paused_outboxes(limit=limit)
+            claimed = await self._claim_batch(limit=limit)
+        else:
+            claimed = await self._claim_batch(limit=limit, only_outbox_id=only_outbox_id)
         for outbox_id in claimed:
             try:
                 await self._service._deliver_outbox(outbox_id)
@@ -3474,7 +4106,7 @@ class OutboxWorker:
                 )
         return len(claimed)
 
-    async def _claim_batch(self, *, limit: int) -> list[str]:
+    async def _claim_batch(self, *, limit: int, only_outbox_id: str | None = None) -> list[str]:
         now = datetime.now(UTC)
         claimed: list[str] = []
         paused_updates: list[tuple[str, str]] = []
@@ -3485,6 +4117,9 @@ class OutboxWorker:
                         select(orm.DispositionOutbox)
                         .where(
                             orm.DispositionOutbox.superseded_by_disposition_id.is_(None),
+                            orm.DispositionOutbox.outbox_id == only_outbox_id
+                            if only_outbox_id is not None
+                            else orm.DispositionOutbox.outbox_id.is_not(None),
                             or_(
                                 and_(
                                     orm.DispositionOutbox.delivery_status

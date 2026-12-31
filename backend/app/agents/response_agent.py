@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -765,6 +765,8 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         playbook_kb_service: Any | None = None,
         playbook_release_service: Any | None = None,
         capability_manifest: CapabilityManifest | None = None,
+        capability_resolver: Callable[[SourceObjectLocator | None], CapabilityManifest]
+        | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         scenario_id: str | None = None,
         tool_index: Mapping[str, ToolMeta] | None = None,
@@ -785,15 +787,16 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         # P0-03：生产 / live 处置链路强制真实能力清单；Mock 回退仅限 dev/test。
         # 生产命中 Mock 回退即 raise，禁止据此派发。
         if capability_manifest is None:
-            from app.core.config import get_settings, is_mock_disposition_mode
+            from app.adapters.factory import mock_response_enabled
+            from app.core.config import get_settings
 
-            settings = get_settings()
-            if settings.is_production() or not is_mock_disposition_mode(settings.disposition_mode):
+            if not mock_response_enabled(get_settings()):
                 raise RuntimeError(
                     "live_requires_approved_capability_manifest: "
                     "production/live ResponseAgent requires a real capability manifest"
                 )
             capability_manifest = build_mock_capability_manifest()
+        self._capability_resolver = capability_resolver
         self.capability_manifest = capability_manifest
         self.session_factory = session_factory
         self.scenario_id = scenario_id
@@ -802,6 +805,16 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
 
     async def _run(self, input: ResponseAgentInput) -> ResponsePlan:
         ctx = await self._load_context(input)
+        # 规划只能使用该事件当前的授权。并发请求不共享可变能力快照。
+        if self._capability_resolver is None:
+            return await self._run_scoped(input, ctx)
+        from copy import copy
+
+        runner = copy(self)
+        runner.capability_manifest = self._capability_resolver(ctx.get("source_locator"))
+        return await runner._run_scoped(input, ctx)
+
+    async def _run_scoped(self, input: ResponseAgentInput, ctx: dict[str, Any]) -> ResponsePlan:
         plan_revision = int(ctx.get("plan_revision") or 1)
         disposition_only = bool(ctx.get("disposition_only_intent"))
         disposition_policy = ctx.get("disposition_policy") or DispositionPolicy.REQUIRED
@@ -1391,10 +1404,30 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             return result
         return None
 
+    @staticmethod
+    def _source_locator(ref: Any) -> SourceObjectLocator | None:
+        if hasattr(ref, "model_dump"):
+            ref = ref.model_dump(mode="json")
+        if not isinstance(ref, dict):
+            return None
+        keys = (
+            "source_product",
+            "source_tenant_id",
+            "connector_id",
+            "source_kind",
+            "source_object_id",
+        )
+        if not all(isinstance(ref.get(k), str) and ref[k].strip() for k in keys):
+            return None
+        try:
+            return SourceObjectLocator.model_validate(
+                {k: ref.get(k) for k in (*keys, "source_object_type")}
+            )
+        except ValueError:
+            return None
+
     async def _load_context(self, input: ResponseAgentInput) -> dict[str, Any]:
         ctx: dict[str, Any] = {"plan_revision": 1}
-        if self.working_memory is None:
-            return ctx
         for key in (
             "triage_result",
             "execution_plan",
@@ -1403,6 +1436,8 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             "false_positive_match",
             "event",
         ):
+            if self.working_memory is None:
+                break
             try:
                 value = await self.working_memory.read(input.event_id, key)
             except Exception:
@@ -1421,19 +1456,10 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             ref = event_summary.get("creation_source_ref") or event_summary.get(
                 "primary_source_ref"
             )
-            if isinstance(ref, dict):
-                ctx["source_locator"] = SourceObjectLocator(
-                    source_product=str(ref.get("source_product") or "mock_xdr"),
-                    source_tenant_id=str(ref.get("source_tenant_id") or "tenant-1"),
-                    connector_id=str(ref.get("connector_id") or "conn-mock"),
-                    source_kind=SourceObjectKind(
-                        str(ref.get("source_kind") or SourceObjectKind.INCIDENT.value)
-                    ),
-                    source_object_type=ref.get("source_object_type"),
-                    source_object_id=str(ref.get("source_object_id") or "INC-UNKNOWN"),
-                )
+            ctx["source_locator"] = self._source_locator(ref)
 
         if self.event_service is not None:
+            ctx.pop("source_locator", None)
             getter = getattr(self.event_service, "get_event", None)
             if getter is not None:
                 try:
@@ -1448,30 +1474,7 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                         else:
                             ctx["final_verdict"] = verdict
                         ref = getattr(event, "creation_source_ref", None)
-                        if ref is not None and "source_locator" not in ctx:
-                            dumped = (
-                                ref.model_dump(mode="json") if hasattr(ref, "model_dump") else ref
-                            )
-                            if isinstance(dumped, dict):
-                                ctx["source_locator"] = SourceObjectLocator(
-                                    source_product=str(
-                                        dumped.get("source_product") or "mock_xdr"
-                                    ),
-                                    source_tenant_id=str(
-                                        dumped.get("source_tenant_id") or "tenant-1"
-                                    ),
-                                    connector_id=str(dumped.get("connector_id") or "conn-mock"),
-                                    source_kind=SourceObjectKind(
-                                        str(
-                                            dumped.get("source_kind")
-                                            or SourceObjectKind.INCIDENT.value
-                                        )
-                                    ),
-                                    source_object_type=dumped.get("source_object_type"),
-                                    source_object_id=str(
-                                        dumped.get("source_object_id") or "INC-UNKNOWN"
-                                    ),
-                                )
+                        ctx["source_locator"] = self._source_locator(ref)
                 except Exception:
                     logger.debug("event_service.get_event failed", exc_info=True)
 

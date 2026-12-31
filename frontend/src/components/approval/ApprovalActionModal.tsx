@@ -1,6 +1,7 @@
 /** ApprovalActionModal — approve / reject dialog (ISSUE-073 / ISSUE-207). */
 
 import { Modal, Form, Input } from "antd";
+import { useRef } from "react";
 import {
   currentApproverDisplay,
   newDecisionId,
@@ -27,13 +28,15 @@ export default function ApprovalActionModal({
   onCancel,
 }: ApprovalActionModalProps) {
   const [form] = Form.useForm<{ comment: string }>();
+  const confirming = useRef(false);
 
   const title = mode === "approve" ? "批准动作" : "拒绝动作";
   const okText = mode === "approve" ? "批准" : "拒绝";
   const isReject = mode === "reject";
 
   const handleOk = async () => {
-    if (!actionId) return;
+    if (!actionId || loading || confirming.current) return;
+    confirming.current = true;
     try {
       const values = await form.validateFields();
       const comment = values.comment?.trim();
@@ -45,6 +48,8 @@ export default function ApprovalActionModal({
       form.resetFields();
     } catch {
       // Validation failed or onConfirm rejected — keep modal + form values.
+    } finally {
+      confirming.current = false;
     }
   };
 
@@ -71,7 +76,7 @@ export default function ApprovalActionModal({
           <Form.Item
             name="comment"
             label="拒绝原因"
-            rules={[{ required: true, message: "拒绝必须填写原因" }]}
+            rules={[{ required: true, whitespace: true, message: "拒绝必须填写原因" }]}
           >
             <TextArea rows={3} placeholder="请填写拒绝原因" />
           </Form.Item>

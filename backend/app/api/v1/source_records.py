@@ -90,14 +90,20 @@ async def ingest_source_record(
 ) -> s.IngestSourceRecordResponse:
     """Accept one Source* object and upsert/create the linked SecurityEvent."""
     # Lazy import avoids api.v1 ↔ event_service ↔ context_service circular import.
+    from app.adapters.factory import reserved_reference
+    from app.core.config import get_settings
     from app.services.event_service import IngestableSource
 
-    _ = principal
-    if (
-        body.reference.connector_id.startswith("ta-")
-        or body.reference.source_object_type == "trusted-audit-v1"
-    ):
-        raise HTTPException(403, "保留审计来源")
+    settings = get_settings()
+    for ref in (body.reference, body.incident_ref, *(body.related_alert_refs or [])):
+        if ref is None:
+            continue
+        if (
+            reserved_reference(settings, ref)
+            or (principal.tenant_id and principal.tenant_id != ref.source_tenant_id)
+            or (settings.is_production() and not principal.tenant_id)
+        ):
+            raise HTTPException(403, "保留或无权写入的来源")
     normalized = dict(body.normalized or {})
     raw = dict(body.raw_payload or {})
     title = str(normalized.get("title") or raw.get("title") or "").strip() or None
@@ -159,6 +165,10 @@ async def get_source_record(
         async with session_factory() as session:
             obj = await session.get(orm.SourceObject, source_record_id)
             if obj is not None:
+                if (principal.tenant_id and obj.source_tenant_id != principal.tenant_id) or (
+                    get_settings().is_production() and not principal.tenant_id
+                ):
+                    raise HTTPException(404, "来源不存在")
                 try:
                     current_disposition = SourceDisposition(obj.current_source_disposition)
                 except ValueError:

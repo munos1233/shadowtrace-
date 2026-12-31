@@ -116,15 +116,57 @@ export interface PendingCorrelation {
   established: false;
 }
 
+export const admissionLabel: Record<string, string> = {
+  order_unconfirmed: "缺少可靠的事件顺序，不能进入模型",
+  telemetry_only: "普通遥测、进程生命周期或采集缺口不能进入模型",
+  weak_attribution: "单条高危记录的归因或证据不足，不能进入模型",
+  pending_correlation: "待核关联不能进入模型",
+  connect_unverified: "外联未证实的不完整案件不能进入模型",
+  shadow_candidate: "尚未形成强案件的检测候选不能进入模型",
+  shared_context: "仅共享上下文的时间线不能进入模型",
+  single_event: "单条安全事件不能进入模型",
+  low_risk: "本版风险未达到研判准入要求",
+  untrusted_evidence: "证据来源或归属未通过核验",
+  evidence_unavailable: "缺少有效证据，暂不能研判",
+  evidence_limit: "本版证据超出可复核范围，请先人工核对",
+  evidence_changed: "证据已变化，需刷新案件",
+  resolved: "本版案件已办结",
+  assigned_elsewhere: "该案件已由其他调查员领取，仅可查看本版研判",
+  model_unavailable: "当前模型不可用",
+  not_strong_case: "只有强证据案件可以进入模型",
+};
+
+export const conclusionLabel: Record<string, string> = {
+  insufficient: "证据不足",
+  suspicious: "存在疑点",
+  likely_benign: "倾向正常",
+};
+
 export interface IncidentModelReview {
+  publication_version: number;
+  in_progress: boolean;
+  called: boolean;
+  reused: boolean;
+  simulated: boolean;
+  projection: {
+    steps: { index: number; category: string; seconds: number }[];
+    gaps: string[];
+  } | null;
   eligible: boolean;
   reason: string | null;
   can_confirm: boolean;
   network?: "connect_confirmed" | "connect_unverified" | null;
-  fingerprint?: string | null;
-  case_version?: string | null;
+  fingerprint: string | null;
+  case_version: string;
   review: {
     model_name: string;
+    explanation: string;
+    alternative: string;
+    next_check: string;
+    actor: string;
+    reason: string;
+    created_at: string;
+    simulated: boolean;
     conclusion: string;
     references: number[];
     evidence_fingerprint: string;
@@ -241,7 +283,6 @@ export interface CrossDomainCase {
     trusted_device_fingerprint?: string | null;
     device_fingerprints?: string[];
     device_ids?: string[];
-    probe_device_fingerprints?: string[];
     strength?: string;
     authorization_mode?: "explicit_devices" | "tenant_wide";
   };
@@ -295,16 +336,20 @@ export function getIncident(incidentId: string) {
   return apiClient.get<IncidentDetail>(`/incidents/${encodeURIComponent(incidentId)}`);
 }
 
-export function getIncidentModelReview(incidentId: string) {
-  return apiClient.get<IncidentModelReview>(`/incidents/${encodeURIComponent(incidentId)}/model-review`);
+export function getIncidentModelReview(incidentId: string, signal?: AbortSignal) {
+  return apiClient.get<IncidentModelReview>(`/incidents/${encodeURIComponent(incidentId)}/model-review`, {
+    skipGlobalErrorToast: true, signal, headers: { "Cache-Control": "no-cache" },
+  });
 }
 
-export function confirmIncidentModelReview(incidentId: string, fingerprint: string, caseVersion: string) {
+export function confirmIncidentModelReview(incidentId: string, fingerprint: string, caseVersion: string,
+  reason: string, signal?: AbortSignal) {
   return apiClient.post<IncidentModelReview>(`/incidents/${encodeURIComponent(incidentId)}/model-review`, {
     confirm: true,
     fingerprint,
     case_version: caseVersion,
-  });
+    reason: reason.trim(),
+  }, { skipGlobalErrorToast: true, signal });
 }
 
 export interface IncidentRevision {
@@ -315,6 +360,7 @@ export interface IncidentRevision {
   observation_ids: string[];
   candidate_ids: string[];
   review_conclusion: string | null;
+  review_simulated?: boolean | null;
   work_state?: string;
 }
 

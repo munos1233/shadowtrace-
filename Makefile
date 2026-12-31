@@ -1,6 +1,6 @@
 # Prefer uv when lockfile is present; fall back to project venv / system python.
 UV ?= uv
-PYTHON ?= $(shell if [ -f "$(CURDIR)/backend/uv.lock" ]; then echo "$(UV) run --frozen python"; elif [ -x "$(CURDIR)/backend/.venv/bin/python" ]; then echo "$(CURDIR)/backend/.venv/bin/python"; else echo python3; fi)
+PYTHON ?= $(shell if [ -f "$(CURDIR)/backend/uv.lock" ]; then echo "$(UV) run --frozen --extra dev python"; elif [ -x "$(CURDIR)/backend/.venv/bin/python" ]; then echo "$(CURDIR)/backend/.venv/bin/python"; else echo python3; fi)
 
 WORKTREE_ID ?= $(shell printf '%s' "$(CURDIR)" | cksum | cut -d ' ' -f 1)
 COMPOSE_PROJECT_NAME ?= shadowtrace-$(WORKTREE_ID)
@@ -58,8 +58,6 @@ SCHEDULER ?=
 SCHEDULER_PROFILE = $(if $(SCHEDULER),--profile scheduler,)
 export TASK_MODE := $(if $(WORKER),celery,$(if $(TASK_MODE),$(TASK_MODE),background))
 
-INTEGRATION_PROJECT_NAME ?= $(COMPOSE_PROJECT_NAME)-integration
-CI_TEST_PROJECT_NAME ?= $(COMPOSE_PROJECT_NAME)-ci-test
 CI_BUILD_PROJECT_PREFIX ?= $(COMPOSE_PROJECT_NAME)-ci-build
 CELERY_SIGKILL_PROJECT_NAME ?= $(COMPOSE_PROJECT_NAME)-issue283-sigkill
 CELERY_SIGKILL_ARTIFACT_DIR ?= $(CURDIR)/artifacts/issue-283
@@ -274,10 +272,18 @@ llm-smoke:
 # Apply / roll back the database schema. Override DATABASE_URL to target a host
 # (e.g. DATABASE_URL=postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace).
 migrate:
-	cd backend && $(PYTHON) -m alembic upgrade head
+	cd backend && $(PYTHON) -m app.db.release_migration --upgrade
 
+# 只回退已核验的结构版本。0078 降至 0077 会移除弱线索引用和失败窗口表。
+# 0070 删除的旧表无法通过降级重建，跨越不可逆边界须使用同一时间点的完整备份恢复。
 migrate-down:
-	cd backend && $(PYTHON) -m alembic downgrade base
+	@set -eu; \
+	case "$${MIGRATE_TARGET:-}" in \
+	  0078_shadow_coverage|0077_privilege_proof) ;; \
+	  *) echo "需显式选择 MIGRATE_TARGET=0078_shadow_coverage 或 0077_privilege_proof。跨越 0070 等不可逆边界需从同一时间点的完整备份恢复。" >&2; exit 2;; \
+	esac; \
+	test -n "$${DATABASE_URL:-}" || { echo "回退必须显式提供 DATABASE_URL" >&2; exit 2; }; \
+	cd backend && $(PYTHON) -m alembic downgrade "$$MIGRATE_TARGET"
 
 # --- ISSUE-042 / ISSUE-043 / ISSUE-044 / ISSUE-245 knowledge base loaders --- #
 load-kb:
@@ -296,21 +302,19 @@ up-embedding-remote:
 	@echo "[embedding-remote] After up: make load-kb once (same model; EMBEDDING_RELEASE_ID != mock-v1)."
 	$(COMPOSE) -f "$(EMBEDDING_REMOTE_COMPOSE)" $(WORKER_COMPOSE) $(WORKER_PROFILE) up -d --no-deps backend worker
 
-test:
-	cd backend && $(PYTHON) -m pytest tests/test_infra/test_health.py -v
+.PHONY: check-core-ci check-release-image
+check-core-ci:
+	cd backend && $(PYTHON) ../scripts/check_core_ci.py
 
-# ISSUE-304: lightweight local gate — health + contracts + gold-path guards + lint.
-# Full CI parity remains ``make ci-lint`` / ``make ci-test``.
-test-ci-lite:
-	$(MAKE) check-contract-drift
-	cd backend && $(PYTHON) -m pytest \
-		tests/test_infra/test_health.py \
-		tests/test_api/test_contracts.py \
-		tests/test_infra/test_dynamic_eval_gold_path.py \
-		tests/test_infra/test_compose_playbook_seed.py \
-		tests/test_infra/test_smoke_event_terminal.py \
-		-v --tb=short
-	$(MAKE) lint
+check-release-image:
+	bash scripts/check_release_image.sh --build
+
+test: check-core-ci
+	cd backend && $(PYTHON) -m pytest -q tests/unit/test_core_ci.py \
+		tests/unit/test_core_deployment.py tests/unit/test_release_migration.py \
+		tests/unit/test_core_main_sync.py::test_core_tree_has_no_ohos_adapter_imports
+
+test-ci-lite: test check-contract-drift check-migration-revisions lint
 
 lint:
 	cd backend && $(PYTHON) -m ruff check app tests && $(PYTHON) -m mypy app
@@ -318,232 +322,24 @@ lint:
 fmt:
 	cd backend && $(PYTHON) -m ruff check --fix app tests && $(PYTHON) -m ruff format app tests
 
-# --- ISSUE-347 adversarial quality profile (scorecard visibility; P0 stays fail-soft) ---
-# Default mirrors backend-closure-gates-mock CI: unscored output_quality bucket in audit JSON.
-# Set ADVERSARIAL_OUTPUT_QUALITY_BLOCKING=true locally to drill blocking semantics.
-ADVERSARIAL_OUTPUT_QUALITY_BLOCKING ?= false
-ADVERSARIAL_QUALITY_JUDGE_ENABLED ?= false
-adversarial-closure-gates:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	production_rc=0; \
-	adversarial_rc=0; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		OUTPUT_QUALITY_BLOCKING="$(ADVERSARIAL_OUTPUT_QUALITY_BLOCKING)" \
-		QUALITY_JUDGE_ENABLED="$(ADVERSARIAL_QUALITY_JUDGE_ENABLED)" \
-		$(PYTHON) -m pytest \
-		tests/integration/test_production_full_loop_disposition.py \
-		-m integration -v --tb=short -o addopts= \
-		|| production_rc=$$?; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		OUTPUT_QUALITY_BLOCKING="$(ADVERSARIAL_OUTPUT_QUALITY_BLOCKING)" \
-		QUALITY_JUDGE_ENABLED="$(ADVERSARIAL_QUALITY_JUDGE_ENABLED)" \
-		$(PYTHON) -m pytest \
-		tests/adversarial/test_agent_adversarial_full_loop.py \
-		-m adversarial_audit -v --tb=short -o addopts= \
-		|| adversarial_rc=$$?; \
-	if [ "$$production_rc" -ne 0 ] || [ "$$adversarial_rc" -ne 0 ]; then \
-		exit 1; \
-	fi
-
-# --- ISSUE-025 tool-system integration quality gate ---------------------- #
-# In-memory Registry/Executor/Mock chains + unit tool tests.
-# - Excludes `@pytest.mark.integration` (needs Dockerized Postgres/Redis).
-# - Enforces statement coverage >= 80% on app.tools + app.providers.tools.
-# - Expected runtime: well under 3 minutes (typically ~30s locally).
-# Equivalent:
-#   cd backend && pytest tests/test_tools/ tests/integration/test_tool_system.py \
-#     -v -m "not integration" --cov=app.tools --cov=app.providers.tools \
-#     --cov-fail-under=80
-test-tools:
-	cd backend && $(PYTHON) -m pytest tests/test_tools/ \
-		tests/integration/test_tool_system.py -v -m "not integration" \
-		--cov=app.tools --cov=app.providers.tools \
-		--cov-report=term-missing --cov-fail-under=80
-
-# --- ISSUE-017 data-foundation integration quality gate ------------------ #
-integration-test:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/integration -m integration -v
-
-# --- ISSUE-055 orchestration integration quality gate -------------------- #
-orchestration-test:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-		DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/integration/test_orchestration.py -m orchestration -v \
-		--cov=app.orchestration --cov=app.agents.super_agent \
-		--cov-report=term-missing --cov-fail-under=75
-
-# --- ISSUE-117 Celery worker / broker semantics quality gate ---------------- #
-worker-smoke-test:
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest \
-		tests/test_core/test_celery_health.py \
-		tests/test_core/test_celery_delivery.py \
-		tests/test_api/test_celery_worker_health.py \
-		tests/test_tasks/test_worker_tasks.py \
-		tests/test_tasks/test_celery_redelivery_matrix.py \
-		tests/test_api/test_celery_investigation.py \
-		tests/test_tasks/test_investigation_tasks.py -q
-
-# --- ISSUE-117 Phase B nightly matrix (pytest; Docker smoke optional) ----------- #
-# ISSUE-371: pyproject addopts excludes ``nightly``; -o addopts= keeps the
-# non-eager worker smoke in this matrix (same as celery-worker-nightly.yml).
-worker-nightly-pytest:
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest \
-		tests/test_core/test_celery_health.py \
-		tests/test_core/test_celery_delivery.py \
-		tests/test_tasks/test_celery_redelivery_matrix.py \
-		tests/test_api/test_celery_investigation.py \
-		tests/test_tasks/test_investigation_tasks.py \
-		-o addopts= -q
+# Core 持久化、编排、Celery 和回读用例共用隔离环境，禁止误连正在运行的开发栈。
+integration-test orchestration-test worker-smoke-test worker-nightly-pytest \
+adversarial-closure-gates auto-investigate-test autonomous-mock-e2e-pytest \
+ingestion-scheduler-test test-system test-regression: ci-test
 
 worker-nightly-smoke:
 	bash "$(CURDIR)/scripts/celery_worker_smoke.sh"
 
 worker-nightly-matrix: worker-nightly-pytest autonomous-mock-e2e-worker-pytest
-	@echo "Phase B pytest matrix + ISSUE-110 worker-gated E2E passed."
-	@echo "Prerequisite: Docker with worker profile (see autonomous-mock-e2e-worker-pytest)."
-
-# --- ISSUE-108 auto-investigate intent quality gate ------------------------- #
-auto-investigate-test:
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/test_services/test_auto_investigate_policy.py \
-		tests/test_services/test_investigation_intent_service.py \
-		tests/test_services/test_investigation_intent_crash_windows.py \
-		tests/integration/test_auto_investigate_mock.py \
-		tests/test_api/test_investigation_intents_api.py \
-		tests/test_tasks/test_investigation_tasks.py -q
-
-# --- ISSUE-110 autonomous mock full-loop E2E (requires postgres+redis; worker for full gate) --- #
-autonomous-mock-e2e-pytest:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		TASK_MODE=celery \
-		CELERY_BROKER_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/integration/autonomous_e2e/ \
-		-m "integration and not autonomous_mock_e2e" -v --tb=short
 
 autonomous-mock-e2e: autonomous-mock-e2e-pytest
-	@echo "Integration scenarios A–E (no worker) passed."
-	@echo "Full ISSUE-110 gate: make autonomous-mock-e2e-worker-pytest"
+autonomous-mock-e2e-worker-pytest: autonomous-mock-e2e-pytest autonomous-mock-e2e-worker-sigkill
 
-autonomous-mock-e2e-worker-pytest:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" --profile worker "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis worker || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 180 postgres redis worker; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		TASK_MODE=celery \
-		CELERY_BROKER_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/integration/autonomous_e2e/ \
-		-m "autonomous_mock_e2e" -v --tb=short
+test-tools:
+	cd backend && $(PYTHON) -m pytest tests/test_tools/ \
+		tests/integration/test_tool_system.py -v -m "not integration" \
+		--cov=app.tools --cov=app.providers.tools \
+		--cov-report=term-missing --cov-fail-under=80
 
 # --- ISSUE-283 real Celery SIGKILL / redelivery durability gate ------------ #
 autonomous-mock-e2e-worker-sigkill:
@@ -588,102 +384,14 @@ autonomous-mock-e2e-worker-sigkill:
 		--redis-url "$(CI_REDIS_URL)" \
 		--mock-xdr-url "http://127.0.0.1:$(MOCK_XDR_PORT)"
 
-# --- ISSUE-107 Mock XDR ingestion scheduler quality gate -------------------- #
-ingestion-scheduler-test:
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/test_ingestion/test_ingestion_scheduler.py -q
-
-# --- ISSUE-086 full-system quality gate ----------------------------------- #
-test-system:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/system/ -m system -v --tb=short
-
-# --- ISSUE-087 regression golden-path snapshot gate ----------------------- #
-test-regression:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m pytest tests/regression/ -m regression -v --tb=short
-
+# Core 的基准必须逐项审查，禁止旧版脚本批量覆盖。
 update-baseline:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	printf 'This will overwrite all regression baselines under backend/tests/regression/baseline/.\n'; \
-	printf 'Type ISSUE-087 to confirm: '; \
-	read confirm; \
-	if [ "$$confirm" != "ISSUE-087" ]; then \
-		echo "Aborted baseline refresh (confirmation mismatch)." >&2; \
-		exit 1; \
-	fi; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		UPDATE_BASELINE=1 UPDATE_BASELINE_CONFIRM=ISSUE-087 $(PYTHON) -m scripts.update_regression_baseline
+	@echo "请运行 make evaluation-run 和 make detection-evaluation-run，逐项审核 artifacts/evaluation 中的差异。" >&2
+	@exit 2
 
 # --- ISSUE-111 frontend Vitest unit tests (Playwright e2e stays separate) --- #
 frontend-test:
-	cd frontend && (corepack enable && corepack prepare pnpm@9.15.9 --activate || true)
+	cd frontend && corepack enable && corepack prepare pnpm@9.15.9 --activate
 	cd frontend && pnpm install --frozen-lockfile
 	cd frontend && pnpm test
 
@@ -712,36 +420,47 @@ test-e2e-frontend:
 
 # --- ISSUE-112 contract drift / frozen export -------------------------------- #
 update-contracts:
-	cd backend && $(UV) run --frozen python ../scripts/export_contracts.py
+	cd backend && $(UV) run --frozen --extra dev python ../scripts/export_contracts.py
 
 check-contract-drift:
-	cd backend && $(UV) run --frozen python ../scripts/check_contract_drift.py
+	cd backend && $(UV) run --frozen --extra dev python ../scripts/check_contract_drift.py
 
 check-migration-revisions:
-	cd backend && $(UV) run --frozen python ../scripts/check_migration_revisions.py
+	cd backend && $(UV) run --frozen --extra dev python ../scripts/check_migration_revisions.py
+
+# 仅使用本次任务启动的 PostgreSQL 和 Redis。端口由 Docker 动态分配，
+# 地址从容器读回，不接受工作站 DATABASE_URL、CI_DATABASE_URL 或 .env.live。
+define START_CORE_CI_SERVICES
+set -eu; \
+project="shadowtrace-core-ci-$$(date +%s)-$$$$"; \
+compose() { \
+	POSTGRES_PORT="127.0.0.1:" REDIS_PORT="127.0.0.1:" \
+	docker compose --project-name "$$project" -f "$(COMPOSE_FILE)" "$$@"; \
+}; \
+cleanup() { \
+	status=$$?; trap - EXIT INT TERM; \
+	compose down --volumes --remove-orphans || status=1; \
+	exit "$$status"; \
+}; \
+trap cleanup EXIT INT TERM; \
+compose up -d --wait --wait-timeout 120 postgres redis; \
+compose exec -T postgres createdb -U shadowtrace shadowtrace_ci; \
+pg_addr=$$(compose port postgres 5432); redis_addr=$$(compose port redis 6379); \
+case "$$pg_addr" in 127.0.0.1:5432) exit 1;; 127.0.0.1:[0-9]*) ;; *) exit 1;; esac; \
+case "$$redis_addr" in 127.0.0.1:6379) exit 1;; 127.0.0.1:[0-9]*) ;; *) exit 1;; esac; \
+export DATABASE_URL="postgresql+asyncpg://shadowtrace:shadowtrace@$$pg_addr/shadowtrace_ci"; \
+export REDIS_URL="redis://$$redis_addr/0"; \
+export CELERY_BROKER_URL="$$REDIS_URL" CELERY_RESULT_BACKEND="redis://$$redis_addr/1"; \
+export EDR_PROBE_TIMELINE_PG_URL="$$DATABASE_URL" EDR_OBSERVATION_PG_URL="$$DATABASE_URL"; \
+cd "$(CURDIR)/backend"; \
+$(PYTHON) -m app.db.release_migration --upgrade
+endef
 
 # --- ISSUE-105 evaluation pipeline (artifact-only; mock-only replay) ---------- #
 evaluation-run:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" $(PYTHON) -m alembic upgrade head; \
-	DATABASE_URL="$(CI_DATABASE_URL)" $(PYTHON) -m scripts.run_evaluation \
+	@$(START_CORE_CI_SERVICES); \
+	$(PYTHON) -m scripts.run_evaluation \
+		--database-url "$$DATABASE_URL" \
 		--output "$(CURDIR)/artifacts/evaluation/latest_run.json" \
 		--code-sha "$(EVAL_CODE_SHA)" \
 		--seed 42 \
@@ -749,54 +468,14 @@ evaluation-run:
 		--compare-baseline "$(CURDIR)/data/evaluation/shadowtrace_demo_v1/baseline_artifact.json"
 
 evaluation-test:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" $(PYTHON) -m alembic upgrade head; \
-	DATABASE_URL="$(CI_DATABASE_URL)" \
-		$(PYTHON) -m pytest tests/evaluation/ -m evaluation -v --tb=short
+	@$(START_CORE_CI_SERVICES); \
+	$(PYTHON) -m pytest tests/evaluation/ -v --tb=short
 
 # --- ISSUE-126 detection shadow evaluation (required gate; mock-only replay) --- #
 detection-evaluation-run:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" $(PYTHON) -m alembic upgrade head; \
-	DATABASE_URL="$(CI_DATABASE_URL)" $(PYTHON) -m scripts.run_detection_evaluation \
+	@$(START_CORE_CI_SERVICES); \
+	$(PYTHON) -m scripts.run_detection_evaluation \
+		--database-url "$$DATABASE_URL" \
 		--output "$(CURDIR)/artifacts/evaluation/detection_latest_run.json" \
 		--code-sha "$(EVAL_CODE_SHA)" \
 		--seed 42 \
@@ -805,38 +484,21 @@ detection-evaluation-run:
 
 # --- ISSUE-126 detection production comparison (Phase B; requires promoted candidates) --- #
 detection-production-comparison-run:
-	@set -eu; \
-	project="$(INTEGRATION_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" $(PYTHON) -m alembic upgrade head; \
+	@$(START_CORE_CI_SERVICES); \
 	DETECTION_PHASE_A="$(CURDIR)/artifacts/evaluation/detection_latest_run.json"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" $(PYTHON) -m scripts.run_detection_evaluation \
+	$(PYTHON) -m scripts.run_detection_evaluation \
+		--database-url "$$DATABASE_URL" \
 		--output "$$DETECTION_PHASE_A" \
 		--code-sha "$(EVAL_CODE_SHA)" \
 		--seed 42 \
 		--threshold-manifest "$(CURDIR)/data/evaluation/detection_shadow_v1/threshold_manifest.json"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m scripts.bootstrap_detection_production_promotions \
+	$(PYTHON) -m scripts.bootstrap_detection_production_promotions \
+		--database-url "$$DATABASE_URL" --redis-url "$$REDIS_URL" \
 		--phase-a-artifact "$$DETECTION_PHASE_A" \
 		--dataset-dir "$(CURDIR)/data/evaluation/detection_production_v1" \
 		--threshold-manifest "$(CURDIR)/data/evaluation/detection_shadow_v1/threshold_manifest.json"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(PYTHON) -m scripts.run_detection_production_comparison \
+	$(PYTHON) -m scripts.run_detection_production_comparison \
+		--database-url "$$DATABASE_URL" \
 		--phase-a-artifact "$$DETECTION_PHASE_A" \
 		--dataset-dir "$(CURDIR)/data/evaluation/detection_production_v1" \
 		--output "$(CURDIR)/artifacts/evaluation/detection_production_latest.json" \
@@ -846,12 +508,12 @@ detection-production-comparison-run:
 
 # --- ISSUE-009 local / CI parity gates ------------------------------------ #
 ci-lint:
-	cd backend && $(UV) sync --frozen --extra dev
-	$(MAKE) check-migration-revisions
-	cd backend && $(UV) run --frozen ruff check app tests
-	cd backend && $(UV) run --frozen ruff format --check app tests
-	cd backend && $(UV) run --frozen mypy app
-	cd frontend && (corepack enable && corepack prepare pnpm@9.15.9 --activate || true)
+	cd backend && $(UV) lock --check && $(UV) sync --frozen --extra dev
+	$(MAKE) check-core-ci check-contract-drift check-migration-revisions
+	cd backend && $(UV) run --frozen --extra dev ruff check app tests
+	cd backend && $(UV) run --frozen --extra dev ruff format --check app tests
+	cd backend && $(UV) run --frozen --extra dev mypy app
+	cd frontend && corepack enable && corepack prepare pnpm@9.15.9 --activate
 	cd frontend && pnpm install --frozen-lockfile
 	cd frontend && pnpm lint
 	cd frontend && pnpm typecheck
@@ -859,43 +521,20 @@ ci-lint:
 	cd frontend && pnpm test
 
 ci-test:
-	cd backend && $(UV) sync --frozen --extra dev
-	@set -eu; \
-	project="$(CI_TEST_PROJECT_NAME)"; \
-	compose() { \
-		COMPOSE_PROJECT_NAME="$$project" \
-		POSTGRES_PORT="$(POSTGRES_PORT)" REDIS_PORT="$(REDIS_PORT)" \
-		BACKEND_PORT="$(BACKEND_PORT)" FRONTEND_PORT="$(FRONTEND_PORT)" \
-		docker compose --project-name "$$project" \
-			-f "$(COMPOSE_FILE)" "$$@"; \
-	}; \
-	cleanup() { \
-		status=$$?; \
-		trap - EXIT INT TERM; \
-		if [ "$$status" -ne 0 ]; then \
-			compose ps -a || true; \
-			compose logs --no-color postgres redis || true; \
-		fi; \
-		compose down --volumes --remove-orphans || true; \
-		exit "$$status"; \
-	}; \
-	trap cleanup EXIT INT TERM; \
-	compose up -d --wait --wait-timeout 120 postgres redis; \
-	cd "$(CURDIR)/backend"; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(UV) run --frozen pytest --cov=app --cov-report=term --cov-report=xml:coverage.xml \
+	cd backend && $(UV) lock --check && $(UV) sync --frozen --extra dev
+	@$(START_CORE_CI_SERVICES); \
+	$(PYTHON) -m pytest tests -o addopts= --cov=app --cov-report=term --cov-report=xml:coverage.xml \
 		--junitxml=junit-default.xml --durations=25 --durations-min=0.5; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(UV) run --frozen python scripts/summarize_pytest_junit.py junit-default.xml; \
-	DATABASE_URL="$(CI_DATABASE_URL)" REDIS_URL="$(CI_REDIS_URL)" \
-		$(UV) run --frozen coverage report \
+	$(PYTHON) scripts/summarize_pytest_junit.py junit-default.xml; \
+	$(PYTHON) ../scripts/check_core_ci.py --junit junit-default.xml; \
+	$(PYTHON) -m coverage report \
 		--include='app/orchestration/*,app/agents/super_agent.py' \
 		--fail-under=75
 
-ci-build:
-	cd frontend && (corepack enable && corepack prepare pnpm@9.15.9 --activate || true)
+ci-build: check-release-image
+	cd frontend && corepack enable && corepack prepare pnpm@9.15.9 --activate
 	cd frontend && pnpm install --frozen-lockfile
-	cd frontend && pnpm build
+	cd frontend && pnpm build && pnpm run verify:production-build
 	@set -e; \
 	project="$(CI_BUILD_PROJECT_PREFIX)-$$(date +%s)-$$$$"; \
 	compose() { \

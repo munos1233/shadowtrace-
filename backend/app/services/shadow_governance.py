@@ -1,15 +1,17 @@
 """独立核账影子任务、覆盖缺口和弱线索，空轮询不推进成功水位。"""
 
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import and_, func, select, tuple_
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
 from app.services.cross_context import active
 from app.services.shadow_weak import RETENTION_DAYS, SAMPLE_LIMIT, WINDOW_LIMIT
 
 
-async def snapshot(db, tenant: str, *, now: datetime | None = None) -> dict:
+async def snapshot(db: AsyncSession, tenant: str, *, now: datetime | None = None) -> dict[str, Any]:
     moment = now or datetime.now(UTC)
     err, pkg, cur = m.DetectionRuleRuntimeError, m.DetectionRulePackage, m.SequenceShadowCursor
     scope = (err.source_tenant_id == tenant, err.shadow_cursor_id.is_not(None))
@@ -186,7 +188,9 @@ async def snapshot(db, tenant: str, *, now: datetime | None = None) -> dict:
     }
 
 
-async def weak_page(db, tenant, note_id, after, limit):
+async def weak_page(
+    db: AsyncSession, tenant: str, note_id: str, after: str | None, limit: int
+) -> dict[str, Any] | None:
     """页游标绑定可见窗口的一条真实引用，不授予跨租户查询。"""
     member, obs, note = m.SequenceWeakMember, m.BehaviorObservation, m.SequenceWeakContext
     base = (

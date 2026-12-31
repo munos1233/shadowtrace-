@@ -1,131 +1,142 @@
-"""Manual confirmation before a strong case is read by the model."""
+"""当前发布版案件的人工只读研判。"""
 
 from __future__ import annotations
 
-import asyncio
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from redis.exceptions import LockError, RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.api.v1.deps import _get_redis, _get_session_factory, _get_wm
+from app.api.v1.deps import _get_redis, _get_session_factory
+from app.api.v1.incidents import _private_response
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
-from app.core.config import get_settings
-from app.core.errors import ShadowTraceError
-from app.core.llm.factory import get_llm_client
-from app.db.session import get_session_factory
-from app.orchestration.convergence_guard import ConvergenceGuard
-from app.services.budget_service import BudgetService
-from app.services.incident_model_review import (
-    IncidentReviewConflict,
-    describe_incident,
-    review_incident,
-)
-from app.services.incident_model_review import digest as review_digest
+from app.core.config import Settings, get_settings
+from app.services import incident_model_review as review
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(_private_response)])
 _PATH = "/incidents/{incident_id}/model-review"
+Database = Annotated[review.Factory, Depends(_get_session_factory)]
+Config = Annotated[Settings, Depends(get_settings)]
 
 
 class ConfirmModelReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    confirm: Literal[True]
+    confirm: bool = Field(strict=True)
     fingerprint: str = Field(pattern="^[a-f0-9]{64}$")
-    case_version: str | None = Field(default=None, max_length=128)
+    case_version: str = Field(pattern="^[1-9][0-9]{0,18}$")
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        return review.valid_reason(value)
 
 
-def _visible(principal: Principal, incident_tenant: str, device_id: str) -> bool:
-    _ = device_id
-    return principal.tenant_id == incident_tenant
+class EvidenceStep(BaseModel):
+    index: int
+    category: str
+    seconds: float
 
 
-async def _guard_visible(incident_id: str, principal: Principal) -> None:
-    from app.db import models as orm
-
-    async with get_session_factory()() as session:
-        row = await session.get(orm.CrossDomainIncident, incident_id)
-    if row is None or not _visible(principal, row.source_tenant_id, row.account_id):
-        raise HTTPException(404, "案件不存在")
+class Projection(BaseModel):
+    steps: list[EvidenceStep]
+    gaps: list[str]
 
 
-async def _client():
-    settings = get_settings()
-    wm = await _get_wm()
-    return get_llm_client(
-        settings=settings,
-        budget_service=BudgetService(redis=_get_redis(), settings=settings),
-        convergence_guard=ConvergenceGuard(working_memory=wm.for_writer("ConvergenceGuard")),
-    )
+class AssessmentView(BaseModel):
+    model_name: str
+    simulated: bool
+    actor: str
+    reason: str
+    created_at: str
+    conclusion: Literal["insufficient", "suspicious", "likely_benign"]
+    explanation: str
+    alternative: str
+    next_check: str
+    references: list[int]
+    evidence_fingerprint: str
+    case_version: str
 
 
-@router.get(_PATH)
+class ReviewView(BaseModel):
+    eligible: bool
+    can_confirm: bool
+    called: bool
+    reused: bool
+    in_progress: bool
+    simulated: bool
+    case_version: str
+    publication_version: int
+    reason: str | None
+    fingerprint: str | None
+    projection: Projection | None
+    review: AssessmentView | None
+
+
+def _conflict(exc: review.IncidentReviewConflict) -> HTTPException:
+    if exc.reason == "not_found":
+        return HTTPException(404, "案件不存在")
+    if exc.reason == "forbidden":
+        return HTTPException(403, "无权发起本案研判")
+    if exc.reason == "running":
+        return HTTPException(409, "此案件正在研判，请稍后刷新")
+    return HTTPException(409, "案件、证据或调查权限已变化，请重新查看依据")
+
+
+@router.get(_PATH, response_model=ReviewView)
 async def read_model_review(
     incident_id: str,
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
+    factory: Database,
+    settings: Config,
 ) -> dict[str, Any]:
-    await _guard_visible(incident_id, principal)
-    return await describe_incident(_get_session_factory(), incident_id, principal)
+    try:
+        return await review.describe_incident(factory, incident_id, principal, settings)
+    except review.IncidentReviewConflict as exc:
+        raise _conflict(exc) from exc
 
 
-@router.post(_PATH)
+@router.post(_PATH, response_model=ReviewView)
 async def confirm_model_review(
     incident_id: str,
     body: ConfirmModelReview,
     principal: Annotated[Principal, require_roles(ROLE_ANALYST)],
+    factory: Database,
+    settings: Config,
 ) -> dict[str, Any]:
-    await _guard_visible(incident_id, principal)
-    if body.confirm is not True:
+    if not body.confirm:
         raise HTTPException(422, "需要人工确认后才调用模型")
-    preview = await describe_incident(get_session_factory(), incident_id, principal)
-    if not preview["eligible"]:
-        raise HTTPException(409, preview["reason"] or "not_strong_case")
-    if (
-        not body.case_version
-        or body.case_version != preview.get("case_version")
-        or body.fingerprint != preview.get("fingerprint")
-    ):
-        raise HTTPException(409, "复核期间证据或权限发生变化，未保存结论")
-    if preview.get("review"):
-        return {**preview, "called": False, "reused": True}
-    if not preview["can_confirm"]:
-        raise HTTPException(403, "没有本案研判权限")
-    lock = (
-        _get_redis()
-        .get_client()
-        .lock("incident:model-review:" + review_digest(incident_id), timeout=140, blocking=False)
-    )
     try:
+        preview = await review.describe_incident(factory, incident_id, principal, settings)
+        review.check_preview(preview, body.case_version, body.fingerprint)
+        if preview["review"]:
+            return {**preview, "reused": True}
+        lock = (
+            _get_redis()
+            .get_client()
+            .lock(
+                "incident:model-review:" + review.digest([principal.tenant_id, incident_id]),
+                timeout=review.LEASE_SECONDS,
+                blocking=False,
+            )
+        )
         async with lock:
-            current = await describe_incident(get_session_factory(), incident_id, principal)
-            if (
-                body.case_version != current.get("case_version")
-                or body.fingerprint != current.get("fingerprint")
-            ):
-                raise HTTPException(409, "复核期间证据或权限发生变化，未保存结论")
-            if current.get("review"):
-                return {**current, "called": False, "reused": True}
-            client = await _client()
-            try:
-                async with asyncio.timeout(100):
-                    result = await review_incident(
-                        get_session_factory(),
-                        incident_id,
-                        principal,
-                        client,
-                        fingerprint=body.fingerprint,
-                        expected_version=body.case_version,
-                    )
-            finally:
-                await client.aclose()
-    except IncidentReviewConflict as exc:
-        raise HTTPException(409, "复核期间证据或权限发生变化，未保存结论") from exc
-    except (ValueError, TimeoutError, ShadowTraceError) as exc:
-        raise HTTPException(502, "研判未完成，未保存结论") from exc
+            return await review.review_incident(
+                factory,
+                incident_id,
+                principal,
+                settings,
+                fingerprint=body.fingerprint,
+                expected_version=body.case_version,
+                reason=body.reason,
+            )
+    except review.IncidentReviewConflict as exc:
+        raise _conflict(exc) from exc
     except LockError as exc:
         raise HTTPException(409, "此案件正在研判，请稍后刷新") from exc
-    except RedisError as exc:
-        raise HTTPException(503, "研判互斥服务暂不可用") from exc
-    if not result["eligible"]:
-        raise HTTPException(409, result["reason"] or "not_strong_case")
-    return result
+    except (RedisError, SQLAlchemyError) as exc:
+        raise HTTPException(503, "研判依赖暂不可用，请先查询当前记录") from exc
+    except Exception as exc:
+        raise HTTPException(502, "研判未完成，请先查询当前记录") from exc

@@ -10,7 +10,7 @@ from app.detection.operators.event_sequence import selected_sequences
 from app.detection.sequences.releases import ALL_SEQUENCES, SENSITIVE_UPLOAD_SEQUENCE_V1
 from app.detection.sequences.risk import score_chain
 from app.services.incident_work import Decision, transition
-from tests.unit.core_db_fixtures import TENANT, audit_db
+from tests.unit.core_db_fixtures import TENANT
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -39,7 +39,10 @@ def _obs(key, seconds, action, **attrs):
 def test_core_tree_has_no_ohos_adapter_imports():
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[2] / "app"
+    import app
+
+    root = Path(app.__file__).resolve().parent
+    assert (root / "main.py").is_file()
     leftovers = []
     for path in root.rglob("*.py"):
         text = path.read_text()
@@ -52,7 +55,9 @@ def test_ordered_selector_keeps_later_strong_upload():
     rule = SENSITIVE_UPLOAD_SEQUENCE_V1
     rows = [
         _obs("login", 0, "anomalous_login", account_id="a", session_id="s"),
-        _obs("tiny", 10, "egress", account_id="a", session_id="s", upload_bytes=2, result="success"),
+        _obs(
+            "tiny", 10, "egress", account_id="a", session_id="s", upload_bytes=2, result="success"
+        ),
         _obs("read", 20, "sensitive_access", account_id="a", session_id="s", quantity=8),
         _obs(
             "upload",

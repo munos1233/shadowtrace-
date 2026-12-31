@@ -1,15 +1,31 @@
 name: shadowtrace-core
 
+# 用同一组镜像和配置启动 API、迁移、任务及定时进程。生产禁止从现场目录重建。
 x-soc-environment: &soc-environment
   APP_ENV: production
-  SOURCE_MODE: mock_xdr
-  DISPOSITION_MODE: mock_xdr
-  DISPOSITION_ADAPTER_KIND: mock
+  SOURCE_MODE: ${SOC_SOURCE_MODE:-trusted_audit}
+  SOURCE_READ_ONLY: "true"
+  # 仅按固定发行名和版本装配镜像内已安装的 SDK 扩展。
+  SOC_ADAPTER_NAME: ${SOC_ADAPTER_NAME:-}
+  SOC_ADAPTER_VERSION: ${SOC_ADAPTER_VERSION:-}
+  SOC_ADAPTER_TENANT: ${SOC_ADAPTER_TENANT:-}
+  SOC_ADAPTER_CONNECTOR: ${SOC_ADAPTER_CONNECTOR:-}
+  SOC_ADAPTER_OPERATIONS: ${SOC_ADAPTER_OPERATIONS:-}
+  DISPOSITION_MODE: ${SOC_DISPOSITION_MODE:-disabled}
+  DISPOSITION_ADAPTER_KIND: ${SOC_DISPOSITION_ADAPTER_KIND:-disabled}
+  ALLOW_LIVE_SIDE_EFFECTS: ${SOC_ALLOW_LIVE_SIDE_EFFECTS:-false}
+  ALLOW_XDR_WRITEBACK: ${SOC_ALLOW_XDR_WRITEBACK:-false}
+  BLOCK_LIVE_ACTION_EXECUTION: ${SOC_BLOCK_LIVE_ACTION_EXECUTION:-true}
   TOOL_MODE: live
   TASK_MODE: celery
   SIMULATION_ENABLED: "false"
   AUTO_RESPONSE_ENABLED: "false"
-  AUTO_INVESTIGATE_ENABLED: "false"
+  AUTO_INVESTIGATE_ENABLED: ${SOC_AUTO_INVESTIGATE_ENABLED:-false}
+  INGESTION_SCHEDULER_ENABLED: ${SOC_INGESTION_SCHEDULER_ENABLED:-false}
+  BEHAVIOR_OBSERVATION_RETRY_ENABLED: "true"
+  RETRIEVAL_FIXTURE_FALLBACK: "false"
+  PLAYBOOK_FIXTURE_FALLBACK: "false"
+  EXECUTION_JOB_FIXTURE_ENABLED: "false"
   EVENT_CHAT_ENABLED: "false"
   DEV_AUTH_TOKENS: ""
   TRUSTED_AUTH_PROXY_ENABLED: "true"
@@ -23,15 +39,12 @@ x-soc-environment: &soc-environment
   SKIP_DB_MIGRATE: "true"
 
 x-soc-service: &soc-service
-  image: shadowtrace-core-backend:${SOC_IMAGE_TAG:-local}
-  build:
-    context: ..
-    dockerfile: backend/Dockerfile
+  image: shadowtrace-core-backend:${SOC_IMAGE_TAG:?Set the verified release digest}
+  pull_policy: never
   env_file:
     - ${SOC_RUNTIME_ENV:?Set SOC_RUNTIME_ENV}
   environment: *soc-environment
   networks: [data]
-  volumes:
   restart: unless-stopped
 
 services:
@@ -74,12 +87,8 @@ services:
 
   backend:
     <<: *soc-service
-    environment:
-      <<: *soc-environment
     command: ["python", "-m", "uvicorn", "app.main:socket_app", "--host", "0.0.0.0",
               "--port", "8000", "--workers", "1", "--no-proxy-headers"]
-    volumes:
-    ports:
     networks: [data, proxy]
     depends_on:
       migrate:
@@ -95,28 +104,29 @@ services:
   worker:
     <<: *soc-service
     command: ["python", "-m", "celery", "-A", "app.core.celery_app", "worker",
-              "-Q", "investigation", "-c", "2", "--prefetch-multiplier=1"]
+              "-Q", "investigation,ingestion", "-c", "2", "--prefetch-multiplier=1"]
     networks: [data, egress]
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -m celery -A app.core.celery_app inspect ping -d celery@$$HOSTNAME --timeout=5 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 15s
 
   beat:
     <<: *soc-service
     command: ["python", "-m", "celery", "-A", "app.core.celery_app", "beat",
-              "--schedule", "/tmp/probe-celerybeat-schedule"]
+              "--schedule", "/tmp/shadowtrace-beat"]
     depends_on:
       worker:
-        condition: service_started
+        condition: service_healthy
 
   frontend:
-    image: shadowtrace-core-frontend:${SOC_IMAGE_TAG:-local}
-    build:
-      context: ../frontend
-      args:
-        VITE_DEV_AUTH_TOKEN: ""
-        VITE_EVENT_CHAT_ENABLED: "false"
-        VITE_PROBE_SCOPED: "true"
+    image: shadowtrace-core-frontend:${SOC_IMAGE_TAG:?Set the verified release digest}
+    pull_policy: never
     environment:
       SOC_AUTH_VERIFY_URL: ${SOC_AUTH_VERIFY_URL:?Set HTTPS identity verification URL}
       SOC_AUTH_SERVER_NAME: ${SOC_AUTH_SERVER_NAME:?Set identity verifier TLS server name}
@@ -125,13 +135,22 @@ services:
       - /bin/sh
       - -ec
       - |
+        # 只将不含 Nginx 指令字符的站点 URL 和主机名插入模板。
+        test "$$(printf '%s%s' "$$SOC_AUTH_SERVER_NAME" "$$SOC_AUTH_VERIFY_URL" | wc -l)" -eq 0 || exit 1
+        printf '%s' "$$SOC_AUTH_SERVER_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]*$$' || exit 1
+        printf '%s' "$$SOC_AUTH_VERIFY_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$$' || exit 1
         case "$$SOC_AUTH_VERIFY_URL" in
-          https://*) ;;
-          *) echo 'SOC_AUTH_VERIFY_URL must use HTTPS' >&2; exit 1 ;;
+          https://$$SOC_AUTH_SERVER_NAME|https://$$SOC_AUTH_SERVER_NAME/*|https://$$SOC_AUTH_SERVER_NAME:*) ;;
+          *) echo 'Identity verifier host mismatch' >&2; exit 1 ;;
         esac
         exec /docker-entrypoint.sh nginx -g 'daemon off;'
     volumes:
-      - ./nginx.probe.production.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - type: bind
+        source: ./nginx.core.production.conf.template
+        target: /etc/nginx/templates/default.conf.template
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "127.0.0.1:${SOC_WEB_PORT:-3000}:80"
     networks:
@@ -141,6 +160,11 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
     restart: unless-stopped
 
 networks:
@@ -155,4 +179,3 @@ networks:
 volumes:
   postgres_data:
   redis_data:
-  probe_state:

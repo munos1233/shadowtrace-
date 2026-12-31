@@ -1,48 +1,60 @@
 """上传计量。输入已经按签发域、租户、账号、设备和会话实例隔离并去重。"""
 
+from __future__ import annotations
+
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from operator import itemgetter
+from typing import Any, Generic
 
+from app.detection.sequences.evidence import Point, StepRef
 from app.detection.sequences.releases import LARGE_UPLOAD, READ_SECONDS
 
+_TransferKey = tuple[str | None, str | None, str | None, str | None]
+_TransferScope = tuple[str | None, str | None, str | None, bool, str | None, str | None]
+UploadKind = tuple[str | None, bool, bool, bool]
+Run = tuple[list[Point], int, int, int]
+_Entry = tuple[datetime, Point, Run[Point] | None]
 
-def task(row):
-    return row.normalized_attributes.get("task_alias")
+
+def task(row: Point) -> str | None:
+    value: str | None = row.normalized_attributes.get("task_alias")
+    return value
 
 
-def compatible(chain):
+def compatible(chain: Iterable[Point]) -> bool:
     return len({task(row) for row in chain if task(row)}) <= 1
 
 
-def evidence_ref(row):
+def evidence_ref(row: Point) -> dict[str, str | int]:
     return {
         "observation_id": row.observation_id,
         "source_revision": row.source_ref.source_revision
-        if hasattr(row, "source_ref")
+        if not isinstance(row, StepRef)
         else row.source_revision,
     }
 
 
-def decorate(row, **fields):
+def decorate(row: Point, **fields: Any) -> Point:
     attrs = {**row.normalized_attributes, **fields}
-    if hasattr(row, "model_copy"):
+    if not isinstance(row, StepRef):
         return row.model_copy(update={"normalized_attributes": attrs})
     return row._replace(normalized_attributes=attrs)
 
 
-def windows(row):
+def windows(row: Point) -> dict[str, Any]:
     attrs = row.normalized_attributes
     return {k: attrs[k] for k in ("read_window", "upload_window") if k in attrs}
 
 
-def large(attrs):
-    return (attrs.get("upload_bytes") or 0) >= LARGE_UPLOAD or bool(attrs.get("upload_window"))
+def large(attrs: dict[str, Any]) -> bool:
+    return bool((attrs.get("upload_bytes") or 0) >= LARGE_UPLOAD or attrs.get("upload_window"))
 
 
-def _scope(row):
+def _scope(row: Point) -> _TransferScope:
     a = row.normalized_attributes
     return (
         task(row),
@@ -54,7 +66,7 @@ def _scope(row):
     )
 
 
-def _transfer_key(row):
+def _transfer_key(row: Point) -> _TransferKey:
     a = row.normalized_attributes
     return (
         task(row),
@@ -64,12 +76,12 @@ def _transfer_key(row):
     )
 
 
-def metered(rows):
+def metered(rows: Iterable[Point]) -> list[Point]:
     """只在计量路径折叠同一签发分片。原始记录仍在会话中可查。"""
     stream = []
-    first = {}
+    first: dict[tuple[_TransferKey, str], Point] = {}
     conflicts = set()
-    high_water = {}
+    high_water: dict[_TransferKey, int] = {}
     for row in rows:
         a = row.normalized_attributes
         mode = a.get("volume_kind")
@@ -97,8 +109,8 @@ def metered(rows):
     return [r for r in stream if r.observation_id not in conflicts] if conflicts else stream
 
 
-def _fragments(rows):
-    groups = defaultdict(list)
+def _fragments(rows: Iterable[Point]) -> Iterator[tuple[datetime, Point, Run[Point]]]:
+    groups: defaultdict[_TransferScope, list[Point]] = defaultdict(list)
     for row in rows:
         a = row.normalized_attributes
         key = _scope(row)
@@ -131,13 +143,13 @@ def _fragments(rows):
 
 
 @dataclass(frozen=True, slots=True)
-class _FragmentRange:
-    parts: list
+class _FragmentRange(Generic[Point]):
+    parts: list[Point]
     left: int
     right: int
 
 
-def expand(row):
+def expand(row: Point) -> Point:
     # 评分时仅传区间，只有最终选中的传输才展开逐片凭据。
     proof = row.normalized_attributes.get("upload_window")
     if not proof or not isinstance(refs := proof["refs"], _FragmentRange):
@@ -146,7 +158,7 @@ def expand(row):
     return decorate(row, upload_window={**proof, "refs": detail})
 
 
-def _proof(row, run):
+def _proof(row: Point, run: Run[Point] | None) -> Point:
     if not run:
         return row
     parts, left, right, total = run
@@ -166,14 +178,16 @@ def _proof(row, run):
     )
 
 
-class UploadIndex:
+class UploadIndex(Generic[Point]):
     """按任务和信任档找读取之后最早完成的有效传输，避免重复扫描整段会话。"""
 
-    def __init__(self, rows):
+    def __init__(self, rows: Iterable[Point]) -> None:
         uploads = [r for r in rows if r.action == "egress"]
-        self.buckets = defaultdict(lambda: defaultdict(list))
+        self.buckets: defaultdict[str | None, defaultdict[UploadKind, list[_Entry[Point]]]] = (
+            defaultdict(lambda: defaultdict(list))
+        )
 
-        def add(start, row, run):
+        def add(start: datetime, row: Point, run: Run[Point] | None) -> None:
             a = row.normalized_attributes
             kind = (
                 a.get("destination_trust"),
@@ -187,13 +201,13 @@ class UploadIndex:
         for row in uploads:
             if not row.normalized_attributes.get("fragment_only"):
                 add(row.observed_at, row, None)
-        for start, row, run in _fragments(uploads):
-            add(start, row, run)
+        for start, row, fragment in _fragments(uploads):
+            add(start, row, fragment)
         # 不同目标达到阈值的次序可能与起始次序相反。按起点二分，后缀取最早终点。
         for groups in self.buckets.values():
             for entries in groups.values():
                 entries.sort(key=itemgetter(0))
-                best = None
+                best: tuple[Point, Run[Point] | None] | None = None
                 for i in range(len(entries) - 1, -1, -1):
                     start, row, run = entries[i]
                     if best is None or (row.observed_at, row.observation_id) <= (
@@ -201,9 +215,11 @@ class UploadIndex:
                         best[0].observation_id,
                     ):
                         best = row, run
-                    entries[i] = (start, *best)
+                    entries[i] = (start, best[0], best[1])
 
-    def after(self, point, scope):
+    def after(
+        self, point: Point, scope: str | None
+    ) -> Iterator[tuple[UploadKind, Point, Run[Point] | None]]:
         for key in (scope, None) if scope else ("*",):
             for kind, entries in self.buckets.get(key, {}).items():
                 i = bisect_right(entries, point.observed_at, key=itemgetter(0))
@@ -212,5 +228,5 @@ class UploadIndex:
                     yield kind, row, run
 
     @staticmethod
-    def point(row, run):
+    def point(row: Point, run: Run[Point] | None) -> Point:
         return _proof(row, run)

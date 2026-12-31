@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
 import orjson
+
+from app.detection.sequences.evidence import StepRef
+from app.models.behavior_observation import BehaviorObservation
 
 IDENTITY_EXFIL_SEQUENCE_ID = "identity-exfil-v1"
 GEO_SENSITIVE_SEQUENCE_ID = "geo-sensitive-v1"
@@ -254,7 +258,7 @@ TRANSFER_ACTIONS = {
 }
 
 
-def _transfer(key, description):
+def _transfer(key: str, description: str) -> SequenceRelease:
     return _audit_sequence(
         key,
         (
@@ -355,13 +359,13 @@ def execution_policy(release: SequenceRelease) -> dict[str, Any]:
     return {**policy, "policy_hash": _build_sequence_hash(policy)}
 
 
-def transfer_trust_matches(release: SequenceRelease, item: Any) -> bool:
+def transfer_trust_matches(release: SequenceRelease, item: BehaviorObservation | StepRef) -> bool:
     attrs = item.normalized_attributes
     trust = attrs.get("destination_trust", "unknown")
     new = trust == "new" or attrs.get("destination_new") is True
     # 先准入成功的分片，门槛由同范围上传窗口统一判定。
     if release == UNTRUSTED_TRANSFER:
-        return trust == "untrusted"
+        return bool(trust == "untrusted")
     if release == ORDINARY_TRANSFER:
         return new and trust in ("new", "unknown")
     if release == UNKNOWN_TRANSFER:
@@ -369,7 +373,9 @@ def transfer_trust_matches(release: SequenceRelease, item: Any) -> bool:
     return trust in ("new", "untrusted", "unknown")
 
 
-def eligible_rows(release, rows):
+def eligible_rows(
+    release: SequenceRelease, rows: Iterable[BehaviorObservation]
+) -> Iterator[BehaviorObservation]:
     # 成功的一字节尾片可补足上传总量。保留原始待核记录，单独一片绝不完成外传。
     upload = release.sequence_steps[-1]["action"] == "egress"
     for row in rows:
@@ -394,7 +400,7 @@ def eligible_rows(release, rows):
             yield row
 
 
-def eligible_step(release: SequenceRelease, item: Any) -> bool:
+def eligible_step(release: SequenceRelease, item: BehaviorObservation | StepRef) -> bool:
     attrs = item.normalized_attributes
     if attrs.get("audit_exception") or attrs.get("withdrawn"):
         return False
@@ -438,7 +444,7 @@ def eligible_step(release: SequenceRelease, item: Any) -> bool:
         return False
     if item.action == "egress":
         if release in ANOMALOUS_UNTRUSTED:
-            return (
+            return bool(
                 attrs.get("destination_trust") == "untrusted" and attrs.get("result") == "success"
             )
         return (

@@ -1,0 +1,79 @@
+# 只渲染 SOC_AUTH_ 字段。认证子请求返回的身份同时用于 REST 和 Socket.IO。
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    location = /health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location = /_identity {
+        internal;
+        set $verify_url "${SOC_AUTH_VERIFY_URL}";
+        proxy_pass $verify_url;
+        proxy_ssl_server_name on;
+        proxy_ssl_name ${SOC_AUTH_SERVER_NAME};
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 4;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host ${SOC_AUTH_SERVER_NAME};
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Original-Method $request_method;
+        proxy_set_header Origin $http_origin;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 10s;
+    }
+
+    # 机器审计独立验签，不接受操作者会话；限制为精确路径及签名所需的头。
+    location = /api/v1/ingestion/trusted-audit {
+        limit_except POST { deny all; }
+        client_max_body_size 16k;
+        proxy_pass_request_headers off;
+        proxy_set_header Host $host;
+        proxy_set_header Content-Type application/json;
+        proxy_set_header X-Audit-Issuer $http_x_audit_issuer;
+        proxy_set_header X-Audit-Time $http_x_audit_time;
+        proxy_set_header X-Audit-Signature $http_x_audit_signature;
+        proxy_pass http://backend:8000/api/v1/ingestion/trusted-audit;
+    }
+
+    location ~ ^/(api/|socket[.]io/) {
+        auth_request /_identity;
+        auth_request_set $subject $upstream_http_x_auth_subject;
+        auth_request_set $roles $upstream_http_x_auth_roles;
+        auth_request_set $tenant $upstream_http_x_auth_tenant_id;
+        auth_request_set $display_name $upstream_http_x_auth_display_name;
+        proxy_set_header X-Auth-Subject $subject;
+        proxy_set_header X-Auth-Roles $roles;
+        proxy_set_header X-Auth-Tenant-Id $tenant;
+        proxy_set_header X-Auth-Display-Name $display_name;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+        proxy_set_header Host $host;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_pass http://backend:8000;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

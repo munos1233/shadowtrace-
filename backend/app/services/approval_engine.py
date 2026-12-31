@@ -192,13 +192,145 @@ def _action_digest(action: Action | Any) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _approval_scope_digest(action: Action) -> str:
+    # 绑定审批时的主体、来源与执行方，不包含状态、任务 ID 等合法变化的字段。
+    frozen = action.model_dump(
+        mode="json",
+        include={
+            "event_id",
+            "action_fingerprint",
+            "action_category",
+            "action_level",
+            "provider_name",
+            "execution_owner",
+            "execution_phase",
+            "idempotency_key",
+            "disposition_source_ref",
+            "approved_operation_template_hash",
+            "approved_terminal_dispositions",
+        },
+    )
+    frozen["action_sha256"] = _action_digest(action)
+    return hashlib.sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
+
+
+def has_registered_provider(action: Action | orm.Action) -> bool:
+    """外部执行方随动作持久化。切换运行模式不能把既有动作降为本地模拟。"""
+    from app.adapters.factory import HTTP_PROVIDER, KIND_DISABLED, MOCK_XDR_PROVIDER
+
+    return action.execution_owner == ExecutionOwner.XDR_MANAGED and action.provider_name not in {
+        None,
+        "",
+        MOCK_XDR_PROVIDER,
+        HTTP_PROVIDER,
+        KIND_DISABLED,
+    }
+
+
+def _requires_adapter_binding(action: Action) -> bool:
+    return action.action_category is ActionCategory.RESPONSE and (
+        get_settings().disposition_adapter_kind.strip().lower() == "adapter"
+        or has_registered_provider(action)
+    )
+
+
+def _current_adapter_binding(action: Action) -> str:
+    from app.adapters.factory import (
+        adapter_binding,
+        disposition_provider_name,
+        response_manifest,
+        supports_response,
+    )
+    from app.models.enums import CapabilityState
+
+    settings = get_settings()
+    source = action.disposition_source_ref
+    if (
+        source is None
+        or action.execution_owner is not ExecutionOwner.XDR_MANAGED
+        or (
+            has_registered_provider(action)
+            and settings.disposition_adapter_kind.strip().lower() != "adapter"
+        )
+        or action.provider_name != disposition_provider_name(settings)
+        or (
+            action.tool_name == TERMINAL_DISPOSITION_TOOL
+            and response_manifest(settings, source).event_disposition
+            is not CapabilityState.SUPPORTED
+        )
+        or (
+            action.tool_name != TERMINAL_DISPOSITION_TOOL
+            and not supports_response(settings, source, action.tool_name, action.target_type or "")
+        )
+    ):
+        return ""
+    return adapter_binding(settings, source)
+
+
+def approval_binding_current(action: Action, detail: dict[str, Any]) -> bool:
+    # 注册表可在审批后更新。供应商同名也不能把旧批准转给新版本或新组织。
+    if not _requires_adapter_binding(action) and "adapter_binding" not in detail:
+        return True
+    return bool(
+        detail.get("adapter_binding")
+        and detail.get("adapter_scope_sha256") == _approval_scope_digest(action)
+        and detail["adapter_binding"] == _current_adapter_binding(action)
+    )
+
+
+def _approval_matches_action(action: Action, record: ApprovalRecordORM) -> bool:
+    return (
+        record.decision == ApprovalDecisionKind.REQUIRE_APPROVAL.value
+        and record.required_level == action.action_level.value
+        and record.plan_revision == action.plan_revision
+        and record.event_id == action.event_id
+        and record.action_id == action.action_id
+    )
+
+
+def approved_for_dispatch(action: Action, record: ApprovalRecordORM | None) -> bool:
+    detail = (record.detail or {}) if record is not None else {}
+    if not approval_binding_current(action, detail):
+        return False
+    if not _requires_adapter_binding(action):
+        return True
+    vote = detail.get("idempotency")
+    return bool(
+        record is not None
+        and record.decided_at
+        and record.decision_id
+        and record.operator
+        and _approval_matches_action(action, record)
+        and isinstance(vote, dict)
+        and vote.get("operation") == "approve"
+    )
+
+
+def _check_approval_principal(
+    action: Action, principal: Principal, expected_approval_id: str | None, decision_id: str | None
+) -> None:
+    if not _requires_adapter_binding(action):
+        return
+    source = action.disposition_source_ref
+    if (
+        source is None
+        or not principal.tenant_id
+        or principal.tenant_id != source.source_tenant_id
+        or not principal.has_any_role(["approver"])
+        or not expected_approval_id
+        or not decision_id
+    ):
+        raise ApprovalDecisionConflictError("审批缺少有效授权、范围或轮次")
+
+
 async def _latest_approval(session: AsyncSession, row: Any) -> ApprovalRecordORM | None:
-    return await session.scalar(
+    latest: ApprovalRecordORM | None = await session.scalar(
         select(ApprovalRecordORM)
         .where(ApprovalRecordORM.action_id == row.action_id)
         .order_by(ApprovalRecordORM.approval_cycle.desc())
         .limit(1)
     )
+    return latest
 
 
 def evaluate_hard_gates(
@@ -359,22 +491,39 @@ class ApprovalEngine:
         resume_investigation: ResumeHook | None = None,
         impact_assessment_service: Any | None = None,
         manual_resolution: Any | None = None,
+        disposition_sync: Any | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._event_bus = event_bus
         self._state_machine = state_machine
         self._context_store = context_store
         if capability_manifest is None:
-            from app.agents.response_agent import build_mock_capability_manifest
+            from app.adapters.factory import response_manifest
 
-            self._manifest = build_mock_capability_manifest()
+            self._manifest = response_manifest(get_settings())
         else:
             self._manifest = capability_manifest
         self._resume = resume_investigation
         self._impact_assessment = impact_assessment_service
         self._manual_resolution = manual_resolution
+        self._disposition_sync = disposition_sync
         self._rollback_approval_handler: RollbackApprovalHook | None = None
         self._approval_required_published: set[str] = set()
+
+    def _hard_gates(self, action: Action) -> ApprovalDecision | None:
+        if not _requires_adapter_binding(action):
+            return evaluate_hard_gates(action, manifest=self._manifest)
+        from app.adapters.factory import response_manifest
+
+        if not _current_adapter_binding(action):
+            return ApprovalDecision(
+                decision=ApprovalDecisionKind.AUTO_REJECT,
+                rule_applied="adapter_scope_unavailable",
+                reason="操作、来源或适配器授权不可用",
+            )
+        return evaluate_hard_gates(
+            action, manifest=response_manifest(get_settings(), action.disposition_source_ref)
+        )
 
     def set_rollback_approval_handler(self, handler: RollbackApprovalHook) -> None:
         """Register the post-approval Saga continuation without a DI cycle."""
@@ -447,7 +596,7 @@ class ApprovalEngine:
                     exc_info=True,
                 )
 
-        gate = evaluate_hard_gates(action, manifest=self._manifest)
+        gate = self._hard_gates(action)
         if gate is not None:
             decision = gate
         else:
@@ -462,6 +611,15 @@ class ApprovalEngine:
                 severity=severity,
                 max_auto_level=max_auto_level,
             )
+            if (
+                _requires_adapter_binding(action)
+                and decision.decision is ApprovalDecisionKind.AUTO_APPROVE
+            ):
+                decision = ApprovalDecision(
+                    decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
+                    rule_applied="adapter_human_approval",
+                    reason="外部适配器真实下发需要人工审批",
+                )
 
         await self._persist_evaluation(action, decision, approval_cycle)
         await self._apply_evaluation(action, decision, advance_plan=advance_plan)
@@ -473,7 +631,8 @@ class ApprovalEngine:
         principal: Principal,
         comment: str | None,
         decision_id: str | None,
-        *, expected_approval_id: str | None = None,
+        *,
+        expected_approval_id: str | None = None,
     ) -> ApprovalOutcome:
         return await self._decide(
             action_id,
@@ -490,7 +649,8 @@ class ApprovalEngine:
         principal: Principal,
         comment: str | None,
         decision_id: str | None,
-        *, expected_approval_id: str | None = None,
+        *,
+        expected_approval_id: str | None = None,
     ) -> ApprovalOutcome:
         return await self._decide(
             action_id,
@@ -510,8 +670,11 @@ class ApprovalEngine:
                 if row.status != ActionStatus.WAITING_APPROVAL.value:
                     return
                 record = await self._load_record_row(session, action_id, approval_cycle)
-                if (record is None or record.decided_at is not None
-                        or await _latest_approval(session, row) is not record):
+                if (
+                    record is None
+                    or record.decided_at is not None
+                    or await _latest_approval(session, row) is not record
+                ):
                     return
                 now = datetime.now(UTC)
                 record.operator = SYSTEM_TIMEOUT_OPERATOR
@@ -549,8 +712,10 @@ class ApprovalEngine:
             action = await self._load_action_row(session, record.action_id, for_update=True)
             if action is None:
                 continue
-            if (action.status != ActionStatus.WAITING_APPROVAL.value
-                    or await _latest_approval(session, action) is not record):
+            if (
+                action.status != ActionStatus.WAITING_APPROVAL.value
+                or await _latest_approval(session, action) is not record
+            ):
                 continue
             record.operator = SYSTEM_TIMEOUT_OPERATOR
             record.comment = "approval timeout"
@@ -579,60 +744,120 @@ class ApprovalEngine:
             await self._maybe_advance_plan(event_id, await self._latest_revision(event_id))
         return touched_events
 
-    async def stage_manual_draft(self, session, row, preview, source_id):
+    async def stage_manual_draft(
+        self,
+        session: AsyncSession,
+        row: orm.Action,
+        preview: dict[str, Any],
+        source_id: str,
+        *,
+        source_revision: str,
+        binding: str,
+    ) -> Action:
         # 动作与审批记录使用创建方的同一事务，避免半成品。
         action = _action_from_orm(row)
-        decision = ApprovalDecision(decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
-                                    rule_applied="manual_draft", reason="人工处置申请")
+        decision = ApprovalDecision(
+            decision=ApprovalDecisionKind.REQUIRE_APPROVAL,
+            rule_applied="manual_draft",
+            reason="人工处置申请",
+        )
         record = await self._upsert_record(session, action, decision, 1)
-        record.detail = {**record.detail, "manual_draft": preview, "source_record_id": source_id}
+        record.detail = {
+            **(record.detail or {}),
+            "manual_draft": preview,
+            "source_record_id": source_id,
+            "source_revision": source_revision,
+            "adapter_binding": binding,
+            "adapter_scope_sha256": _approval_scope_digest(action),
+        }
         await self._set_action_status(session, action, ActionStatus.WAITING_APPROVAL)
         await session.flush()
         return _action_from_orm(row)
 
-    async def publish_manual_draft(self, action):
+    async def publish_manual_draft(self, action: Action) -> None:
         # 通知失败不撤销已持久化的审批，列表仍可重载。
         try:
             await self._publish_approval_required(action, 1)
         except Exception:
             logging.getLogger(__name__).exception("人工处置审批通知失败 %s", action.action_id)
 
-    async def _enqueue_manual_draft(self, session, row, record, principal, now):
-        from app.adapters.factory import disposition_provider_name
-        from app.api.v1.deps import get_disposition_sync
+    async def _enqueue_manual_draft(
+        self,
+        session: AsyncSession,
+        row: orm.Action,
+        record: ApprovalRecordORM,
+        principal: Any,
+        now: datetime,
+    ) -> None:
         from app.models.ids import new_disposition_id, new_job_id
+        from app.services.action_draft_service import source_revision_digest
         from app.services.disposition_command_factory import DispositionCommandFactory
 
         action = _action_from_orm(row)
         locator = action.disposition_source_ref
-        source_id = record.detail["source_record_id"]
-        source = await session.get(orm.SourceObject, source_id)
+        source_id = (record.detail or {})["source_record_id"]
         event = await session.get(orm.SecurityEvent, row.event_id, with_for_update=True)
-        if (locator is None or source is None or event is None
-                or source_id != event.current_primary_source_record_id
-                or event.closed_at is not None or row.superseded_by_revision is not None
-                or any(getattr(locator, k) != getattr(source, k) for k in (
-                    "source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id"))):
+        source = await session.get(orm.SourceObject, source_id, with_for_update=True)
+        if (
+            locator is None
+            or source is None
+            or event is None
+            or (record.detail or {}).get("source_revision") != source_revision_digest(source)
+            or not approval_binding_current(action, record.detail or {})
+            or source_id != event.current_primary_source_record_id
+            or event.closed_at is not None
+            or row.superseded_by_revision is not None
+            or any(
+                getattr(locator, k) != getattr(source, k)
+                for k in (
+                    "source_product",
+                    "source_tenant_id",
+                    "connector_id",
+                    "source_kind",
+                    "source_object_id",
+                )
+            )
+        ):
             raise ApprovalDecisionConflictError("人工处置对象已变化")
         command = DispositionCommandFactory().build_entity_action_submit(
-            action, source_locator=locator, source_concurrency_token=source.current_concurrency_token,
-            operator_id=principal.subject, disposition_id=new_disposition_id(), writeback_id="pending",
-            closure_cycle=row.plan_revision, entity_action_code=row.tool_name,
+            action,
+            source_locator=locator,
+            source_concurrency_token=source.current_concurrency_token,
+            operator_id=principal.subject,
+            disposition_id=new_disposition_id(),
+            writeback_id="pending",
+            closure_cycle=row.plan_revision,
+            entity_action_code=row.tool_name,
         )
         settings = get_settings()
         job_id = new_job_id()
-        session.add(orm.ActionExecutionJob(
-            job_id=job_id, event_id=row.event_id, action_id=row.action_id,
-            provider_name=disposition_provider_name(settings), idempotency_key=row.idempotency_key,
-            status="running", claimed_by=principal.subject, started_at=now, attempt=1,
-            lease_expires_at=now + timedelta(seconds=settings.action_execution_lease_seconds),
-        ))
+        session.add(
+            orm.ActionExecutionJob(
+                job_id=job_id,
+                event_id=row.event_id,
+                action_id=row.action_id,
+                provider_name=row.provider_name,
+                idempotency_key=row.idempotency_key,
+                status="running",
+                claimed_by=principal.subject,
+                started_at=now,
+                attempt=1,
+                lease_expires_at=now + timedelta(seconds=settings.action_execution_lease_seconds),
+            )
+        )
         await session.flush()
         row.execution_job_id = job_id
-        await self._set_action_status(session, action, ActionStatus.EXECUTING, has_approval_evidence=True)
-        sync = await get_disposition_sync()
-        await sync.enqueue_command(session, command=command, event_id=row.event_id,
-                                   source_record_id=source_id)
+        await self._set_action_status(
+            session, action, ActionStatus.EXECUTING, has_approval_evidence=True
+        )
+        sync = self._disposition_sync
+        if sync is None:
+            from app.api.v1.deps import get_disposition_sync
+
+            sync = await get_disposition_sync()
+        await sync.enqueue_command(
+            session, command=command, event_id=row.event_id, source_record_id=source_id
+        )
 
     async def require_manual_review(
         self,
@@ -686,6 +911,9 @@ class ApprovalEngine:
                 replay_row = await self._load_action_row(replay_session, action_id)
                 if replay_row is not None:
                     replay_action = _action_from_orm(replay_row)
+                    _check_approval_principal(
+                        replay_action, principal, expected_approval_id, decision_id
+                    )
                     replay_outcome = await self._resolve_idempotent_replay(
                         replay_session,
                         action_id=action_id,
@@ -715,9 +943,10 @@ class ApprovalEngine:
                         details={"action_id": action_id},
                     )
                 action = _action_from_orm(row)
+                _check_approval_principal(action, principal, expected_approval_id, decision_id)
 
                 if target_status is ActionStatus.APPROVED:
-                    gate = evaluate_hard_gates(action, manifest=self._manifest)
+                    gate = self._hard_gates(action)
                     if gate is not None:
                         raise InvalidStateTransitionError(
                             "approval blocked: capability or policy changed; re-evaluate required",
@@ -736,7 +965,8 @@ class ApprovalEngine:
                         if frozen is not None and frozen != _action_digest(row):
                             raise InvalidStateTransitionError(
                                 "approval blocked: reviewed operation or target changed",
-                                current=action.status.value, target=target_status.value,
+                                current=action.status.value,
+                                target=target_status.value,
                                 details={"action_id": action_id},
                             )
 
@@ -795,12 +1025,24 @@ class ApprovalEngine:
                         )
 
                 now = datetime.now(UTC)
-                if (await _latest_approval(session, row) is not record
-                        or (expected_approval_id is not None and
-                            record.approval_id != expected_approval_id)):
+                if await _latest_approval(session, row) is not record or (
+                    expected_approval_id is not None and record.approval_id != expected_approval_id
+                ):
                     raise ApprovalDecisionConflictError("审批页面已过期，请重新加载当前轮次")
                 manual = bool((record.detail or {}).get("manual_draft"))
-                if manual and record.timeout_at and now >= record.timeout_at:
+                if target_status is ActionStatus.APPROVED and (
+                    not approval_binding_current(action, record.detail or {})
+                    or (
+                        _requires_adapter_binding(action)
+                        and not _approval_matches_action(action, record)
+                    )
+                ):
+                    raise ApprovalDecisionConflictError("适配器版本、权限或审批对象已改变")
+                if (
+                    (manual or _requires_adapter_binding(action))
+                    and record.timeout_at
+                    and now >= record.timeout_at
+                ):
                     raise ApprovalDecisionConflictError("草案审批已过期")
                 record.operator = principal.subject
                 record.comment = comment
@@ -932,10 +1174,14 @@ class ApprovalEngine:
                 "decision_id already used",
                 details={"decision_id": decision_id},
             )
-        if (replay.detail or {}).get("manual_draft") is not None:
-            if ((expected_approval_id is not None and replay.approval_id != expected_approval_id)
-                    or replay.operator != principal.subject
-                    or await _latest_approval(session, action_row) is not replay):
+        if (replay.detail or {}).get("manual_draft") is not None or "adapter_binding" in (
+            replay.detail or {}
+        ):
+            if (
+                (expected_approval_id is not None and replay.approval_id != expected_approval_id)
+                or replay.operator != principal.subject
+                or await _latest_approval(session, action_row) is not replay
+            ):
                 raise ApprovalDecisionConflictError("审批轮次或操作人已改变")
         stored = _idempotency_binding_from_record(
             replay,
@@ -1012,7 +1258,7 @@ class ApprovalEngine:
             minutes = get_settings().approval_timeout_minutes
             timeout_at = datetime.now(UTC) + timedelta(minutes=minutes)
 
-        detail = {
+        detail: dict[str, Any] = {
             "rule_applied": decision.rule_applied,
             "reason": decision.reason,
             **build_approval_binding_detail(action),
@@ -1023,6 +1269,9 @@ class ApprovalEngine:
                 else None
             ),
         }
+        if _requires_adapter_binding(action):
+            detail["adapter_binding"] = _current_adapter_binding(action)
+            detail["adapter_scope_sha256"] = _approval_scope_digest(action)
         now = datetime.now(UTC)
         if existing is not None:
             existing.decision = decision.decision.value

@@ -31,6 +31,18 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def source_revision_digest(source: Any) -> str:
+    # 并发令牌只参加摘要，不出现在预览、审批明细或审计信息中。
+    return _hash(
+        [
+            source.source_record_id,
+            source.current_state_version,
+            source.current_concurrency_token,
+            source.source_object_type,
+        ]
+    )
+
+
 class ActionDraftService:
     """Create a human-reviewed response draft and send it through approval."""
 
@@ -54,6 +66,11 @@ class ActionDraftService:
         preview_hash: str | None = None,
         request_id: str = "",
     ) -> dict[str, Any]:
+        from app.adapters.factory import (
+            adapter_binding,
+            disposition_provider_name,
+            supports_response,
+        )
         from app.agents.response_agent import (
             compute_action_fingerprint,
             compute_normalized_params_hash,
@@ -62,7 +79,7 @@ class ActionDraftService:
         )
         from app.core.config import get_settings
         from app.db import models as orm
-        from app.models.disposition import SourceObjectLocator
+        from app.models.disposition import SourceObjectLocator, allowed_entity_target_types
         from app.models.enums import (
             ActionCategory,
             ActionExecutionPhase,
@@ -72,6 +89,7 @@ class ActionDraftService:
             WritebackReadiness,
         )
 
+        settings = get_settings()
         _ = access_policy
         tools = baseline_tool_index()
         meta = tools.get(operation_code)
@@ -79,16 +97,35 @@ class ActionDraftService:
             raise DraftValidationError("operation_not_allowed")
         if not principal.has_any_role(["analyst", "approver", "disposition_operator", "admin"]):
             raise DraftRejectedError("no_permission")
-        if not target.strip():
+        if not target.strip() or target != target.strip():
             raise DraftValidationError("target_required")
+        if target_type not in allowed_entity_target_types(operation_code):
+            raise DraftValidationError("invalid_target_type")
+        registered = settings.disposition_adapter_kind.strip().lower() == "adapter"
+        if registered and parameters:
+            # 当前实体协议只携带规范化目标与操作，不能让用户审批出站协议不会传递的参数。
+            raise DraftValidationError("parameters_not_supported")
 
         async with self._session_factory() as session, session.begin():
             event = await session.get(orm.SecurityEvent, event_id, with_for_update=True)
             if event is None or event.closed_at is not None:
                 raise DraftRejectedError("no_evidence")
             ref = event.creation_source_ref if isinstance(event.creation_source_ref, dict) else {}
+            if not principal.tenant_id or ref.get("source_tenant_id") != principal.tenant_id:
+                raise DraftRejectedError("no_permission")
+            if not device_id or device_id != ref.get("connector_id"):
+                raise DraftRejectedError("source_mismatch")
+            if not supports_response(settings, ref, operation_code, target_type):
+                raise DraftRejectedError("operation_not_supported")
+            binding = adapter_binding(settings, ref)
+            if not binding:
+                raise DraftRejectedError("operation_not_supported")
             source_id = event.current_primary_source_record_id
-            source = await session.get(orm.SourceObject, source_id) if source_id else None
+            source = (
+                await session.get(orm.SourceObject, source_id, with_for_update=True)
+                if source_id
+                else None
+            )
             keys = (
                 "source_product",
                 "source_tenant_id",
@@ -101,9 +138,19 @@ class ActionDraftService:
             locator = SourceObjectLocator.model_validate(
                 {k: ref.get(k) for k in (*keys, "source_object_type")}
             )
+            if (
+                registered
+                and event.disposition_source_ref
+                and any(
+                    getattr(locator, key) != event.disposition_source_ref.get(key) for key in keys
+                )
+            ):
+                raise DraftRejectedError("source_mismatch")
             revision = int(
                 await session.scalar(
-                    select(func.max(orm.Action.plan_revision)).where(orm.Action.event_id == event_id)
+                    select(func.max(orm.Action.plan_revision)).where(
+                        orm.Action.event_id == event_id
+                    )
                 )
                 or 1
             )
@@ -127,8 +174,22 @@ class ActionDraftService:
                     else "Manual recovery required."
                 ),
             }
+            if registered and meta.rollback_supported:
+                preview["reversibility"] = "manual_recovery"
+                preview["recovery_plan"] = "当前适配器未声明自动回滚，请先确认人工恢复流程。"
+            source_revision = source_revision_digest(source)
             preview["preview_hash"] = _hash(
-                [event_id, revision, source_id, request_id, reason, preview]
+                [
+                    event_id,
+                    revision,
+                    event.investigation_version,
+                    source_revision,
+                    binding,
+                    locator.model_dump(mode="json"),
+                    request_id,
+                    reason,
+                    preview,
+                ]
             )
             fingerprint = compute_action_fingerprint(
                 event_id=event_id,
@@ -140,14 +201,16 @@ class ActionDraftService:
                 execution_owner=ExecutionOwner.XDR_MANAGED,
                 source_locator_hash=compute_source_locator_hash(locator),
                 execution_phase=ActionExecutionPhase.IMMEDIATE,
-                approved_template_hash=_hash(["manual", principal.subject, request_id]),
+                approved_template_hash=preview["preview_hash"],
             )
             action_id = derive_stable_action_id(fingerprint)
             key = "draft-" + _hash([event_id, principal.subject, request_id])
             existing = await session.scalar(
                 select(orm.Action).where(orm.Action.idempotency_key == key)
             )
-            if existing is not None and existing.action_fingerprint == fingerprint:
+            if existing is not None:
+                if existing.action_fingerprint != fingerprint:
+                    raise DraftRejectedError("request_id_conflict")
                 action_id = existing.action_id
             if preview_only:
                 return {"action_id": action_id, "preview": preview, "idempotent": False}
@@ -176,7 +239,7 @@ class ActionDraftService:
                 status=ActionStatus.PENDING.value,
                 auto_execute=False,
                 reason=reason or "人工处置申请",
-                provider_name="mock_xdr",
+                provider_name=disposition_provider_name(settings),
                 execution_owner=ExecutionOwner.XDR_MANAGED.value,
                 idempotency_key=key,
                 writeback_required=True,
@@ -187,7 +250,7 @@ class ActionDraftService:
             session.add(row)
             await session.flush()
             action = await self._approval_engine.stage_manual_draft(
-                session, row, preview, source_id
+                session, row, preview, source_id, source_revision=source_revision, binding=binding
             )
         await self._approval_engine.publish_manual_draft(action)
         return {"action_id": action_id, "preview": preview, "idempotent": False}

@@ -149,7 +149,7 @@ describe("SocDashboardPage", () => {
       expect(screen.getByTestId("soc-dashboard")).toHaveClass("soc-dark");
     });
 
-    expect(screen.getByText("ShadowTrace SOC")).toBeInTheDocument();
+    expect(screen.getByText("ShadowTrace 可信审计")).toBeInTheDocument();
     expect(screen.getByText("动作执行成功率")).toBeInTheDocument();
     expect(screen.getByText("效果验证率")).toBeInTheDocument();
     expect(screen.getByText("写回确认率")).toBeInTheDocument();

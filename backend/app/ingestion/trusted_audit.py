@@ -9,9 +9,11 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, Request
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.audit_export.contract import (
     ACTIONS,
@@ -26,6 +28,7 @@ from app.audit_export.contract import (
 from app.audit_export.contract import (
     unique_fields as _unique,
 )
+from app.audit_export.legacy_identity_v1 import USER_FIELD, Binding
 from app.db import models as orm
 from app.services.behavior_observation_service import BehaviorObservationService
 from app.services.correlation_worker import wake_worker
@@ -45,7 +48,7 @@ def _coverage_status(states: list[str]) -> str:
     return "incomplete"
 
 
-def _registry() -> dict:
+def _registry() -> dict[str, Any]:
     path = os.environ.get("SOC_TRUSTED_AUDIT_FILE", "")
     if not path:
         raise HTTPException(503, "受信审计未启用")
@@ -67,26 +70,26 @@ def _authority(issuer: str) -> Authority:
     if issuer not in entries:
         raise HTTPException(401, "审计签发者未通过验证")
     try:
-        return Authority.model_validate(entries[issuer], strict=False)
+        return Authority.model_validate(entries[issuer])
     except (OSError, ValueError, RecursionError) as exc:
         raise HTTPException(503, "受信审计配置不可用") from exc
 
 
 async def source_health(
-    db,
-    policy=None,
+    db: AsyncSession,
+    policy: object | None = None,
     *,
     device_id: str | None = None,
     tenant_id: str | None = None,
     devices: frozenset[str] | None = None,
-):
+) -> dict[str, Any]:
     """只返回当前组织允许的签发范围内最近一次有效接入，不暴露密钥、用户或设备。"""
     from sqlalchemy import column, func, literal, select, true
     from sqlalchemy.dialects.postgresql import JSONB
 
     from app.services import cross_context
 
-    def unavailable(reason):
+    def unavailable(reason: str) -> dict[str, Any]:
         return {"status": reason, "sources": {p: {"status": reason} for p in ACTIONS}}
 
     if not os.environ.get("SOC_TRUSTED_AUDIT_FILE"):
@@ -97,7 +100,7 @@ async def source_health(
     try:
         registry = await asyncio.to_thread(_registry)
         sources = {
-            name: Authority.model_validate(entry, strict=False)
+            name: Authority.model_validate(entry)
             for name, entry in registry.items()
             if name.isascii()
             and 0 < len(name) <= 96
@@ -121,7 +124,7 @@ async def source_health(
     now = datetime.now(UTC)
     table = orm.BehaviorObservation
     attrs = table.normalized_attributes
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     for product in ACTIONS:
         bindings = [
             {
@@ -167,7 +170,7 @@ async def source_health(
                 received.c.created_at,
             ).select_from(bound.outerjoin(occurred, true()).outerjoin(received, true()))
         )
-        coverage = {}
+        coverage: dict[str, dict[str, Any]] = {}
         details = []
         states = []
         latest_event = latest_receipt = None
@@ -220,7 +223,7 @@ async def source_health(
                         "expected_interval_seconds": interval,
                         "last_ingest_lag_seconds": lag,
                         "delayed": delayed,
-                        "gap_since": due.isoformat() if stale else None,
+                        "gap_since": due.isoformat() if stale and due else None,
                     }
                 )
         status = _coverage_status(states)
@@ -235,30 +238,30 @@ async def source_health(
             "coverage_by_issuer": coverage,
             **({"devices": details} if device_id is not None else {}),
         }
-    states = {item["status"] for item in result.values()}
+    statuses = {item["status"] for item in result.values()}
     return {
         "status": "observed"
-        if states == {"observed"}
+        if statuses == {"observed"}
         else "unconfigured"
-        if states == {"unconfigured"}
+        if statuses == {"unconfigured"}
         else "incomplete",
         "sources": result,
         "sampled_at": now.isoformat(),
     }
 
 
-def _allow(authority, record):
+def _allow(authority: Authority, record: Record) -> None:
     if (
         authority.tenant_id != record.tenant_id
         or record.product not in authority.products
         or record.device not in authority.devices
-        or (record.binding and not authority.bind_sessions)
+        or not authority.allows_binding(record.binding)
         or (record.exception and record.exception not in authority.exceptions)
     ):
         raise HTTPException(403, "审计来源、组织、设备或签发范围未授权")
 
 
-async def authenticate(request: Request):
+async def authenticate(request: Request) -> tuple[str, Authority, Record]:
     issuer = request.headers.get("x-audit-issuer", "")
     stamp = request.headers.get("x-audit-time", "")
     signature = request.headers.get("x-audit-signature", "")
@@ -302,8 +305,13 @@ async def authenticate(request: Request):
     return issuer, authority, record
 
 
-def _normalized(issuer, record, authority=None, accepted_at=None):
-    fields = {
+def _normalized(
+    issuer: str,
+    record: Record,
+    authority: Authority | None = None,
+    accepted_at: datetime | None = None,
+) -> dict[str, Any]:
+    fields: dict[str, Any] = {
         "account": record.account,
         "tenant_id": record.tenant_id,
         "session_id": record.session_id,
@@ -321,7 +329,12 @@ def _normalized(issuer, record, authority=None, accepted_at=None):
         "withdrawn": record.withdrawn,
     }
     # 兼容授权只来自本机注册表，冻结接收时的决定，迟到重放不延长例外。
-    if record.exception and not record.task_id and not record.exception_scope:
+    if (
+        authority is not None
+        and record.exception
+        and not record.task_id
+        and not record.exception_scope
+    ):
         until = getattr(authority, "legacy_exception_until", {}).get(record.exception)
         if until and record.exception in authority.exceptions and accepted_at:
             fields["legacy_exception_until"] = until.isoformat()
@@ -345,10 +358,9 @@ def _normalized(issuer, record, authority=None, accepted_at=None):
             baseline_samples=record.baseline_samples,
         )
         if record.binding:
-            fields.update(
-                binding=record.binding.model_dump(mode="json"),
-                ohos_user_id=record.binding.ohos_user_id,
-            )
+            fields["binding"] = record.binding.model_dump(mode="json")
+            if isinstance(record.binding, Binding):
+                fields[USER_FIELD] = fields["binding"][USER_FIELD]
     elif record.product == "business_audit":
         if record.authorization_use:
             # 普通签发者可继续报告读取事实，但不能给自己授予鉴权决定的证明权。
@@ -376,7 +388,7 @@ def _normalized(issuer, record, authority=None, accepted_at=None):
     return {k: v for k, v in fields.items() if v is not None}
 
 
-async def ingest(request: Request, factory):
+async def ingest(request: Request, factory: async_sessionmaker[AsyncSession]) -> dict[str, Any]:
     issuer, authority, record = await authenticate(request)
     tenant = record.tenant_id
     connector = "ta-" + _digest(tenant, issuer, record.product)

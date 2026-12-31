@@ -1,12 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button, Typography } from "antd";
 import { socketClient, type RealtimeState } from "../services/socketClient";
-
-export const BOARD_REFRESH_EVENT = "soc:board-refreshed";
-
-export function markBoardRefreshed() {
-  window.dispatchEvent(new Event(BOARD_REFRESH_EVENT));
-}
+import { BOARD_REFRESH_EVENT } from "../utils/boardRefresh";
 
 function initialRealtimeState(): RealtimeState {
   if (socketClient.state) return socketClient.state;

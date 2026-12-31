@@ -23,26 +23,28 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
       TASK_MODE: celery
     steps:
       - uses: actions/checkout@v4
@@ -65,14 +67,14 @@ jobs:
         # Redis/Celery miss. test_get_task_unknown_id_returns_404 does not
         # request session_factory, so it will not trigger the pytest migrate
         # fixture; schema must exist before the matrix runs.
-        run: uv run --frozen python -m alembic upgrade head
+        run: uv run --frozen --extra dev python -m app.db.release_migration --upgrade
 
       - name: ISSUE-117 Phase B redelivery matrix (unit/integration)
         # ISSUE-371: pyproject addopts excludes ``nightly``; -o addopts= is
         # required so test_run_investigation_non_eager_worker_forwards_generate_report
         # is collected with the rest of the matrix.
         run: >
-          uv run --frozen pytest
+          uv run --frozen --extra dev pytest
           tests/test_core/test_celery_delivery.py
           tests/test_core/test_celery_health.py
           tests/test_tasks/test_celery_redelivery_matrix.py
@@ -97,6 +99,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend (frozen dev)
+        working-directory: backend
+        run: uv lock --check && uv sync --frozen --extra dev
+
       - name: Start stack with Celery worker profile
         run: |
           set -euo pipefail
@@ -105,16 +115,12 @@ jobs:
       - name: Run celery worker smoke script
         run: bash scripts/celery_worker_smoke.sh
 
-      - name: ISSUE-110 autonomous mock E2E (worker-gated)
-        working-directory: backend
-        env:
-          DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:5432/shadowtrace
-          REDIS_URL: redis://127.0.0.1:6379/0
-          TASK_MODE: celery
-          CELERY_BROKER_URL: redis://127.0.0.1:6379/0
-        run: >
-          uv run --frozen pytest tests/integration/autonomous_e2e/
-          -m autonomous_mock_e2e -v --tb=short
+      - name: Verify real worker redelivery after termination
+        run: |
+          docker compose --project-name "${COMPOSE_PROJECT_NAME}" \
+            -f infra/docker-compose.yml -f infra/docker-compose.worker.yml \
+            --profile worker down --volumes --remove-orphans
+          make autonomous-mock-e2e-worker-sigkill
 
       - name: Tear down stack
         if: always()
@@ -122,7 +128,7 @@ jobs:
           docker compose \
             --project-name "${COMPOSE_PROJECT_NAME}" \
             -f "${GITHUB_WORKSPACE}/infra/docker-compose.yml" \
-            down --volumes --remove-orphans || true
+            -f infra/docker-compose.worker.yml --profile worker down --volumes --remove-orphans
 
   worker-sigkill-fault-injection:
     name: worker-sigkill-fault-injection

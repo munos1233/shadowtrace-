@@ -218,13 +218,23 @@ def _project_single(
         pid_raw = normalized.get("pid")
         if pid_raw in (None, ""):
             pid_raw = _nested_attr(normalized, "pid")
-        pid_val = pid_raw if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw >= 0 else None
-        cmdline = normalized.get("cmdline") or normalized.get("command_line") or _nested_attr(normalized, "cmdline")
+        pid_val = (
+            pid_raw
+            if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw >= 0
+            else None
+        )
+        cmdline = (
+            normalized.get("cmdline")
+            or normalized.get("command_line")
+            or _nested_attr(normalized, "cmdline")
+        )
         proc_key = str(pid_val) if pid_val is not None else str(process)
         processes.append(
             ProcessEntity(
                 entity_id=(
-                    f"process:{device_id}:{proc_key}" if device_id else f"src-proc-{counters['processes']}"
+                    f"process:{device_id}:{proc_key}"
+                    if device_id
+                    else f"src-proc-{counters['processes']}"
                 ),
                 name=str(process),
                 pid=pid_val,

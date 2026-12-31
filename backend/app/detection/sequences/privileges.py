@@ -2,10 +2,13 @@
 
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from itertools import product
 from operator import attrgetter
+from typing import Any
 
+from app.detection.sequences.evidence import Point
 from app.detection.sequences.volume import decorate, evidence_ref
 
 FIELDS = (
@@ -23,9 +26,9 @@ _SCOPE = ("task_alias", "privilege_resource_alias", "grant_alias")
 _clock = attrgetter("observed_at")
 
 
-def resolve_grants(rows):
+def resolve_grants(rows: Iterable[Point]) -> Iterator[Point]:
     # 先收齐分页数据。收权可限定授权、任务和资源，也可收回该主体的整项权限。
-    stops = defaultdict(list)
+    stops: defaultdict[tuple[str | None, ...], list[Point]] = defaultdict(list)
     grants = {}
     duplicate = set()
     active = []
@@ -39,7 +42,7 @@ def resolve_grants(rows):
                     and a.get("result") == "success"
                     and a.get("privilege_alias")
                 ):
-                    stops[(a["privilege_alias"], *(a.get(k) for k in _SCOPE))].append(row)
+                    stops[(a["privilege_alias"],) + tuple(a.get(k) for k in _SCOPE)].append(row)
                 continue
             if direction in ("grant", "elevate") and (key := a.get("grant_alias")):
                 if key in grants:
@@ -54,7 +57,7 @@ def resolve_grants(rows):
         stop = None
         # 最多八个索引键，同刻收权优先。较早的收权不能取消另一次独立授权。
         for qualifiers in product(*[(None, a[k]) if a.get(k) else (None,) for k in _SCOPE]):
-            history = stops.get((a.get("privilege_alias"), *qualifiers), ())
+            history = stops.get((a.get("privilege_alias"),) + qualifiers, ())
             pos = bisect_left(history, row.observed_at, key=_clock)
             if pos < len(history) and (not stop or history[pos].observed_at < stop.observed_at):
                 stop = history[pos]
@@ -73,7 +76,7 @@ def resolve_grants(rows):
         )
 
 
-def _assess(grant, read):
+def _assess(grant: Point, read: Point) -> dict[str, Any]:
     a = grant.normalized_attributes
     r = read.normalized_attributes
     granted = a.get("privilege_direction") in ("grant", "elevate") and a.get("result") == "success"
@@ -85,7 +88,7 @@ def _assess(grant, read):
         "grant_ref": evidence_ref(grant),
     }
 
-    def result(reason, effective=None, used=False):
+    def result(reason: str, effective: bool | None = None, used: bool = False) -> dict[str, Any]:
         return {**check, "reason": reason, "effective_at_read": effective, "use_proven": used}
 
     if not granted:
@@ -101,7 +104,11 @@ def _assess(grant, read):
         return result("expired", False)
     if a.get("ambiguous_grant"):
         return result("ambiguous_grant")
-    if r.get("use_attested") and r.get("used_privilege_alias") and r["used_privilege_alias"] != a.get("privilege_alias"):
+    if (
+        r.get("use_attested")
+        and r.get("used_privilege_alias")
+        and r["used_privilege_alias"] != a.get("privilege_alias")
+    ):
         return result("privilege_mismatch", False)
     if (
         r.get("use_attested")
@@ -130,14 +137,14 @@ def _assess(grant, read):
     return result("no_decision", True)
 
 
-def assessed(chain):
+def assessed(chain: list[Point]) -> list[Point]:
     if len(chain) != 4 or not chain[1].normalized_attributes.get("audit_issuer"):
         return chain
     login, grant, read, upload = chain
     return [login, decorate(grant, privilege_check=_assess(grant, read)), read, upload]
 
 
-def proof(row):
+def proof(row: Point) -> dict[str, Any]:
     if check := row.normalized_attributes.get("privilege_check"):
         return {"privilege_check": check}
     return {}

@@ -16,6 +16,7 @@ from app.models.enums import ActionLevel, EventStatus, Severity
 from app.models.investigation_intent import PRIMARY_LINK_ROLE, PROVISIONAL_LINK_ROLE
 from app.models.workflow import AUTO_APPROVABLE_ACTION_LEVELS, parse_action_level_label
 from app.services.action_approval_policy import APPROVAL_POLICY_VERSION
+from app.services.auto_investigate_policy import trusted_mock_provenance
 from app.services.investigation_guidance import full_loop_available
 
 _SEVERITY_RANK: dict[Severity, int] = {
@@ -91,7 +92,7 @@ class AutoResponsePolicyService:
             return AutoResponseDecision(False, "link_role_not_primary")
         if event.status != EventStatus.NEW.value:
             return AutoResponseDecision(False, "status_not_new")
-        if not _trusted_mock_provenance(event, source_product=source_product):
+        if not trusted_mock_provenance(event, source_product=source_product):
             return AutoResponseDecision(False, "untrusted_provenance")
         try:
             severity = Severity(str(event.severity).lower())
@@ -106,25 +107,6 @@ class AutoResponsePolicyService:
         if max_level not in AUTO_APPROVABLE_ACTION_LEVELS:
             return AutoResponseDecision(False, "max_auto_level_not_auto_approvable")
         return AutoResponseDecision(True, "auto_response:policy_match")
-
-
-def _trusted_mock_provenance(
-    event: orm.SecurityEvent,
-    *,
-    source_product: str | None,
-) -> bool:
-    products: list[str] = []
-    if source_product:
-        products.append(source_product.strip().lower())
-    creation = event.creation_source_ref or {}
-    product = creation.get("source_product")
-    if isinstance(product, str) and product.strip():
-        products.append(product.strip().lower())
-    if event.source_type:
-        products.append(str(event.source_type).strip().lower())
-    if not products:
-        return False
-    return any(is_mock_source_mode(product) for product in products)
 
 
 def format_auto_response_audit_reason(decision: AutoResponseDecision) -> str:

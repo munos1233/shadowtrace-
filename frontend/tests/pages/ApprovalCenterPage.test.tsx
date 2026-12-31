@@ -40,14 +40,15 @@ const mockStore = {
 
 function setStore(overrides: Partial<typeof mockStore>) {
   const store = { ...mockStore, ...overrides };
+  const withRound = (row: unknown) => ({ approval_id: "round-1", ...(row as object) });
   (useApprovalStore as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
     ...store,
     globalQueue: {
-      items: store.pendingApprovals, total: store.total || store.pendingApprovals.length,
+      items: store.pendingApprovals.map(withRound), total: store.total || store.pendingApprovals.length,
       page: 1, loading: store.loading, error: store.error,
     },
     eventQueue: {
-      items: store.eventPendingApprovals, total: store.eventPendingApprovals.length,
+      items: store.eventPendingApprovals.map(withRound), total: store.eventPendingApprovals.length,
       page: 1, loading: store.eventLoading, error: store.eventError,
     },
   });
@@ -151,6 +152,37 @@ describe("ApprovalPage", () => {
     expect(screen.getByText("该事件暂无待审批动作")).toBeDefined();
   });
 
+  it("does not offer a decision without an approval round", () => {
+    setStore({ pendingApprovals: [{
+      action_id: "a", event_id: "evt", action_level: "l4", action_name: "review",
+      status: "waiting_approval", approval_id: null, plan_revision: 1,
+    }] });
+    renderPage();
+    expect(screen.getByText("缺少审批轮次，请刷新。")).toBeInTheDocument();
+    expect(screen.queryByTestId("approval-card-approve-a")).toBeNull();
+    expect(screen.queryByTestId("approval-card-reject-a")).toBeNull();
+  });
+
+  it("never claims approval or execution when a rejection loses its response", async () => {
+    const user = userEvent.setup();
+    setStore({ pendingApprovals: [{
+      action_id: "a", event_id: "evt", action_level: "l4", action_name: "review",
+      status: "waiting_approval", approval_id: "a-1", plan_revision: 1,
+    }] });
+    mockStore.reject.mockRejectedValueOnce(
+      new ApiError({ error_code: "network_error", error_message: "network" }),
+    );
+    renderPage();
+    await user.click(screen.getByTestId("approval-card-reject-a"));
+    const dialog = await screen.findByRole("dialog", { name: "拒绝动作" });
+    await user.type(within(dialog).getByPlaceholderText("请填写拒绝原因"), "reject");
+    await user.click(within(dialog).getByRole("button", { name: /拒\s*绝/ }));
+    expect((await screen.findAllByText(/审批结果尚未确认/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/批准已提交|后台仍在执行/)).toBeNull();
+    expect(mockStore.reject).toHaveBeenCalledTimes(1);
+    expect(mockStore.loadPendingApprovals).toHaveBeenCalledWith({ silent: true, force: true });
+  });
+
   it("reloads the queue when approve hits approval_decision_conflict", async () => {
     const user = userEvent.setup();
     setStore({
@@ -181,7 +213,7 @@ describe("ApprovalPage", () => {
     await user.click(within(dialog).getByRole("button", { name: /批\s*准/ }));
 
     expect(
-      (await screen.findAllByText("该审批已由其他审批者处理，已刷新最新状态。")).length,
+      (await screen.findAllByText("审批状态或轮次已变化，已刷新最新状态。")).length,
     ).toBeGreaterThan(0);
     expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(2);
     expect(mockStore.loadPendingApprovals).toHaveBeenLastCalledWith({ silent: true, force: true });
@@ -221,7 +253,7 @@ describe("ApprovalPage", () => {
     // Scoped refresh keeps the remaining actions of the target event instead of
     // swapping to the global first-200-events board (ISSUE-207 review).
     expect(
-      (await screen.findAllByText("该审批已由其他审批者处理，已刷新最新状态。")).length,
+      (await screen.findAllByText("审批状态或轮次已变化，已刷新最新状态。")).length,
     ).toBeGreaterThan(0);
     expect(mockStore.approve).toHaveBeenCalledWith("act-deep", expect.objectContaining({ approval_id: "cycle-2" }));
     expect(mockStore.setEventScope).toHaveBeenLastCalledWith("evt-deep");
@@ -339,7 +371,7 @@ describe("ApprovalPage", () => {
     setStore({
       pendingApprovals: [{
         action_id: "a", event_id: "e", action_level: "l2", action_name: "review",
-        approval_id: "a-2", plan_revision: 1, revision_decided: 0, revision_total: 1,
+        approval_id: "a-2", status: "waiting_approval", plan_revision: 1, revision_decided: 0, revision_total: 1,
       }],
     });
     mockStore.reject.mockRejectedValueOnce(new Error("failed")).mockResolvedValueOnce({
@@ -519,7 +551,7 @@ describe("ApprovalPage", () => {
     await user.click(within(dialog).getByRole("button", { name: /批\s*准/ }));
 
     expect(
-      await screen.findByText("批准已提交，后台仍在执行。队列将刷新，请以刷新后的状态为准。"),
+      await screen.findByText("审批结果尚未确认，请核对刷新后的状态，避免重复提交。"),
     ).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(mockStore.loadPendingApprovals).toHaveBeenCalledTimes(2);

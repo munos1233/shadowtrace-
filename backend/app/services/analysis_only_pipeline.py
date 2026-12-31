@@ -51,7 +51,7 @@ from app.models.agent_io import (
     TriageResult,
 )
 from app.models.entities import EntitySet
-from app.models.enums import DispositionPolicy, EventStatus, FinalVerdict
+from app.models.enums import DispositionPolicy, EventStatus, FinalVerdict, Severity
 from app.models.report import InvestigationReport
 from app.models.workflow import TransitionContext
 from app.orchestration.triage_input_builder import build_triage_agent_input
@@ -499,8 +499,14 @@ class AnalysisOnlyPipeline:
             EventStatus.COLLECTING_EVIDENCE,
         )
         if (
-            not already_investigating
+            # 只有可按原状态机直接关单的事件才允许短路。免报告仍要完成取证、分析与评分。
+            generate_report
+            and not already_investigating
             and not triage_result.need_investigation
+            and (
+                getattr(event, "severity", None) == Severity.LOW
+                or getattr(event, "final_verdict", None) == FinalVerdict.FALSE_POSITIVE
+            )
             and disposition_policy == DispositionPolicy.NOT_REQUIRED
             and event is not None
             and self._state_machine is not None
@@ -510,7 +516,6 @@ class AnalysisOnlyPipeline:
                 event_id,
                 event,
                 triage_result,
-                generate_report=generate_report,
             )
 
         evidence_output = persisted.evidence_output
@@ -1122,14 +1127,11 @@ class AnalysisOnlyPipeline:
         event_id: str,
         event: Any,
         triage_result: TriageResult,
-        *,
-        generate_report: bool = True,
     ) -> AnalysisOnlyPipelineResult:
         logger.info(
-            "AnalysisOnlyPipeline: short-circuit close event=%s severity=%s generate_report=%s",
+            "AnalysisOnlyPipeline: short-circuit close event=%s severity=%s",
             event_id,
             triage_result.severity.value,
-            generate_report,
         )
 
         placeholder_evidence = EvidenceOutput(
@@ -1151,38 +1153,6 @@ class AnalysisOnlyPipeline:
         )
 
         fp_match = await self._read_false_positive_match(event_id)
-
-        # ISSUE-204: optional report — skip ReportAgent and stay at REPORTING.
-        if not generate_report:
-            await self._persist_report_skipped(event_id)
-            await self._persist_analysis_only_complete(event_id)
-            await self._transition(
-                event_id,
-                EventStatus.REPORTING,
-                context=TransitionContext(
-                    need_investigation=False,
-                    recommendation="low_risk_no_investigation",
-                ),
-                reason=build_fp_close_reason(
-                    fp_match,
-                    default="analysis_pipeline:short_circuit_no_report",
-                ),
-            )
-            self._schedule_memory_after_analysis(event_id)
-            return AnalysisOnlyPipelineResult(
-                event_id=event_id,
-                triage_result=triage_result,
-                evidence_output=placeholder_evidence,
-                rag_output=None,
-                rag_degraded=False,
-                risk_assessment=placeholder_risk,
-                report=None,
-                final_verdict=FinalVerdict.NONE,
-                analysis_only_complete=True,
-                status=EventStatus.REPORTING,
-                disposition_policy="not_required",
-                short_circuit=True,
-            )
 
         report = await self._generate_and_mark_report(
             event_id,

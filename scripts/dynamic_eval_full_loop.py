@@ -44,11 +44,13 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from dynamic_eval_approve import (  # noqa: E402
     SUCCESSISH_EVENT_STATUSES,
+    ApprovalTarget,
     DynamicEvalApiError,
     DynamicEvalClient,
     approve_or_reject_pending,
+    demo_capability,
+    freeze_pending,
     list_event_actions,
-    select_pending_actions,
     unwrap_event_detail_payload,
 )
 from dynamic_eval_diagnostics import (  # noqa: E402
@@ -134,9 +136,9 @@ def assert_eventtype8_real_llm(health: dict[str, Any] | None) -> None:
     env_mode = str(os.environ.get("LLM_MODE") or "").strip().lower()
     if mode in _MOCK_LLM_MODES or env_mode in _MOCK_LLM_MODES:
         raise SystemExit(
-            "eventtype8 suite refuses MockLLM "
-            f"(health.llm.mode={mode!r} LLM_MODE={env_mode!r})"
+            f"eventtype8 suite refuses MockLLM (health.llm.mode={mode!r} LLM_MODE={env_mode!r})"
         )
+
 
 # Event statuses that mean the pipeline is still progressing (do not approve yet).
 _IN_FLIGHT = frozenset(
@@ -222,12 +224,10 @@ def _raise_eval_failure(
 
 
 def _compose_cmd() -> list[str]:
-    worktree_id = (
-        subprocess.check_output(
-            ["bash", "-c", f"printf '%s' '{_ROOT_DIR}' | cksum | cut -d ' ' -f 1"],
-            text=True,
-        ).strip()
-    )
+    worktree_id = subprocess.check_output(
+        ["bash", "-c", f"printf '%s' '{_ROOT_DIR}' | cksum | cut -d ' ' -f 1"],
+        text=True,
+    ).strip()
     project = os.environ.get("COMPOSE_PROJECT_NAME") or f"shadowtrace-{worktree_id}"
     compose_file = str(_ROOT_DIR / "infra" / "docker-compose.yml")
     return [
@@ -333,9 +333,7 @@ def list_all_event_tool_calls(client: DynamicEvalClient, event_id: str) -> list[
     page = 1
     collected: list[dict[str, Any]] = []
     while page <= 50:
-        payload = client.get_json(
-            f"/api/v1/events/{event_id}/tool-calls?page={page}&page_size=100"
-        )
+        payload = client.get_json(f"/api/v1/events/{event_id}/tool-calls?page={page}&page_size=100")
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             break
@@ -383,8 +381,8 @@ def run_eventtype8_mock_column_gate(
     snapshot = event.get("event_context_snapshot")
     if not isinstance(snapshot, dict):
         snapshot = None
-    bundle = persist_bundle if persist_bundle is not None else load_eventtype8_persist_bundle(
-        event_id
+    bundle = (
+        persist_bundle if persist_bundle is not None else load_eventtype8_persist_bundle(event_id)
     )
     rag = bundle.get("rag_output") if isinstance(bundle, dict) else None
     graph = bundle.get("graph_output") if isinstance(bundle, dict) else None
@@ -514,7 +512,10 @@ def maybe_submit_analyst_final_verdict(
     if verdict in _TERMINAL_ANALYST_VERDICTS:
         return False
     mapped = map_gold_final_verdict(decision=decision)
-    client.post_json(
+    view = demo_capability(client, event_id)
+    if view.get("analysis_mode") != "full_loop" or not view.get("response_operations"):
+        raise DynamicEvalApiError(f"demo verdict is no longer authorized: {event_id}")
+    reply = client.post_json(
         f"/api/v1/events/{event_id}/final-verdict",
         {
             "final_verdict": mapped,
@@ -522,63 +523,15 @@ def maybe_submit_analyst_final_verdict(
             "resume": True,
         },
     )
+    if (
+        reply.status != 200
+        or not isinstance(reply.data, dict)
+        or reply.data.get("event_id") != event_id
+        or reply.data.get("final_verdict") != mapped
+    ):
+        raise DynamicEvalApiError(f"invalid demo verdict response: {event_id}")
     submitted.add(event_id)
     return True
-
-
-def list_events(client: DynamicEvalClient, *, page_size: int = 50) -> list[dict[str, Any]]:
-    payload = client.get_json(f"/api/v1/events?page_size={page_size}")
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        raise DynamicEvalApiError(f"unexpected events payload: {payload!r}")
-    return [item for item in items if isinstance(item, dict)]
-
-
-def list_new_events(client: DynamicEvalClient, *, page_size: int = 50) -> list[dict[str, Any]]:
-    return [
-        item
-        for item in list_events(client, page_size=page_size)
-        if str(item.get("status") or "") == "new"
-    ]
-
-
-def select_gold_event_ids(
-    events: list[dict[str, Any]],
-    *,
-    max_events: int,
-    scenario: str,
-    before_ids: set[str] | None = None,
-) -> list[str]:
-    """Pick NEW events for the gold path, preferring this seed's fresh IDs."""
-    new_events = [item for item in events if str(item.get("status") or "") == "new"]
-    if before_ids is not None:
-        fresh = [
-            item
-            for item in new_events
-            if str(item.get("event_id") or "") not in before_ids
-        ]
-        if fresh:
-            new_events = fresh
-
-    scenario_key = scenario.lower().replace("_", " ")
-
-    def _matches_scenario(item: dict[str, Any]) -> bool:
-        blob = " ".join(
-            str(item.get(key) or "").lower()
-            for key in ("title", "description", "event_type", "source_type")
-        )
-        return scenario.lower() in blob or scenario_key in blob
-
-    matched = [item for item in new_events if _matches_scenario(item)]
-    pool = matched if matched else new_events
-    pool = sorted(
-        pool,
-        key=lambda item: str(item.get("created_at") or item.get("event_id") or ""),
-        reverse=True,
-    )
-    if not pool:
-        return []
-    return [str(item["event_id"]) for item in pool[: max(1, max_events)]]
 
 
 def collection_status_from_event(event: dict[str, Any]) -> str | None:
@@ -666,8 +619,7 @@ def format_soft_limit_failure_diagnostics(
             )
             if intent is not None:
                 parts.append(
-                    "intent_id="
-                    f"{intent.get('intent_id')!r} intent_status={intent.get('status')!r}"
+                    f"intent_id={intent.get('intent_id')!r} intent_status={intent.get('status')!r}"
                 )
             elif intent_error:
                 parts.append(f"intent_unavailable={intent_error!r}")
@@ -687,18 +639,32 @@ def trigger_investigate(
     include_response_execution: bool,
     generate_report: bool = True,
 ) -> dict[str, Any]:
-    """POST investigate with explicit response/report flags."""
+    """绑定本次获准的模拟事件及调查依据。"""
+    view = demo_capability(client, event_id)
+    evidence = view.get("evidence_version")
+    policy = view.get("policy_version")
+    if (
+        view.get("can_analyze") is not True
+        or type(evidence) is not int
+        or evidence < 1
+        or not isinstance(policy, str)
+        or not policy.strip()
+        or (include_response_execution and view.get("can_propose_response") is not True)
+    ):
+        raise DynamicEvalApiError(f"demo investigation unavailable: {event_id}")
     body = {
+        "evidence_version": evidence,
+        "policy_version": policy,
         "include_response_execution": include_response_execution,
         "generate_report": generate_report,
         "force_replan": False,
     }
     resp = client.post_json(f"/api/v1/events/{event_id}/investigate", body)
     if resp.status not in (200, 202):
-        raise DynamicEvalApiError(
-            f"investigate {event_id} failed HTTP {resp.status}: {resp.data}"
-        )
+        raise DynamicEvalApiError(f"investigate {event_id} failed HTTP {resp.status}: {resp.data}")
     data = resp.data if isinstance(resp.data, dict) else {}
+    if data.get("event_id") != event_id:
+        raise DynamicEvalApiError(f"investigation event mismatch: {event_id}")
     if data.get("include_response_execution") is not include_response_execution:
         raise DynamicEvalApiError(
             "investigate response missing expected include_response_execution="
@@ -948,9 +914,7 @@ def run_analysis_only_loop(
                 )
 
             if status in _EVIDENCE_REQUIRED_STATUSES:
-                evidence_statuses[event_id] = assert_evidence_ok(
-                    event, event_id=event_id
-                )
+                evidence_statuses[event_id] = assert_evidence_ok(event, event_id=event_id)
 
             if status not in _ANALYSIS_ONLY_TERMINAL:
                 all_done = False
@@ -963,11 +927,7 @@ def run_analysis_only_loop(
         if semantic_profile == "analysis_only_fp":
             semantic_assertions[event_id] = assert_fp_semantic_gate(client, event_id)
         elif semantic_profile == "analysis_only_domain":
-            expected = (
-                scenario_expected_verdict(scenario)
-                if scenario
-                else "none"
-            )
+            expected = scenario_expected_verdict(scenario) if scenario else "none"
             semantic_assertions[event_id] = assert_domain_semantic_gate(
                 client,
                 event_id,
@@ -1021,7 +981,7 @@ def run_gold_loop(
         )
 
     decisions: dict[str, list[dict[str, Any]]] = {eid: [] for eid in event_ids}
-    decided_ids: set[str] = set()
+    decided: dict[str, frozenset[ApprovalTarget]] = {}
     verdict_submitted: set[str] = set()
     finals: dict[str, str] = {}
     evidence_statuses: dict[str, str] = {}
@@ -1063,9 +1023,7 @@ def run_gold_loop(
                 )
 
             if status in _EVIDENCE_REQUIRED_STATUSES:
-                evidence_statuses[event_id] = assert_evidence_ok(
-                    event, event_id=event_id
-                )
+                evidence_statuses[event_id] = assert_evidence_ok(event, event_id=event_id)
 
             if status == "waiting_approval" or status in _IN_FLIGHT:
                 all_done = False
@@ -1073,10 +1031,13 @@ def run_gold_loop(
                 all_done = False
 
             # Always drain waiting actions even if event status lags.
-            waiting_actions = list_event_actions(
-                client, event_id, status="waiting_approval"
-            )
-            pending = select_pending_actions(waiting_actions)
+            waiting_actions = list_event_actions(client, event_id, status="waiting_approval")
+            pending = freeze_pending(event_id, waiting_actions)
+            if pending and skip_analyst_terminal_verdict:
+                raise DynamicEvalApiError(f"scenario forbids scripted response: {event_id}")
+            # 同一批已处理条目可能在读模型中短暂残留，不扩展到新对象或轮次。
+            if event_id in decided and not decided[event_id].issuperset(pending):
+                raise DynamicEvalApiError(f"new approval requires a new selection: {event_id}")
             if status == "waiting_approval" and not pending:
                 waiting_stall[event_id] += 1
                 if waiting_stall[event_id] >= _WAITING_STALL_POLLS:
@@ -1107,20 +1068,14 @@ def run_gold_loop(
 
             if pending:
                 all_done = False
-                # Avoid re-deciding the same action_id in a tight loop.
-                fresh = [
-                    a
-                    for a in pending
-                    if str(a.get("action_id")) not in decided_ids
-                ]
-                if fresh:
+                if event_id not in decided:
                     outcomes = approve_or_reject_pending(
                         client,
                         event_id,
                         decision=decision,
+                        selected=pending,
                     )
-                    for row in outcomes:
-                        decided_ids.add(str(row["action_id"]))
+                    decided[event_id] = frozenset(pending)
                     decisions[event_id].extend(outcomes)
                     _progress(
                         f"[dynamic-eval] scripted {decision} on {event_id}: "
@@ -1139,16 +1094,12 @@ def run_gold_loop(
                 if status == "failed" or not event_outcome_ok(
                     status, require_closed=require_closed
                 ):
-                    raise RuntimeError(
-                        f"unacceptable final status for {event_id}: {status}"
-                    )
+                    raise RuntimeError(f"unacceptable final status for {event_id}: {status}")
             if all_done:
                 # Final evidence gate for every event.
                 for event_id in event_ids:
                     event = get_event(client, event_id)
-                    evidence_statuses[event_id] = assert_evidence_ok(
-                        event, event_id=event_id
-                    )
+                    evidence_statuses[event_id] = assert_evidence_ok(event, event_id=event_id)
                 break
 
         time.sleep(poll_interval_s)
@@ -1296,7 +1247,7 @@ def _preflight_change_window_baseline(client: DynamicEvalClient, *, scenario: st
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
 
-    health = client.get_json("/api/v1/health")
+    health = client.get_json("/api/v1/ops/health")
     probe = (health or {}).get("change_window_baseline") or {}
     status = str(probe.get("status") or "")
     resolved_path = probe.get("resolved_path") or "(unknown)"
@@ -1309,8 +1260,7 @@ def _preflight_change_window_baseline(client: DynamicEvalClient, *, scenario: st
         for item in reasons
     )
     demo_missing = "tenant-demo" not in tenant_ids or any(
-        item.startswith("missing_required_tenants:") and "tenant-demo" in item
-        for item in reasons
+        item.startswith("missing_required_tenants:") and "tenant-demo" in item for item in reasons
     )
     if not demo_missing and not demo_empty:
         return
@@ -1329,8 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
     allowed = allowed_scenarios_for_suite(suite)
     if str(args.scenario) not in allowed:
         raise SystemExit(
-            f"scenario {args.scenario!r} is not in suite={suite} "
-            f"allowed={list(allowed)}"
+            f"scenario {args.scenario!r} is not in suite={suite} allowed={list(allowed)}"
         )
     if suite == "eventtype8" and args.analysis_only:
         raise SystemExit("--suite eventtype8 cannot be combined with --analysis-only")
@@ -1339,19 +1288,20 @@ def main(argv: list[str] | None = None) -> int:
     if suite == "eventtype8":
         args.require_closed = True
     if args.require_closed and not args.generate_report:
-        raise SystemExit(
-            "--require-closed requires report generation; omit --no-generate-report"
-        )
+        raise SystemExit("--require-closed requires report generation; omit --no-generate-report")
     if args.analysis_only and not args.generate_report:
         raise SystemExit(
-            "--analysis-only requires report generation to reach CLOSED; "
-            "omit --no-generate-report"
+            "--analysis-only requires report generation to reach CLOSED; omit --no-generate-report"
         )
     if args.event_id and args.seed_via_compose:
         raise SystemExit(
             "--event-id cannot be combined with --seed-via-compose; "
             "seed emits fresh event_ids (ISSUE-301)"
         )
+    if not args.event_id and not args.seed_via_compose:
+        raise SystemExit("specify --event-id or --seed-via-compose; no implicit event selection")
+    if args.max_events < 1:
+        raise SystemExit("--max-events must be positive")
     if args.max_wait_s >= 30 * 60:
         raise SystemExit(
             "Refusing max-wait-s >= 30 minutes — that recreates the "
@@ -1375,7 +1325,17 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     # Health / playbook readiness (demo honesty).
-    health = client.get_json("/api/v1/health")
+    health = client.get_json("/api/v1/ops/health")
+    if (
+        health.get("simulation_enabled") is not True
+        or (health.get("source_adapter") or {}).get("status") != "simulated"
+        or (health.get("tool_provider") or {}).get("status") != "simulated"
+        or (
+            not args.analysis_only
+            and (health.get("disposition_adapter") or {}).get("status") != "simulated"
+        )
+    ):
+        raise SystemExit("dynamic eval requires the authorized simulation stack")
     if suite == "eventtype8":
         assert_eventtype8_real_llm(health)
     pb = (health or {}).get("playbook_resources") or {}
@@ -1390,53 +1350,22 @@ def main(argv: list[str] | None = None) -> int:
 
     event_ids = [str(item).strip() for item in (args.event_id or []) if str(item).strip()]
     seed_summary: dict[str, Any] | None = None
-    if not event_ids:
-        before_ids = {
-            str(item["event_id"])
-            for item in list_new_events(client)
-            if item.get("event_id")
-        }
-        if args.seed_via_compose:
-            seed_summary = seed_via_compose(
-                scenario=args.scenario,
-                mock_xdr_url=args.mock_xdr_url,
-                seed=args.seed,
-                instance=int(args.instance),
-                suite=suite,
-            )
-            raw_ids = seed_summary.get("event_ids")
-            if isinstance(raw_ids, list):
-                event_ids = [str(item) for item in raw_ids if item][: int(args.max_events)]
-        if not event_ids and args.require_closed:
-            if args.seed_via_compose:
-                raise SystemExit(
-                    "strict profile (--require-closed): seed summary missing event_ids "
-                    "(ISSUE-301)"
-                )
-            raise SystemExit(
-                "strict profile (--require-closed) requires explicit event_ids from "
-                "seed output or --event-id; heuristic DB selection is forbidden "
-                "(ISSUE-301)"
-            )
-        # Short retry when seed did not emit explicit IDs (legacy compat path).
-        if not event_ids:
-            for attempt in range(1, 6):
-                event_ids = select_gold_event_ids(
-                    list_events(client),
-                    max_events=int(args.max_events),
-                    scenario=str(args.scenario),
-                    before_ids=before_ids if args.seed_via_compose else None,
-                )
-                if event_ids:
-                    break
-                if attempt < 5:
-                    time.sleep(min(2.0, float(args.poll_interval_s)))
-        if not event_ids:
-            raise SystemExit(
-                "No status=new events found for gold path. Re-run with "
-                "--seed-via-compose or FORCE_BOOTSTRAP / make down-v reset. "
-                "Do not use hand-crafted POST /events as the gold fixture."
-            )
+    if args.seed_via_compose:
+        seed_summary = seed_via_compose(
+            scenario=args.scenario,
+            mock_xdr_url=args.mock_xdr_url,
+            seed=args.seed,
+            instance=int(args.instance),
+            suite=suite,
+        )
+        raw_ids = seed_summary.get("event_ids")
+        if not isinstance(raw_ids, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_ids
+        ):
+            raise SystemExit("invalid seed event_ids")
+        event_ids = raw_ids[: args.max_events]
+    if not event_ids or len(set(event_ids)) != len(event_ids):
+        raise SystemExit("expected unique event IDs from --event-id or this seed only")
 
     _progress(
         f"[dynamic-eval] gold path events={event_ids} "
@@ -1460,7 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
             scenario=str(args.scenario),
         )
     else:
-        skip_analyst_terminal_verdict = False
+        skip_analyst_terminal_verdict = args.scenario == "account_anomaly_fp"
         if suite == "eventtype8":
             skip_analyst_terminal_verdict = column_expectation(
                 str(args.scenario), "mock_xdr"

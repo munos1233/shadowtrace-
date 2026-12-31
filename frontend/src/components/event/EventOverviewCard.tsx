@@ -1,5 +1,6 @@
 /** Event overview: type chip, low-confidence, reclassify modal (ISSUE-209). */
 
+import { isLowConfidenceClassification } from "../../utils/classification";
 import { assessed } from "../../utils/assessment";
 import {
   Alert,
@@ -19,10 +20,13 @@ import {
   Typography,
   message,
 } from "antd";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ClassificationSource, EventDetailResponse, EventType } from "../../types/event";
 import { currentAuthRoles, hasKnownAuthRoles } from "../../config/auth";
-import { patchEventClassification } from "../../services/eventApi";
+import InvestigationTaskBadge from "./InvestigationTaskBadge";
+import { acceptedTask, validCapability, isTerminalTaskState } from "../../utils/investigationTaskTracking";
+import { useInvestigationTasks } from "../../hooks/useCeleryInvestigationTasks";
+import { getInvestigationCapability, type InvestigationCapability, patchEventClassification } from "../../services/eventApi";
 import { ApiError } from "../../services/apiClient";
 import StatusBadge from "./StatusBadge";
 import SeverityTag from "./SeverityTag";
@@ -54,16 +58,9 @@ const SOURCE_LABEL: Record<ClassificationSource, string> = {
   human: "人工",
 };
 
-export function isLowConfidenceClassification(
-  eventType: EventType | string | undefined,
-  source: ClassificationSource | null | undefined,
-): boolean {
-  if (eventType === "other") return true;
-  return source === "heuristic" || source === "llm_fallback";
-}
-
 interface Props {
   detail: EventDetailResponse;
+  receipt?: { label: string; verified: boolean };
   onRefresh?: () => Promise<void>;
   onNavigateTab?: (tabKey: string) => void;
   primaryActionTool?: string;
@@ -71,6 +68,7 @@ interface Props {
 
 export default function EventOverviewCard({
   detail,
+  receipt,
   onRefresh,
   onNavigateTab,
   primaryActionTool,
@@ -91,6 +89,42 @@ export default function EventOverviewCard({
     reason: string;
     reinvestigate: boolean;
   }>();
+
+  const { tracksByEventId, registerTrack, clearTrack, refreshSoon } =
+    useInvestigationTasks(true, onRefresh, event.event_id);
+  const track = tracksByEventId.get(event.event_id);
+  const [capability, setCapability] = useState<InvestigationCapability>();
+  const [unavailable, setUnavailable] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const mayRestart = event.status === "new" && capability?.event_id === event.event_id &&
+    capability.can_analyze && !capability.active_task && (!track || isTerminalTaskState(track.state));
+
+  useEffect(() => {
+    if (!open || event.status !== "new") return;
+    let cancelled = false;
+    const id = event.event_id;
+    setCapability(undefined);
+    setUnavailable(false);
+    async function load() {
+      try {
+        const { data } = await getInvestigationCapability(id);
+        if (cancelled) return;
+        if (!validCapability(data, id)) throw new Error("invalid investigation capability");
+        if (data.active_task) registerTrack(data.active_task);
+        else clearTrack(id);
+        setCapability(data);
+      } catch (error) {
+        if (cancelled) return;
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status ?? 0)) {
+          clearTrack(id);
+          refreshSoon();
+        }
+        setUnavailable(true);
+      }
+    }
+    void load();
+    return () => { cancelled = true; };
+  }, [open, event.event_id, event.status, retry, registerTrack, clearTrack, refreshSoon]);
 
   const typeChipColor = useMemo(() => {
     if (classificationSource === "human") return "blue";
@@ -123,6 +157,8 @@ export default function EventOverviewCard({
   const snapshot = event.event_context_snapshot;
 
   const openModal = () => {
+    setCapability(undefined);
+    setUnavailable(false);
     form.setFieldsValue({
       event_type: event.event_type,
       reason: "",
@@ -133,6 +169,11 @@ export default function EventOverviewCard({
 
   const submit = async () => {
     const values = await form.validateFields();
+    if (values.reinvestigate && !mayRestart) {
+      message.warning("请先重新核对调查权限，或取消重调查。");
+      form.setFieldValue("reinvestigate", false);
+      return;
+    }
     const reason = values.reason.trim();
     if (!reason) {
       message.warning("请填写改类型原因");
@@ -146,10 +187,21 @@ export default function EventOverviewCard({
         reinvestigate: Boolean(values.reinvestigate),
       });
       const result = response.data;
-      if (result.reinvestigate_requested && !result.reinvestigate_started) {
+      if (result.event_id !== event.event_id) {
+        message.warning("分类回执与事件不符，请刷新后核对。");
+        refreshSoon();
+        return;
+      }
+      if (result.investigation) {
+        const accepted = acceptedTask(result.investigation, event.event_id);
+        if (accepted && values.reinvestigate) {
+          registerTrack(accepted);
+          message.success("已更新类型，重调查已受理，请以任务和事件的最新状态为准。");
+        } else message.warning("类型已更新，调查回执不完整，请刷新后核对。");
+      } else if (result.reinvestigate_requested && !result.reinvestigate_started) {
         message.success("事件类型已更新（已审计）；当前状态未立即启动重调查");
       } else if (result.reinvestigate_started) {
-        message.success("类型已更新，并已启动受控重调查");
+        message.warning("类型已更新，调查任务缺少可核对的回执。");
       } else {
         message.success("事件类型已更新（已审计）");
       }
@@ -157,6 +209,11 @@ export default function EventOverviewCard({
       await onRefresh?.();
     } catch (err) {
       if (err instanceof ApiError) {
+        if (err.status === 409 || err.error_code === "classification_conflict_active_investigation") {
+          refreshSoon();
+          form.setFieldValue("reinvestigate", false);
+          setRetry(value => value + 1);
+        }
         message.error(err.message || "改类型失败");
       } else {
         message.error("改类型失败");
@@ -177,6 +234,7 @@ export default function EventOverviewCard({
             <Typography.Text type="secondary">{event.event_id}</Typography.Text>
             <Space wrap>
               <StatusBadge status={event.status} />
+              <InvestigationTaskBadge track={track} />
               {detail.detection_severity && <Tag>
                 检测等级 {getSeverityConfig(detail.detection_severity).label}
               </Tag>}
@@ -252,6 +310,7 @@ export default function EventOverviewCard({
         <Descriptions.Item label="发生时间">{event.occurred_at || "暂无数据"}</Descriptions.Item>
         <Descriptions.Item label="外部写回">
           <WritebackBadge
+            receipt={receipt}
             required={detail.writeback_required}
             status={detail.writeback_overall_status}
             eventStatus={event.status}
@@ -303,10 +362,19 @@ export default function EventOverviewCard({
             <Input.TextArea rows={3} maxLength={500} showCount placeholder="说明为何覆盖当前类型" />
           </Form.Item>
           <Form.Item name="reinvestigate" valuePropName="checked" initialValue={false}>
-            <Checkbox>
-              同时触发受控重调查（仅 NEW 状态会立即启动；将获取调查租约并调度分析）
-            </Checkbox>
+            <Checkbox disabled={!mayRestart}>同时触发受控重调查</Checkbox>
           </Form.Item>
+          {event.status !== "new" ? (
+            <Typography.Text type="secondary">只有新建事件可立即重调查。</Typography.Text>
+          ) : unavailable ? (
+            <Alert type="warning" message="暂时无法核对重调查权限，仍可单独修正类型。"
+              action={<Button onClick={() => setRetry(value => value + 1)}>重试</Button>} />
+          ) : capability ? (
+            <Typography.Text type="secondary">
+              {mayRestart ? `执行方式 · ${capability.task_mode === "celery" ? "Celery" : "后台任务"}`
+                : "已有调查或当前不可发起重调查。"}
+            </Typography.Text>
+          ) : <Typography.Text role="status">正在核对重调查权限…</Typography.Text>}
         </Form>
       </Modal>
     </Card>

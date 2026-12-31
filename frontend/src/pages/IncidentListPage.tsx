@@ -1,14 +1,14 @@
+import IncidentModelReviewPanel from "../components/IncidentModelReviewPanel";
 import IncidentWorkPanel, { EventReferences, WorkStatus } from "../components/IncidentWorkPanel";
 import MappingContext from "../components/event/MappingContext";
 import { formatWhen } from "../utils/formatWhen";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Alert, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
+import { Alert, Button, Card, Checkbox, Form, Input, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import {
-  riskText, statusText, confirmIncidentModelReview,
+  riskText, statusText, admissionLabel, conclusionLabel,
   getIncident,
-  getIncidentModelReview,
   listIncidents,
   getPendingSources,
   type PendingSources,
@@ -16,7 +16,6 @@ import {
   listIncidentRevisions,
   type IncidentRevision,
   type CrossDomainCase,
-  type IncidentModelReview,
   type IncidentSummary,
   type PendingCorrelation,
 } from "../services/incidentApi";
@@ -37,24 +36,6 @@ const reasonLabel: Record<string, string> = {
   exec_attempt_only: "执行尝试或失败，未证实成功",
   identity_conflict: "执行身份冲突",
   missing_generation: "缺少可信进程代次",
-};
-
-const admissionLabel: Record<string, string> = {
-  order_unconfirmed: "缺少可靠的事件顺序，不能进入模型",
-  telemetry_only: "普通遥测、进程生命周期或采集缺口不能进入模型",
-  weak_attribution: "单条高危记录的归因或证据不足，不能进入模型",
-  pending_correlation: "待核关联不能进入模型",
-  connect_unverified: "外联未证实的不完整案件不能进入模型",
-  shadow_candidate: "尚未形成强案件的检测候选不能进入模型",
-  shared_context: "仅共享上下文的时间线不能进入模型",
-  single_event: "单条安全事件不能进入模型",
-  not_strong_case: "只有强证据案件可以进入模型",
-};
-
-const conclusionLabel: Record<string, string> = {
-  insufficient: "证据不足",
-  suspicious: "存在疑点",
-  likely_benign: "倾向正常",
 };
 
 export default function IncidentListPage() {
@@ -230,7 +211,7 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
               版本 {item.revision} · {item.reason === "withdrawn" ? "已撤回" : "已替代"}
               {" · "}{new Date(item.retired_at).toLocaleString()} · 观察 {item.observation_ids.length} 条
               {item.work_state && ` · 人工调查 ${statusText[item.work_state]}`}
-              {item.review_conclusion && ` · 历史研判 ${conclusionLabel[item.review_conclusion] ?? item.review_conclusion}`}
+              {item.review_conclusion && ` · ${item.review_simulated ? "历史模拟研判" : "历史研判"} ${conclusionLabel[item.review_conclusion] ?? "待人工判断"}`}
             </Typography.Paragraph>
           ))}
           {page.before !== null && (
@@ -239,83 +220,6 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
         </Card>
       )}
     </div>
-  );
-}
-
-function ModelReview({ incidentId, version, refresh }: {
-  incidentId: string;
-  version?: string;
-  refresh: () => void;
-}) {
-  const [state, setState] = useState<IncidentModelReview | null>(null);
-  const [confirming, setConfirming] = useState(false);
-  const [failed, setFailed] = useState("");
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setFailed("");
-    getIncidentModelReview(incidentId)
-      .then((response) => {
-        if (!controller.signal.aborted) setState(response.data);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed("研判准入暂不可用");
-      });
-    return () => controller.abort();
-  }, [incidentId]);
-
-  if (failed) {
-    return <Alert type="warning" showIcon message={failed} action={<Button onClick={refresh}>刷新案件</Button>} />;
-  }
-  if (!state) return null;
-  if (state.reason === "evidence_changed" || (state.eligible && (
-    !version || state.case_version !== version ||
-    (state.review && (state.review.case_version !== version || state.review.evidence_fingerprint !== state.fingerprint))
-  ))) {
-    return <Alert type="warning" showIcon message="证据版本已变化，请刷新后再确认"
-      action={<Button onClick={refresh}>刷新案件</Button>} />;
-  }
-  if (!state.eligible) {
-    return (
-      <Alert
-        type="warning"
-        showIcon
-        message="不能调用模型"
-        description={admissionLabel[state.reason ?? ""] ?? state.reason}
-      />
-    );
-  }
-  return (
-    <>
-      {state.network === "connect_unverified" && (
-        <Alert type="info" showIcon message="外联未证实。模型输入使用 connect_unverified，不会写成数据外传。" />
-      )}
-      {state.review && (
-        <Typography.Paragraph>
-          模型 {state.review.model_name} · {conclusionLabel[state.review.conclusion] ?? state.review.conclusion}
-          · 引用步骤 {state.review.references.join("、")}
-        </Typography.Paragraph>
-      )}
-      {state.can_confirm && state.fingerprint && state.case_version && (
-        <Button type="primary" onClick={() => setConfirming(true)}>研判</Button>
-      )}
-      <Modal
-        title="确认调用模型"
-        open={confirming}
-        okText="确认研判"
-        cancelText="取消"
-        onCancel={() => setConfirming(false)}
-        onOk={() => {
-          setConfirming(false);
-          if (!state.fingerprint || !state.case_version) return;
-          confirmIncidentModelReview(incidentId, state.fingerprint, state.case_version)
-            .then(() => refresh())
-            .catch(() => setFailed("研判未保存。请刷新后确认证据和权限是否变化。"));
-        }}
-      >
-        只发送步骤序号、动作类别、相对时间、主体强度、缺失步骤和外联枚举。不发送路径、设备、地址或原始日志，也不生成处置。
-      </Modal>
-    </>
   );
 }
 
@@ -336,6 +240,10 @@ export function IncidentTimeline({ incidentId }: { incidentId: string }) {
       });
     return () => controller.abort();
   }, [incidentId, attempt]);
+  const reviewUnavailable = useCallback(() => {
+    setDetail(null);
+    setFailed(true);
+  }, []);
   if (failed) {
     return <>
       <Alert type="error" showIcon message="当前案件不可用，请核对证据状态与访问权限"
@@ -384,8 +292,10 @@ export function IncidentTimeline({ incidentId }: { incidentId: string }) {
         {detail.security_event_ids.length ? null : "安全事件引用为空"}
       </Typography.Paragraph>
       <MappingContext items={detail.context_alerts} limited={detail.context_limited} />
-      <ModelReview key={detail.case_version ?? incidentId} incidentId={incidentId}
-        version={detail.case_version} refresh={() => setAttempt((value) => value + 1)} />
+      <IncidentModelReviewPanel key={`${incidentId}-${detail.case_version}`} incidentId={incidentId}
+        version={detail.case_version} publication={detail.publication_version}
+        unavailable={reviewUnavailable}
+        refresh={() => setAttempt((value) => value + 1)} />
       <IncidentHistory key={incidentId} incidentId={incidentId} />
     </Card>
   );

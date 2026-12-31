@@ -16,15 +16,15 @@
 #
 # Prerequisites:
 #   - Docker Compose core services must be healthy (make up).
-#   - ``python3`` available on host for the inline API trigger script.
+#   - ``python3`` available on host for the API trigger script.
 #
 # What this does:
 #   1. Wait for backend + mock-xdr health endpoints.
 #   2. Run alembic upgrade head inside the backend container (idempotent).
 #   3. Ensure playbook release is staged+activated (ISSUE-245; idempotent).
-#   4. For each demo scenario: seed standalone mock-xdr, then poll-ingest via
+#   4. Seed the demo bundle once, then read and validate a scoped snapshot via
 #      SourceAdapter (keeps PostgreSQL + mock-xdr writeback objects aligned).
-#   5. Trigger investigation on ingested events via API (with retry).
+#   5. Trigger investigation on ingested events via API with evidence and policy versions.
 #   6. Optionally load attack/case knowledge bases.
 #   7. Verify health.playbook_resources.status=ready (demo gate).
 #   8. Print access URLs.
@@ -56,7 +56,7 @@ COMPOSE_FILE="$ROOT_DIR/infra/docker-compose.yml"
 WORKTREE_ID="$(printf '%s' "$ROOT_DIR" | cksum | cut -d ' ' -f 1)"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-shadowtrace-${WORKTREE_ID}}"
 
-COMPOSE_CMD="docker compose --project-name ${COMPOSE_PROJECT_NAME} -f ${COMPOSE_FILE}"
+COMPOSE_CMD=(docker compose --project-name "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}")
 
 # Ports — match infra/.env.example defaults.
 BACKEND_PORT="${BACKEND_PORT:-8000}"
@@ -64,6 +64,7 @@ FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 MOCK_XDR_PORT="${MOCK_XDR_PORT:-8100}"
 MOCK_XDR_URL="${MOCK_XDR_URL:-http://mock-xdr:8100}"
 BACKEND_HEALTH="http://127.0.0.1:${BACKEND_PORT}/api/v1/health"
+OPS_HEALTH="http://127.0.0.1:${BACKEND_PORT}/api/v1/ops/health"
 MOCK_XDR_HEALTH="http://127.0.0.1:${MOCK_XDR_PORT}/mock-xdr/v1/health"
 FRONTEND_URL="http://127.0.0.1:${FRONTEND_PORT}"
 
@@ -77,13 +78,6 @@ AUTH_TOKEN="${BOOTSTRAP_AUTH_TOKEN:-bootstrap-token}"
 #   production APPROVAL_TIMEOUT_MINUTES=30).
 BOOTSTRAP_GENERATE_REPORT="${BOOTSTRAP_GENERATE_REPORT:-false}"
 BOOTSTRAP_INCLUDE_RESPONSE="${BOOTSTRAP_INCLUDE_RESPONSE:-false}"
-
-# Demo scenario IDs (ISSUE-088 — 3 demo scenarios).
-DEMO_SCENARIOS=(
-  "insider_data_exfiltration"
-  "account_anomaly_fp"
-  "suspicious_domain_access"
-)
 
 # Color helpers for terminal output.
 GREEN='\033[0;32m'
@@ -123,8 +117,8 @@ done
 # --------------------------------------------------------------------------
 # 2. Run database migrations (inside backend container)
 # --------------------------------------------------------------------------
-echo "[bootstrap] running alembic upgrade head ..."
-${COMPOSE_CMD} exec -T backend python3 -m alembic upgrade head
+echo "[bootstrap] verifying and applying the pinned core migration ..."
+"${COMPOSE_CMD[@]}" exec -T backend python3 -m app.db.release_migration --upgrade
 echo "[bootstrap] migrations complete"
 
 # --------------------------------------------------------------------------
@@ -133,7 +127,7 @@ echo "[bootstrap] migrations complete"
 #     bootstrap re-runs for older images / FORCE paths (idempotent).
 # --------------------------------------------------------------------------
 echo "[bootstrap] ensuring playbook release is active ..."
-if ! ${COMPOSE_CMD} exec -T backend bash -c "cd /app/backend && python3 -m scripts.load_playbook_release"; then
+if ! "${COMPOSE_CMD[@]}" exec -T backend bash -c "cd /app/backend && python3 -m scripts.load_playbook_release"; then
   echo -e "${RED}[bootstrap] ERROR: playbook release seed failed${NC}" >&2
   echo -e "${RED}[bootstrap] Response/Playbook binding will silently degrade without an active release${NC}" >&2
   exit 1
@@ -141,129 +135,16 @@ fi
 echo "[bootstrap] playbook release ready"
 
 # --------------------------------------------------------------------------
-# 2b. Skip re-seed when demo events already exist (idempotent bootstrap)
-#     Set FORCE_BOOTSTRAP=true to re-seed on a non-empty volume.
+# 3. 一次布置三个演示场景。服务端已有同一场景时保留回执，其他场景须显式重置。
 # --------------------------------------------------------------------------
-existing_count="$(
-  curl -sf -H "Authorization: Bearer ${AUTH_TOKEN}" \
-    "http://127.0.0.1:${BACKEND_PORT}/api/v1/events?page_size=50" \
-    | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('items', [])))" \
-    2>/dev/null || echo 0
-)"
-if [ "${FORCE_BOOTSTRAP:-false}" != "true" ] && [ "${existing_count}" -ge 3 ]; then
-  echo "[bootstrap] found ${existing_count} existing event(s); skipping seed/ingest"
-  echo "[bootstrap] (set FORCE_BOOTSTRAP=true to re-seed on this volume)"
-  skip_seed=1
-else
-  skip_seed=0
+curl -fsS -H "Authorization: Bearer ${AUTH_TOKEN}" "${OPS_HEALTH}" >/dev/null
+args=(--bootstrap --mock-xdr-url "${MOCK_XDR_URL}" --seed 42)
+if [ "${FORCE_BOOTSTRAP:-false}" = true ]; then
+  args+=(--force)
 fi
-
-# --------------------------------------------------------------------------
-# 3. Seed mock-xdr + poll-ingest demo scenarios (ISSUE-088 §验收标准 #1)
-# --------------------------------------------------------------------------
-if [ "${skip_seed}" -eq 0 ]; then
-  for scenario_id in "${DEMO_SCENARIOS[@]}"; do
-    echo "[bootstrap] seeding mock-xdr + ingesting scenario: ${scenario_id} ..."
-    ${COMPOSE_CMD} exec -T backend python3 scripts/seed_mock_xdr_and_ingest.py \
-      --scenario "${scenario_id}" \
-      --mock-xdr-url "${MOCK_XDR_URL}" \
-      --seed 42
-  done
-  echo "[bootstrap] 3 demo scenarios seeded in mock-xdr and ingested"
-fi
-
-# --------------------------------------------------------------------------
-# 4. Trigger investigation on all "new" events via the backend API
-# --------------------------------------------------------------------------
-echo "[bootstrap] triggering investigation on demo events ..."
-echo "[bootstrap] profile: generate_report=${BOOTSTRAP_GENERATE_REPORT} include_response_execution=${BOOTSTRAP_INCLUDE_RESPONSE}"
-if [ "${BOOTSTRAP_INCLUDE_RESPONSE}" = "true" ]; then
-  echo "[bootstrap] NOTE: full_loop will pause on waiting_approval — use"
-  echo "[bootstrap]   python3 scripts/dynamic_eval_approve.py --event-id <id>"
-  echo "[bootstrap]   or: make eval-full-loop"
-  echo "[bootstrap] Do NOT wait for APPROVAL_TIMEOUT_MINUTES (prod default 30)."
-fi
-# Worker concurrency honesty (R2-017): compose worker uses celery -c 2.
-echo "[bootstrap] NOTE: with worker -c 2, triggering 3 investigations queues (~minutes)."
-python3 - "${BACKEND_PORT}" "${AUTH_TOKEN}" "${BOOTSTRAP_GENERATE_REPORT}" "${BOOTSTRAP_INCLUDE_RESPONSE}" << 'PYTHON_SCRIPT'
-import http.client
-import json
-import sys
-import time
-
-backend_port = sys.argv[1]
-auth_token = sys.argv[2]
-generate_report = sys.argv[3].strip().lower() in {"1", "true", "yes", "on"}
-include_response = sys.argv[4].strip().lower() in {"1", "true", "yes", "on"}
-
-def api_call(method: str, path: str, body: dict | None = None, max_retries: int = 3):
-    last_exc = None
-    for attempt in range(1, max_retries + 1):
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", int(backend_port), timeout=30)
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {auth_token}",
-            }
-            body_bytes = json.dumps(body).encode() if body else None
-            conn.request(method, path, body_bytes, headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-            conn.close()
-
-            if resp.status >= 500:
-                raise OSError(f"HTTP {resp.status}")
-
-            try:
-                data = json.loads(raw.decode()) if raw else {}
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise OSError(f"invalid JSON: {exc}") from exc
-
-            return resp, data
-        except (ConnectionRefusedError, ConnectionResetError, OSError) as exc:
-            last_exc = exc
-            if attempt < max_retries:
-                wait = 2 ** attempt
-                print(f"  [retry] attempt {attempt} failed ({exc}), waiting {wait}s ...")
-                time.sleep(wait)
-            else:
-                raise
-    raise last_exc  # type: ignore[misc]
-
-
-resp, events_data = api_call("GET", "/api/v1/events?page_size=50")
-items = events_data.get("items", [])
-print(f"Found {len(items)} event(s)")
-if len(items) < 3:
-    raise SystemExit(f"expected at least 3 demo events, found {len(items)}")
-
-triggered = 0
-for item in items:
-    event_id = item["event_id"]
-    status = item.get("status", "")
-    if status != "new":
-        print(f"  [skip] {event_id}: status={status}")
-        continue
-    resp, _inv_data = api_call(
-        "POST",
-        f"/api/v1/events/{event_id}/investigate",
-        {
-            "generate_report": generate_report,
-            "include_response_execution": include_response,
-        },
-    )
-    if resp.status in (200, 202):
-        print(
-            f"  triggered investigation for {event_id} "
-            f"(type={item.get('event_type')} generate_report={generate_report} "
-            f"include_response_execution={include_response})"
-        )
-        triggered += 1
-    else:
-        print(f"  [skip] {event_id}: HTTP {resp.status}")
-
-print(f"Investigation triggered on {triggered} event(s)")
-PYTHON_SCRIPT
+"${COMPOSE_CMD[@]}" exec -T backend python3 scripts/seed_mock_xdr_and_ingest.py "${args[@]}" |
+  BOOTSTRAP_AUTH_TOKEN="${AUTH_TOKEN}" python3 "${SCRIPT_DIR}/bootstrap_events.py" \
+    "${BACKEND_PORT}" "${BOOTSTRAP_GENERATE_REPORT}" "${BOOTSTRAP_INCLUDE_RESPONSE}"
 
 # --------------------------------------------------------------------------
 # 5. Optional: load attack/case knowledge bases (P1 — slower, ~30–60 s extra)
@@ -273,7 +154,7 @@ if [ "${LOAD_KB:-false}" = "true" ]; then
   echo "[bootstrap] LOAD_KB=true — loading attack/case knowledge bases ..."
   kb_failed=0
   for loader in load_attack_kb load_case_kb load_org_context_kb; do
-    if ! ${COMPOSE_CMD} exec -T backend bash -c "cd /app/backend && python3 -m scripts.${loader}"; then
+    if ! "${COMPOSE_CMD[@]}" exec -T backend bash -c "cd /app/backend && python3 -m scripts.${loader}"; then
       echo -e "${RED}[bootstrap] ERROR: ${loader} failed${NC}" >&2
       kb_failed=1
     fi
@@ -291,7 +172,7 @@ fi
 # --------------------------------------------------------------------------
 echo "[bootstrap] verifying health.playbook_resources.status=ready ..."
 # Use curl without -f so PLAYBOOK_REQUIRED=503 still yields a JSON body for diagnostics.
-if ! curl -s "${BACKEND_HEALTH}" | python3 -c "
+if ! curl -sS -H "Authorization: Bearer ${AUTH_TOKEN}" "${OPS_HEALTH}" | python3 -c "
 import json, sys
 raw = sys.stdin.read()
 try:
@@ -327,13 +208,13 @@ echo -e "  API 文档:  ${YELLOW}http://127.0.0.1:${BACKEND_PORT}/docs${NC}"
 echo -e "  健康检查:  ${YELLOW}${BACKEND_HEALTH}${NC}"
 echo -e "  Mock XDR:  ${YELLOW}${MOCK_XDR_HEALTH}${NC}"
 echo ""
-echo -e "  演示门禁:  curl -s ${BACKEND_HEALTH} | jq .playbook_resources"
+echo -e "  演示门禁:  ${OPS_HEALTH} 需要管理员授权"
 echo -e "  金标全闭环: make demo-full-loop     # ISSUE-256/304（seed + 脚本审批 → CLOSED）"
 echo -e "  冒烟验证:  make smoke-demo          # compat 分析终态，非 CLOSED"
 echo -e "  短路径冒烟: bash scripts/smoke_bootstrap.sh   # 默认不含终态门禁"
 echo -e "  分析种子:   make bootstrap-demo      # 不含 response，非 CLOSED（别名 bootstrap-demo-analysis）"
 echo -e "  Matrix:     EVAL_MATRIX_REQUIRE_CLOSED=1 make eval-full-loop-matrix"
-echo -e "  查看日志:  ${COMPOSE_CMD} logs -f backend"
+echo -e "  查看日志:  ${COMPOSE_CMD[*]} logs -f backend"
 echo -e "  make down  停止并移除容器（数据卷保留）"
 echo ""
 echo -e "  剖面开关: BOOTSTRAP_GENERATE_REPORT=true make bootstrap"

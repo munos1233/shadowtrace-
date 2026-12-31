@@ -591,7 +591,9 @@ class EvidenceProjection:
                         record={
                             "case_id": event.event_id,
                             "title": parameter_view.TITLE if parameter else event.title,
-                            "description": parameter_view.DESCRIPTION if parameter else event.description,
+                            "description": parameter_view.DESCRIPTION
+                            if parameter
+                            else event.description,
                             "event_type": event.event_type,
                             "severity": event.severity,
                             "final_verdict": event.final_verdict,

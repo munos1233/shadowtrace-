@@ -19,7 +19,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /usr/local/bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -58,6 +58,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app /app
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md /usr/share/doc/shadowtrace/
+COPY LICENSES/MITRE-ATTACK.txt /usr/share/doc/shadowtrace/LICENSES/
 # Entrypoint lives at the image root (ISSUE-088/ISSUE-077 contract). The builder
 # stage chmod +x it; COPY --from preserves the executable bit. Without this the
 # runtime stage only copies /app and `ENTRYPOINT ["/docker-entrypoint.sh"]`
@@ -68,11 +70,13 @@ COPY --from=builder /docker-entrypoint.sh /docker-entrypoint.sh
 # expected by app.core.socketio_manager._SCHEMA_PATH (/contracts/...).
 COPY --from=builder /contracts /contracts
 
-ENV PATH="/app/.venv/bin:$PATH"
+ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 
-RUN groupadd -r shadowtrace && useradd -r -g shadowtrace shadowtrace \
-    && mkdir -p /app/data/probe-state \
-    && chown -R shadowtrace:shadowtrace /app /contracts
+# 固定运行身份，便于对挂载的只读签发者目录授予最小读取权限。
+# 程序和契约归 root。演示仅写数据目录，评测产物由运行方在镜像外保留。
+RUN groupadd --gid 10001 shadowtrace \
+    && useradd --uid 10001 --gid 10001 --no-create-home shadowtrace \
+    && chown -R shadowtrace:shadowtrace /app/data
 USER shadowtrace
 
 EXPOSE 8000

@@ -1,11 +1,15 @@
 """对一条已验证的有序链打分。选证、重放、发布共用同一套分值和阈值。"""
 
+from collections.abc import Sequence
 from statistics import median
+from typing import Any
 
+from app.detection.sequences.evidence import Point
 from app.detection.sequences.releases import (
     BULK_MINIMUM,
     DEVICE_REVIEWS,
     TRANSFER_RULES,
+    SequenceRelease,
 )
 from app.detection.sequences.volume import large
 
@@ -13,9 +17,16 @@ HISTORY_DAYS = 30
 HISTORY_BONUS = 7
 
 
-def score_chain(facts, release, *, trusted, prior=(), bound=False):
+def score_chain(
+    facts: Sequence[Point],
+    release: SequenceRelease,
+    *,
+    trusted: bool,
+    prior: Sequence[int] = (),
+    bound: bool = False,
+) -> tuple[int, str, list[str], dict[str, Any]]:
     review = release in (*DEVICE_REVIEWS, *TRANSFER_RULES)
-    grouped = {}
+    grouped: dict[str | None, list[dict[str, Any]]] = {}
     for fact in facts:
         grouped.setdefault(fact.action, []).append(fact.normalized_attributes)
     logins = grouped.get("login", []) + grouped.get("anomalous_login", [])

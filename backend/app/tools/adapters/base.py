@@ -358,7 +358,8 @@ async def configure_tool_registry(
         if provider_name in {"mock", "mock_tool_provider"}
     }
     if not simulation_enabled and (
-        mock_names or any(
+        mock_names
+        or any(
             adapter_by_name[name].simulated for name in routes.values() if name in adapter_by_name
         )
     ):

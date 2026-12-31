@@ -4,17 +4,26 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App as AntApp } from "antd";
-import EventOverviewCard, {
-  isLowConfidenceClassification,
-} from "../../src/components/event/EventOverviewCard";
+import { isLowConfidenceClassification } from "../../src/utils/classification";
+import EventOverviewCard from "../../src/components/event/EventOverviewCard";
 import { ApiError } from "../../src/services/apiClient";
 import type { EventDetailResponse } from "../../src/types/event";
 
 const mockPatch = vi.fn();
+const mockCapability = vi.fn();
+const mockIntent = vi.fn();
+const mockTask = vi.fn();
+const capability = {
+  event_id:"evt-209", can_analyze:true, can_propose_response:false, can_review_evidence:true,
+  task_mode:"background", evidence_version:1, policy_version:"policy", disabled_reasons:[],active_task:null,
+};
 const mockCanRoles = vi.fn(() => ["analyst"]);
 const mockKnownRoles = vi.fn(() => true);
 
 vi.mock("../../src/services/eventApi", () => ({
+  getInvestigationCapability: (id:string) => mockCapability(id),
+  getInvestigationIntent: (id:string) => mockIntent(id),
+  getTask: (id:string) => mockTask(id),
   patchEventClassification: (...args: unknown[]) => mockPatch(...args),
 }));
 
@@ -101,6 +110,8 @@ describe("isLowConfidenceClassification", () => {
 describe("EventOverviewCard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
+    mockCapability.mockResolvedValue({data:capability});
     mockCanRoles.mockReturnValue(["analyst"]);
     mockKnownRoles.mockReturnValue(true);
     mockPatch.mockResolvedValue({
@@ -222,6 +233,36 @@ describe("EventOverviewCard", () => {
       }),
     );
     await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+  });
+
+  it.each(["background","celery"])("shows accepted %s reclassification as pending until independent readback", async mode => {
+    const user = userEvent.setup();
+    const task = {event_id:"evt-209",task_id:"t209",intent_id:"i209",task_mode:mode,revision:1};
+    mockCapability.mockResolvedValue({data:{...capability,task_mode:mode}});
+    mockPatch.mockResolvedValue({data:{event_id:"evt-209",reinvestigate_requested:true,
+      reinvestigate_started:false,investigation:{...task,status:"new"}}});
+    mockIntent.mockResolvedValue({data:{...task,intent_status:"started",state:"STARTED",event_status:"triaging"}});
+    renderCard(makeDetail());
+    await user.click(screen.getByTestId("reclassify-open"));
+    await user.type(screen.getByLabelText(/原因/), "reason");
+    await user.click(screen.getByRole("checkbox", {name:/同时触发受控重调查/}));
+    await user.click(screen.getByRole("button", {name:"保 存"}));
+    await waitFor(() => expect(mockPatch).toHaveBeenCalledWith("evt-209",expect.objectContaining({reinvestigate:true})));
+    await waitFor(() => expect(screen.getByTestId(`${mode}-task-evt-209`)).toHaveTextContent("执行中"));
+    expect(mockIntent).toHaveBeenCalledWith("i209");
+    expect(mockTask).not.toHaveBeenCalled();
+  });
+
+  it("allows a classification-only edit when a re-investigation cannot be authorized", async () => {
+    const user = userEvent.setup();
+    mockCapability.mockResolvedValue({data:{...capability,event_id:"other"}});
+    renderCard(makeDetail());
+    await user.click(screen.getByTestId("reclassify-open"));
+    expect(await screen.findByText(/暂时无法核对重调查权限/)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", {name:/同时触发受控重调查/})).toBeDisabled();
+    await user.type(screen.getByLabelText(/原因/), "reason");
+    await user.click(screen.getByRole("button", {name:"保 存"}));
+    await waitFor(() => expect(mockPatch).toHaveBeenCalledWith("evt-209",expect.objectContaining({reinvestigate:false})));
   });
 
   it("surfaces classification conflict errors", async () => {

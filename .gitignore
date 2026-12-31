@@ -61,3 +61,26 @@ artifacts/sangfor-first-contact/
 !/data/governance/detection_governance_policy_v1.json
 !/data/organization/
 !/data/organization/change_windows.json
+
+# 本机测试结果和本地空目录占位不参与发行。
+/backend/tests/**/artifacts/
+/backend/junit*.xml
+/contracts/vendor/.gitkeep
+
+# 工作站上的交付存档、演示媒体和本地生成物不随 Core 发行。
+/演示视频.mov
+/ShadowTrace_*_交付/
+/ShadowTrace_*_完整交付包.zip
+/ShadowTrace_*_交付_完整包.zip
+/shadowtrace_ppt_rebuild/
+/本地存档/
+/backend/coverage-data
+/ShadowTrace_组件化交付/
+/ShadowTrace_组件化交付_完整包.zip
+
+# 允许更新已跟踪的评测子集与浏览器输入，不接纳目录内任意新数据。
+!/data/evaluation/
+!/data/evaluation/detection_shadow_v1/
+!/data/evaluation/detection_shadow_v1/baseline_artifact.json
+!/data/mock/
+!/data/mock/insider_data_exfiltration.scenario.json

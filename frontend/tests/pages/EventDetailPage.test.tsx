@@ -1,10 +1,11 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { App as AntApp } from "antd";
+import { App as AntApp, ConfigProvider } from "antd";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import type { EventDetailResponse } from "../../src/types/event";
 import { ApiError } from "../../src/services/apiClient";
+import { useApprovalStore } from "../../src/stores/approvalStore";
 import { useAgentStatusStore } from "../../src/stores/agentStatusStore";
 
 const mockGetEvent = vi.fn();
@@ -29,7 +30,17 @@ const mockRejectAction = vi.fn();
 const mockGenerateReport = vi.fn();
 const mockGetReport = vi.fn();
 
+// 审批结束后会异步刷新队列。页面测试与真实 API 隔离，避免跨用例遗留请求。
+vi.mock("../../src/services/approvalApi", () => ({
+  APPROVAL_PAGE_SIZE: 20,
+  listPendingApprovals: async () => ({ items: [], total: 0, page: 1, page_size: 20 }),
+}));
+
 vi.mock("../../src/services/eventApi", () => ({
+  getInvestigationCapability: async (eventId: string) => ({
+    data: { event_id: eventId, connector_id: "mock-xdr", configured: true, online: false,
+      simulated: true, response_operations: [] },
+  }),
   getEvent: (...args: unknown[]) => mockGetEvent(...args),
   getTimeline: (...args: unknown[]) => mockGetTimeline(...args),
   getGraph: (...args: unknown[]) => mockGetGraph(...args),
@@ -294,15 +305,27 @@ let EventDetailPage: typeof import("../../src/pages/EventDetailPage").default;
 
 function renderPage(initialPath = "/events/evt-70#source") {
   return render(
-    <AntApp>
-      <MemoryRouter initialEntries={[initialPath]}>
-        <LocationProbe />
-        <Routes>
-          <Route path="/events/:eventId" element={<EventDetailPage />} />
-        </Routes>
-      </MemoryRouter>
-    </AntApp>,
+    <ConfigProvider theme={{ token: { motion: false } }} wave={{ disabled: true }}>
+      <AntApp>
+        <MemoryRouter initialEntries={[initialPath]}>
+          <LocationProbe />
+          <Routes>
+            <Route path="/events/:eventId" element={<EventDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AntApp>
+    </ConfigProvider>,
   );
+}
+
+// 处置动作默认进入安全处置。直接校验当前标签，避免重复点击掩盖默认页错误。
+async function activeSecurityTab() {
+  const label = await screen.findByText(/^安全处置（\d+）$/);
+  const tab = label.closest<HTMLElement>('[role="tab"]');
+  if (!tab) throw new Error("安全处置缺少标签页语义");
+  expect(tab).toBeVisible();
+  expect(tab).toHaveAttribute("aria-selected", "true");
+  return tab;
 }
 
 describe("EventDetailPage", () => {
@@ -310,12 +333,18 @@ describe("EventDetailPage", () => {
     cleanup();
     vi.unstubAllEnvs();
     useAgentStatusStore.getState().stopWatching();
+    useApprovalStore.getState().stopPolling();
     socketHandlers.clear();
     socketHandler = undefined;
   });
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    // 上例若提前退出，未消费的单次响应不能变成下一例的初始加载结果。
+    for (const request of [
+      mockGetEvent, mockListActions, mockGetWriteback, mockCloseEvent, mockApproveAction,
+      mockRejectAction, mockGenerateReport, mockListMemoryReviews,
+    ]) request.mockReset();
     socketHandlers.clear();
     socketHandler = undefined;
     mockGetEvent.mockResolvedValue({ data: makeDetail() });
@@ -392,6 +421,9 @@ describe("EventDetailPage", () => {
             source_product: "mock_xdr",
             display_name: "Mock XDR",
             status: "online",
+            configured: true,
+            online: false,
+            simulated: true,
             capabilities: {
               LOG_INGESTION: "SUPPORTED",
               QUERY: "SUPPORTED",
@@ -426,24 +458,28 @@ describe("EventDetailPage", () => {
       new ApiError({ error_code: "not_found", error_message: "report not found" }),
     );
     mockResolveWriteback.mockResolvedValue({ data: {} });
-    mockApproveAction.mockResolvedValue({
+    mockApproveAction.mockImplementation(async (_: string, { decision_id }: { decision_id: string }) => ({
+      status: 200,
       data: {
+        decision_id,
         action_id: "act-70",
         status: "approved",
         message: "approved",
         resume_status: "ok",
         degraded: false,
       },
-    });
-    mockRejectAction.mockResolvedValue({
+    }));
+    mockRejectAction.mockImplementation(async (_: string, { decision_id }: { decision_id: string }) => ({
+      status: 200,
       data: {
+        decision_id,
         action_id: "act-70",
         status: "rejected",
         message: "rejected",
         resume_status: null,
         degraded: false,
       },
-    });
+    }));
     mockListMemoryReviews.mockResolvedValue({ data: { total: 0, items: [] } });
     mockGetDecisionTrace.mockResolvedValue({
       data: {
@@ -497,6 +533,8 @@ describe("EventDetailPage", () => {
     expect(screen.getByTestId("risk-radar")).toBeInTheDocument();
     expect(screen.getByText(/资产影响/)).toBeInTheDocument();
     expect(screen.getByText("Mock XDR（online）")).toBeInTheDocument();
+    expect(screen.getByText("模拟通道 · 不执行真实操作")).toBeInTheDocument();
+    expect(screen.queryByText("已在线")).not.toBeInTheDocument();
     expect(mockSocketSubscribe).toHaveBeenCalledWith("evt-70");
   });
 
@@ -610,7 +648,11 @@ describe("EventDetailPage", () => {
     });
   });
 
-  it("distinguishes deferred actions and labels simulated terminal receipts", async () => {
+  it.each([
+    { simulated: true, failed: false, confirmed: false },
+    { simulated: false, failed: false, confirmed: true },
+    { simulated: false, failed: true, confirmed: false },
+  ])("distinguishes deferred actions, simulated and verified terminal receipts %j", async ({ simulated, failed, confirmed }) => {
     const user = userEvent.setup();
     const detail = makeDetail();
     detail.event.event_context_snapshot = {
@@ -626,7 +668,7 @@ describe("EventDetailPage", () => {
           confirmation_evidence: "readback_verified",
           submitted_at: "2026-07-27T08:10:00Z",
           confirmed_at: "2026-07-27T08:11:00Z",
-          simulated: true,
+          simulated,
         },
       ],
       writeback_summary: {
@@ -667,6 +709,9 @@ describe("EventDetailPage", () => {
             parameters: {},
             status: "approved",
             execution_owner: "xdr_managed",
+            writeback_required: true,
+            writeback_applicable: true,
+            writeback_status: "confirmed",
             updated_at: null,
           },
         ],
@@ -711,19 +756,30 @@ describe("EventDetailPage", () => {
         provider_code: "OK",
         message_code: null,
         target_results: [],
-        simulated: true,
+        simulated,
       },
     });
 
+    if (failed) mockGetWriteback.mockRejectedValueOnce(new Error("offline"));
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     expect(await screen.findByText("待效果验证后激活")).toBeInTheDocument();
+    expect(screen.getByTestId("action-writeback-action-70")).toHaveTextContent(
+      confirmed ? "终态写回已确认" : failed ? "读回失败" : "模拟回执",
+    );
     await user.click(screen.getByRole("tab", { name: /外部写回/ }));
-    expect(await screen.findByTestId("simulated-receipt-warning")).toBeInTheDocument();
+    if (simulated) expect(await screen.findByTestId("simulated-receipt-warning")).toBeInTheDocument();
     expect(screen.getByText(/终态 EVENT_STATUS_UPDATE/)).toBeInTheDocument();
-    expect(screen.getByTestId("writeback-row-wb-70")).toHaveStyle({
-      background: "rgba(82, 196, 26, 0.10)",
-    });
+    const row = await screen.findByTestId("writeback-row-wb-70");
+    const green = { background: "rgba(82, 196, 26, 0.10)" };
+    if (confirmed) {
+      expect(row).toHaveStyle(green);
+      expect(row).toHaveTextContent("外部写回已核验");
+    } else {
+      expect(row).not.toHaveStyle(green);
+      expect(row).not.toHaveTextContent("终态写回已确认");
+      expect(row).toHaveTextContent(failed ? "读回失败" : "模拟回执");
+    }
   });
 
   it("shows simulated warning when only GET writeback carries simulated", async () => {
@@ -874,7 +930,7 @@ describe("EventDetailPage", () => {
     });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     expect(await screen.findByTestId("action-writeback-act-entity-331")).toHaveTextContent(
       "不承担终态写回",
     );
@@ -1117,8 +1173,24 @@ describe("EventDetailPage", () => {
     expect(await within(writebackPanel).findByText("实体侧效应已提交")).toBeInTheDocument();
   });
 
-  it("shows POST_VERIFY label after deferred action enters execution", async () => {
+  it("switches to system actions and back to the pending security action", async () => {
     const user = userEvent.setup();
+    mockListActions.mockResolvedValue(waitingApprovalActionsFixture());
+    mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
+    renderPage("/events/evt-70#actions");
+    const security = await activeSecurityTab();
+    expect(await screen.findByTestId("approve-action-act-70")).toBeVisible();
+    const system = screen.getByRole("tab", { name: /系统动作/ });
+    await user.click(system);
+    expect(system).toHaveAttribute("aria-selected", "true");
+    expect(security).toHaveAttribute("aria-selected", "false");
+    await user.click(security);
+    await activeSecurityTab();
+    expect(system).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByTestId("approve-action-act-70")).toBeVisible();
+  });
+
+  it("shows POST_VERIFY label after deferred action enters execution", async () => {
     mockListActions.mockResolvedValue({
       data: {
         total: 1,
@@ -1144,7 +1216,7 @@ describe("EventDetailPage", () => {
     });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     expect(await screen.findByText("POST_VERIFY")).toBeInTheDocument();
     expect(screen.queryByText("待效果验证后激活")).not.toBeInTheDocument();
   });
@@ -1488,6 +1560,8 @@ describe("EventDetailPage", () => {
             tool_name: "block_ip",
             execution_phase: "immediate",
             status: "waiting_approval",
+            approval_id: "round-1",
+            plan_revision: 1,
             target: "198.51.100.7",
             target_type: "ip",
             execution_owner: "xdr_managed",
@@ -1499,6 +1573,62 @@ describe("EventDetailPage", () => {
     };
   }
 
+  async function openApproval() {
+    vi.stubEnv("VITE_AUTH_ROLES", "analyst,approver");
+    const user = userEvent.setup();
+    mockListActions.mockResolvedValue(waitingApprovalActionsFixture());
+    mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
+    renderPage("/events/evt-70#actions");
+    await activeSecurityTab();
+    await user.click(await screen.findByTestId("approve-action-act-70"));
+    const dialog = await screen.findByRole("dialog", { name: "批准动作" });
+    return () => user.click(within(dialog).getByRole("button", { name: /批\s*准/ }));
+  }
+
+  it("requires fresh confirmation if the reviewed target changes with the modal open", async () => {
+    const confirm = await openApproval();
+    const next = waitingApprovalActionsFixture();
+    next.data.items[0].target = "198.51.100.8";
+    mockListActions.mockResolvedValue(next);
+    await act(async () => emitSocketEvent({
+      type: "approval_updated", event_id: "evt-70", payload: { action_id: "act-70" },
+    }));
+    await screen.findAllByText("198.51.100.8");
+    await confirm();
+    expect(await screen.findByText("审批对象或轮次已变化，请重新确认。")).toBeInTheDocument();
+    expect(mockApproveAction).not.toHaveBeenCalled();
+  });
+
+  it("restores the same action for a new round without reloading the page", async () => {
+    const confirm = await openApproval();
+    const next = waitingApprovalActionsFixture();
+    next.data.items[0].approval_id = "round-2";
+    next.data.items[0].target = "198.51.100.9";
+    mockListActions.mockResolvedValue(next);
+    await confirm();
+    await screen.findAllByText("198.51.100.9");
+    expect(await screen.findByTestId("approve-action-act-70")).toBeEnabled();
+    expect(screen.queryByTestId("approval-decided-act-70")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(/动作 act-70 已批准/)).not.toBeInTheDocument());
+  });
+
+  it("reports a mismatched vote as unknown and rereads both actions and event", async () => {
+    const confirm = await openApproval();
+    mockApproveAction.mockResolvedValueOnce({
+      status: 200,
+      data: { action_id: "act-70", decision_id: "different", status: "approved", message: "approved" },
+    });
+    const actionCalls = mockListActions.mock.calls.length;
+    const eventCalls = mockGetEvent.mock.calls.length;
+    await confirm();
+    expect(await screen.findByText(/审批结果尚未确认/)).toBeInTheDocument();
+    expect(screen.queryByText(/动作 act-70 已批准/)).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(mockListActions.mock.calls.length).toBeGreaterThan(actionCalls);
+      expect(mockGetEvent.mock.calls.length).toBeGreaterThan(eventCalls);
+    });
+  });
+
   it("approves a waiting_approval action inline, shows resume feedback and refreshes tables", async () => {
     vi.stubEnv("VITE_AUTH_ROLES", "analyst,approver");
     const user = userEvent.setup();
@@ -1508,7 +1638,7 @@ describe("EventDetailPage", () => {
     });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     const listCallsBefore = mockListActions.mock.calls.length;
     const eventCallsBefore = mockGetEvent.mock.calls.length;
@@ -1520,7 +1650,7 @@ describe("EventDetailPage", () => {
     await waitFor(() => {
       expect(mockApproveAction).toHaveBeenCalledWith(
         "act-70",
-        expect.objectContaining({ decision_id: expect.any(String) }),
+        expect.objectContaining({ approval_id: "round-1", decision_id: expect.any(String) }),
       );
     });
     // resume_status=ok feedback surfaced (ISSUE-207).
@@ -1541,18 +1671,20 @@ describe("EventDetailPage", () => {
     const user = userEvent.setup();
     mockListActions.mockResolvedValue(waitingApprovalActionsFixture());
     mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
-    mockApproveAction.mockResolvedValueOnce({
+    mockApproveAction.mockImplementationOnce(async (_: string, { decision_id }: { decision_id: string }) => ({
+      status: 200,
       data: {
+        decision_id,
         action_id: "act-70",
         status: "approved",
         message: "approved",
         resume_status: "failed",
         degraded: true,
       },
-    });
+    }));
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     await user.click(screen.getByTestId("approve-action-act-70"));
     const dialog = await screen.findByRole("dialog", { name: "批准动作" });
@@ -1570,18 +1702,20 @@ describe("EventDetailPage", () => {
     const user = userEvent.setup();
     mockListActions.mockResolvedValue(waitingApprovalActionsFixture());
     mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
-    mockApproveAction.mockResolvedValueOnce({
+    mockApproveAction.mockImplementationOnce(async (_: string, { decision_id }: { decision_id: string }) => ({
+      status: 200,
       data: {
+        decision_id,
         action_id: "act-70",
         status: "approved",
         message: "graph resume timeout",
         resume_status: "failed",
         degraded: false,
       },
-    });
+    }));
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     await user.click(screen.getByTestId("approve-action-act-70"));
     const dialog = await screen.findByRole("dialog", { name: "批准动作" });
@@ -1601,7 +1735,7 @@ describe("EventDetailPage", () => {
     mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("reject-action-act-70");
     await user.click(screen.getByTestId("reject-action-act-70"));
     const dialog = await screen.findByRole("dialog", { name: "拒绝动作" });
@@ -1611,7 +1745,7 @@ describe("EventDetailPage", () => {
     await waitFor(() => {
       expect(mockRejectAction).toHaveBeenCalledWith(
         "act-70",
-        expect.objectContaining({ comment: "不符合处置策略" }),
+        expect.objectContaining({ approval_id: "round-1", decision_id: expect.any(String), comment: "不符合处置策略" }),
       );
     });
     expect(await screen.findByText("动作 act-70 已拒绝")).toBeInTheDocument();
@@ -1621,12 +1755,11 @@ describe("EventDetailPage", () => {
     // Single-token dev/compose mode: known token + explicit analyst override.
     vi.stubEnv("VITE_AUTH_ROLES", "analyst");
     vi.stubEnv("VITE_DEV_AUTH_TOKEN", "e2e-token");
-    const user = userEvent.setup();
     mockListActions.mockResolvedValue(waitingApprovalActionsFixture());
     mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     expect(screen.getByTestId("approve-action-act-70")).toBeDisabled();
     expect(screen.getByTestId("reject-action-act-70")).toBeDisabled();
@@ -1646,7 +1779,7 @@ describe("EventDetailPage", () => {
     );
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     await user.click(screen.getByTestId("approve-action-act-70"));
     const dialog = await screen.findByRole("dialog", { name: "批准动作" });
@@ -1661,12 +1794,11 @@ describe("EventDetailPage", () => {
     // No VITE_AUTH_ROLES / VITE_DEV_AUTH_TOKEN stubbed → hasKnownAuthRoles() is
     // false; the real principal comes from the backend (trusted-proxy X-Auth-Roles),
     // so the UI must not hard-disable the button (ISSUE-207 review blocker fix).
-    const user = userEvent.setup();
     mockListActions.mockResolvedValue(waitingApprovalActionsFixture());
     mockGetEvent.mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     const approveButton = await screen.findByTestId("approve-action-act-70");
     expect(approveButton).not.toBeDisabled();
     expect(screen.queryByTestId("approval-role-hint")).not.toBeInTheDocument();
@@ -1685,7 +1817,7 @@ describe("EventDetailPage", () => {
       .mockResolvedValue({ data: makeDetail({ status: "waiting_approval" }) });
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     await user.click(screen.getByTestId("approve-action-act-70"));
     const dialog = await screen.findByRole("dialog", { name: "批准动作" });
@@ -1716,7 +1848,7 @@ describe("EventDetailPage", () => {
     );
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     const listCallsBefore = mockListActions.mock.calls.length;
     await screen.findByTestId("approve-action-act-70");
     await user.click(screen.getByTestId("approve-action-act-70"));
@@ -1724,7 +1856,7 @@ describe("EventDetailPage", () => {
     await user.click(within(dialog).getByRole("button", { name: /批\s*准/ }));
 
     expect(
-      await screen.findByText("该审批已由其他审批者处理，已刷新最新状态。"),
+      await screen.findByText("审批状态或轮次已变化，已刷新最新状态。"),
     ).toBeInTheDocument();
     // Dialog closed and actions/event re-fetched instead of offering stale retries.
     await waitFor(() =>
@@ -1752,7 +1884,7 @@ describe("EventDetailPage", () => {
     );
 
     renderPage("/events/evt-70#actions");
-    await user.click(await screen.findByRole("tab", { name: /安全处置/ }));
+    await activeSecurityTab();
     await screen.findByTestId("approve-action-act-70");
     await user.click(screen.getByTestId("approve-action-act-70"));
     const dialog = await screen.findByRole("dialog", { name: "批准动作" });
@@ -1761,7 +1893,7 @@ describe("EventDetailPage", () => {
     // 409 is reported, and the failed re-sync is not disguised as a success.
     expect(
       await screen.findByText(
-        "该审批已由其他审批者处理，但页面刷新未完成，请手动刷新查看最新状态。",
+        "审批状态或轮次已变化，但页面刷新未完成，请手动刷新查看最新状态。",
       ),
     ).toBeInTheDocument();
     // Even with the refresh failed, the row must not offer a second approve

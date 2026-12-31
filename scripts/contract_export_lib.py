@@ -20,9 +20,7 @@ if str(_BACKEND) not in sys.path:
 from app.contracts.export_env import apply_contract_export_env  # noqa: E402
 
 COMMITTED_CONTRACTS_ROOT = _REPO_ROOT / "contracts"
-CANONICAL_SOCKETIO_SCHEMA = (
-    _BACKEND / "app" / "contracts" / "socketio" / "events.schema.json"
-)
+CANONICAL_SOCKETIO_SCHEMA = _BACKEND / "app" / "contracts" / "socketio" / "events.schema.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,10 +32,22 @@ class ContractDiff:
     detail: str = ""
 
 
+def _canonical_json(path: Path) -> str:
+    # Python 中 True == 1。契约必须保留 JSON 类型，并拒绝解析器会覆盖的重复字段。
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{path.name} 含重复字段 {key}")
+            result[key] = value
+        return result
+
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    return json.dumps(data, sort_keys=True, allow_nan=False)
+
+
 def _json_equal(path_a: Path, path_b: Path) -> bool:
-    data_a = json.loads(path_a.read_text(encoding="utf-8"))
-    data_b = json.loads(path_b.read_text(encoding="utf-8"))
-    return data_a == data_b
+    return _canonical_json(path_a) == _canonical_json(path_b)
 
 
 def _iter_contract_files(root: Path) -> set[str]:
@@ -86,7 +96,12 @@ def compare_contract_trees(expected_root: Path, actual_root: Path) -> list[Contr
         left = expected_root / relpath
         right = actual_root / relpath
         if left.suffix == ".json" and right.suffix == ".json":
-            if not _json_equal(left, right):
+            try:
+                equal = _json_equal(left, right)
+            except ValueError as exc:
+                diffs.append(ContractDiff("invalid_json", relpath, str(exc)))
+                continue
+            if not equal:
                 diffs.append(ContractDiff("content_mismatch", relpath, "JSON content differs"))
             continue
         if not filecmp.cmp(left, right, shallow=False):
@@ -192,11 +207,45 @@ def export_socketio_schema(out_path: Path) -> Path:
     return out_path
 
 
+def export_adapter_contract(out_path: Path) -> None:
+    """将入站、读回、身份与签名审计纳入同一份发行漂移检查。"""
+    from pydantic import TypeAdapter
+
+    from app.adapters import sdk
+    from app.audit_export.producer import Event
+
+    messages = {
+        model.__name__: TypeAdapter(model).json_schema(mode="validation")
+        for model in (
+            sdk.AdapterScope,
+            sdk.AdapterHealth,
+            sdk.SourcePage,
+            sdk.SourceEvidencePage,
+            sdk.PlatformIdentity,
+            sdk.SessionBindingV2,
+            sdk.DispositionAdapterCapabilities,
+            sdk.DispositionCommand,
+            sdk.DispositionReceipt,
+            sdk.EntityEffectCompletion,
+        )
+    }
+    messages["AuditEvent"] = TypeAdapter(Event).json_schema(mode="validation")
+    contract = {
+        "sdk_version": sdk.SDK_VERSION,
+        "entry_point": sdk.ENTRY_POINT,
+        "observation_type": sdk.ADAPTER_OBSERVATION,
+        "messages": messages,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(contract, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def export_all_contracts(out_root: Path) -> None:
     """Export OpenAPI, core schemas, tool schemas, and Socket.IO schema into ``out_root``."""
     apply_contract_export_env()
     export_openapi(out_root / "openapi" / "openapi.json")
     export_core_schemas(out_root / "schemas")
+    export_adapter_contract(out_root / "adapters" / "v1.json")
     export_tool_schemas(out_root / "schemas" / "tools")
     export_socketio_schema(out_root / "socketio" / "events.schema.json")
 

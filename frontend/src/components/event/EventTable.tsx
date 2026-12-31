@@ -13,7 +13,7 @@ import { useMemo } from "react";
 import { Table, Button, Tag, Tooltip, Typography, Space } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { ExperimentOutlined } from "@ant-design/icons";
-import type { EventListItem, CeleryInvestigationTrack } from "../../types/event";
+import type { EventListItem, InvestigationTrack } from "../../types/event";
 import StatusBadge from "./StatusBadge";
 import SeverityTag from "./SeverityTag";
 import VerdictTag from "./VerdictTag";
@@ -28,7 +28,8 @@ import {
   labelVerdictReasonCode,
   resolveVerdictDemotionCodes,
 } from "../../utils/verdictObservability";
-import { labelTaskState } from "../../utils/investigationTaskTracking";
+import InvestigationTaskBadge from "./InvestigationTaskBadge";
+import { isTerminalTaskState } from "../../utils/investigationTaskTracking";
 
 export interface EventTableProps {
   items: EventListItem[];
@@ -40,8 +41,8 @@ export interface EventTableProps {
   onTriggerInvestigation: (eventId: string) => void;
   /** Optional set of event_ids currently triggering (for button loading). */
   triggeringIds?: Set<string>;
-  /** Celery task tracks keyed by event_id (ISSUE-306). */
-  celeryTracksByEventId?: ReadonlyMap<string, CeleryInvestigationTrack>;
+  /** 后台与 Celery 的调查进度按事件定位。 */
+  tracksByEventId?: ReadonlyMap<string, InvestigationTrack>;
   /** Navigate to event detail. */
   onRowClick?: (eventId: string) => void;
 }
@@ -55,7 +56,7 @@ export default function EventTable({
   onPageChange,
   onTriggerInvestigation,
   triggeringIds,
-  celeryTracksByEventId,
+  tracksByEventId,
   onRowClick,
 }: EventTableProps) {
   const columns: ColumnsType<EventListItem> = useMemo(
@@ -118,7 +119,7 @@ export default function EventTable({
         width: 150,
         render: (status: EventListItem["status"], record) => {
           const unsynced = isListExternalUnsynced(record);
-          const celeryTrack = celeryTracksByEventId?.get(record.event_id);
+          const track = tracksByEventId?.get(record.event_id);
           return (
             <Space direction="vertical" size={2}>
               <StatusBadge
@@ -129,30 +130,7 @@ export default function EventTable({
                     : undefined
                 }
               />
-              {celeryTrack ? (
-                <Tooltip
-                  title={`task_id: ${celeryTrack.task_id}${
-                    celeryTrack.intent_id ? ` · intent_id: ${celeryTrack.intent_id}` : ""
-                  }`}
-                >
-                  <Tag
-                    color={
-                      celeryTrack.state === "SUCCESS"
-                        ? "success"
-                        : celeryTrack.state === "FAILURE"
-                          ? "error"
-                          : celeryTrack.state === "UNKNOWN"
-                            ? "warning"
-                            : "processing"
-                    }
-                    style={{ marginInlineEnd: 0 }}
-                    data-testid={`celery-task-${record.event_id}`}
-                  >
-                    Celery {labelTaskState(celeryTrack.state)}
-                    {celeryTrack.poll_interrupted ? "（轮询重试中）" : ""}
-                  </Tag>
-                </Tooltip>
-              ) : null}
+              <InvestigationTaskBadge track={track} />
             </Space>
           );
         },
@@ -258,8 +236,10 @@ export default function EventTable({
         render: (_, record) => {
           const isTriggering = triggeringIds?.has(record.event_id) ?? false;
           const nonTriggerable = NON_TRIGGERABLE_STATUSES.includes(record.status);
-          const disabled = nonTriggerable || isTriggering;
-          const tip = nonTriggerable
+          const track = tracksByEventId?.get(record.event_id);
+          const busy = track && !isTerminalTaskState(track.state);
+          const disabled = nonTriggerable || isTriggering || !!busy;
+          const tip = nonTriggerable || busy
             ? "事件已在研判流程中或已结束"
             : isTriggering
               ? "正在触发..."
@@ -289,7 +269,7 @@ export default function EventTable({
         },
       },
     ],
-    [onRowClick, onTriggerInvestigation, triggeringIds, celeryTracksByEventId],
+    [onRowClick, onTriggerInvestigation, triggeringIds, tracksByEventId],
   );
 
   return (

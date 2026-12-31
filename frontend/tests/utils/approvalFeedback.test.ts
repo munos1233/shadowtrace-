@@ -2,12 +2,31 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { message } from "antd";
-import { showResumeFeedback, isApprovalTransportTimeout } from "../../src/utils/approvalFeedback";
+import { showResumeFeedback, isApprovalOutcomeUnknown, isApprovalTransportTimeout } from "../../src/utils/approvalFeedback";
 import { ApiError } from "../../src/services/apiClient";
 
 describe("showResumeFeedback", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("never claims success for missing or unrelated receipts", () => {
+    const warning = vi.spyOn(message, "warning").mockImplementation(() => undefined as never);
+    const success = vi.spyOn(message, "success").mockImplementation(() => undefined as never);
+    showResumeFeedback("act-1", "reject", undefined);
+    showResumeFeedback("act-1", "reject", {
+      action_id: "act-1", status: "approved", message: "approved",
+    });
+    expect(warning).toHaveBeenCalledTimes(2);
+    expect(success).not.toHaveBeenCalled();
+  });
+
+  it("treats late backend and gateway failures as unconfirmed votes", () => {
+    const payload = { error_code: "unknown_error", error_message: "unavailable" };
+    for (const status of [408, 500, 502, 504]) {
+      expect(isApprovalOutcomeUnknown(new ApiError(payload, status))).toBe(true);
+    }
+    expect(isApprovalOutcomeUnknown(new ApiError(payload, 403))).toBe(false);
   });
 
   it("shows ok resume with degraded suffix", () => {

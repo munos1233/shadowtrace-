@@ -53,6 +53,18 @@ async def list_pending_approvals(
     query = select(
         action.action_id, action.event_id, action.plan_revision, action.updated_at
     ).where(action.status == waiting)
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if principal.tenant_id:
+        query = query.join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id).where(
+            orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext
+            == (principal.tenant_id or "")
+        )
+    elif settings.is_production() or settings.source_mode.strip().lower() == "adapter":
+        from sqlalchemy import false
+
+        query = query.where(false())
     if event_id is not None:
         query = query.where(action.event_id == event_id)
     pending = query.cte("pending")
@@ -252,14 +264,13 @@ async def create_action_draft(
     engine: ApprovalEngineDep,
 ) -> s.ActionDraftResponse:
     """P0-02：受权分析员从事件创建操作草案，冻结目标与摘要后送入既有审批/outbox。"""
-    from app.db.session import get_session_factory
     from app.services.action_draft_service import (
         ActionDraftService,
         DraftRejectedError,
         DraftValidationError,
     )
 
-    service = ActionDraftService(get_session_factory(), engine)
+    service = ActionDraftService(_get_session_factory(), engine)
     try:
         result = await service.create_draft(
             event_id=event_id,

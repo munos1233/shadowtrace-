@@ -8,7 +8,6 @@ from app.core.guardrails import allowlisted_message_code
 from app.models.action import Action
 from app.models.disposition import (
     ENTITY_ACTION_EFFECT_SPECS,
-    allowed_entity_target_types,
     DispositionCommand,
     RecordCompensationParams,
     RecordExecutionResultParams,
@@ -16,6 +15,7 @@ from app.models.disposition import (
     SourceObjectLocator,
     SubmitEntityActionParams,
     TargetDispositionResult,
+    allowed_entity_target_types,
 )
 from app.models.enums import (
     DispositionIntentKind,

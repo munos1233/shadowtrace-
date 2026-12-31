@@ -6,6 +6,8 @@ import os
 import random
 from typing import Any
 
+pytest_plugins = ["tests.unit.core_db_fixtures"]
+
 
 def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
     del config

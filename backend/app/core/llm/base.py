@@ -277,8 +277,8 @@ class SQLAlchemyLLMCallAuditRecorder:
 @runtime_checkable
 class ConvergenceGuardHook(Protocol):
     def record_step(
-        self, event_id: str, step_type: str, *, signature: str | None = None, **kwargs: Any
-    ) -> None: ...
+        self, event_id: str, step_type: str, *, signature: str | None = None
+    ) -> Awaitable[None] | None: ...
 
     def should_stop(self, event_id: str) -> Any: ...
 
@@ -301,6 +301,8 @@ class BudgetMeterHook(Protocol):
         model_name: str,
         prompt_tokens: int,
         completion_tokens: int,
+        *,
+        attempt_id: str | None = None,
     ) -> Any: ...
 
 
@@ -864,11 +866,9 @@ class BaseLLMClient(ABC):
         if guard is None:
             return
         signature = f"{agent_name}:{prompt_key}:{model_name}"
-        record_step = guard.record_step
-        if _is_async_callable(record_step):
-            await guard.record_step(event_id, "llm_call", signature=signature)  # type: ignore[misc,func-returns-value]
-        else:
-            guard.record_step(event_id, "llm_call", signature=signature)
+        result = guard.record_step(event_id, "llm_call", signature=signature)
+        if result is not None:
+            await result
 
         should_stop = guard.should_stop
         if _is_async_callable(should_stop):
@@ -902,10 +902,15 @@ class BaseLLMClient(ABC):
         if reserve is None:
             return
         prompt_tokens = sum(max(1, len(item.content) // 2) for item in messages)
-        purpose = "manual" if agent_name in {
-            "probe_evidence_review",
-            "incident_model_review",
-        } else "auto"
+        purpose = (
+            "manual"
+            if agent_name
+            in {
+                "probe_evidence_review",
+                "incident_model_review",
+            }
+            else "auto"
+        )
         await reserve(
             event_id,
             agent_name,

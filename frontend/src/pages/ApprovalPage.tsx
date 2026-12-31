@@ -1,5 +1,6 @@
 /** ApprovalCenterPage — approval queue with cards and real-time updates (ISSUE-073). */
 
+import { useApprovalFeedback } from "../hooks/useApprovalFeedback";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Typography, Space, Empty, Spin, Alert, Button, Pagination, message } from "antd";
@@ -13,7 +14,8 @@ import ApprovalCard from "../components/approval/ApprovalCard";
 import ApprovalActionModal from "../components/approval/ApprovalActionModal";
 import { ApiError } from "../services/apiClient";
 import { isApprovalUiDisabled } from "../config/auth";
-import { showResumeFeedback, isApprovalTransportTimeout } from "../utils/approvalFeedback";
+import { showResumeFeedback, isApprovalOutcomeUnknown } from "../utils/approvalFeedback";
+import { approvalPreview, STALE_APPROVAL, UNKNOWN_APPROVAL } from "../utils/approvalDecision";
 import { APPROVAL_PAGE_SIZE, type PendingApproval } from "../services/approvalApi";
 
 const { Title, Text } = Typography;
@@ -21,7 +23,7 @@ const { Title, Text } = Typography;
 interface ModalState {
   open: boolean;
   actionId: string | null;
-  approvalId?: string | null;
+  preview?: string;
   mode: "approve" | "reject";
 }
 
@@ -50,6 +52,7 @@ export default function ApprovalPage() {
   }, [eventFilter, loadPendingApprovals, setEventScope]);
 
   const queue = eventFilter ? eventQueue : globalQueue;
+  const feedback = useApprovalFeedback(eventFilter, queue.items);
   const groupedByRevision = useMemo(() => {
     const groups = new Map<string, PendingApproval[]>();
     for (const action of queue.items) {
@@ -65,8 +68,9 @@ export default function ApprovalPage() {
 
   const openDecision = (mode: ModalState["mode"]) => (actionId: string) => {
     if (submitting || approvalDisabled) return;
-    const approvalId = queue.items.find((a) => a.action_id === actionId)?.approval_id;
-    setModal({ open: true, actionId, approvalId, mode });
+    const preview = approvalPreview(queue.items.find((a) => a.action_id === actionId));
+    if (!preview) return;
+    setModal({ open: true, actionId, preview, mode });
   };
   const handleApprove = openDecision("approve");
   const handleReject = openDecision("reject");
@@ -74,54 +78,57 @@ export default function ApprovalPage() {
   const refresh = () => loadPendingApprovals({ silent: true, force: true });
   const handleConfirm = async (actionId: string, body: ApprovalDecisionBody) => {
     const mode = modal.mode;
-    if (modal.approvalId) body = { ...body, approval_id: modal.approvalId };
     const action = queue.items.find((a) => a.action_id === actionId);
     if (approvalDisabled || submitting) return;
-    if (!action || action.approval_id !== modal.approvalId) {
+    if (!modal.open || !action?.approval_id || approvalPreview(action) !== modal.preview
+      || isActionTimedOut(action, action.deadline ?? approvalDeadlines[actionId])) {
       handleCancel();
-      message.warning("审批轮次已变化，请重新确认。");
+      message.warning(STALE_APPROVAL);
       await refresh();
       return;
     }
+    body = { ...body, approval_id: action.approval_id };
     if (mode === "reject" && !body.comment?.trim()) {
       message.error("拒绝必须填写原因");
       throw new Error("reject comment required");
     }
+    const notice = feedback.bind(actionId, action.approval_id);
     setSubmitting(true);
     try {
       const result =
         mode === "approve" ? await approve(actionId, body) : await reject(actionId, body);
       handleCancel();
-      showResumeFeedback(actionId, mode, result);
+      showResumeFeedback(actionId, mode, result, notice);
       if (action.revision_total - action.revision_decided > 1) {
         message.info("本事件仍有待审批动作，计划尚未全部决出。");
       }
     } catch (err: unknown) {
       if (err instanceof ApiError && err.error_code === "approval_decision_conflict") {
+        notice.release();
         handleCancel();
         const refreshed = await refresh();
         const messageText =
           refreshed === "ok"
-            ? "该审批已由其他审批者处理，已刷新最新状态。"
-            : "该审批已由其他审批者处理，但刷新失败，请手动刷新查看最新状态。";
+            ? "审批状态或轮次已变化，已刷新最新状态。"
+            : "审批状态或轮次已变化，但刷新失败，请手动刷新查看最新状态。";
         message.warning(messageText);
         return;
       }
       if (err instanceof ApiError && err.error_code === "forbidden") {
         handleCancel();
-        message.error("无审批权限（403）：需要 approver 角色，请联系管理员授权。");
+        notice.error("无审批权限（403）：需要 approver 角色，请联系管理员授权。");
         return;
       }
-      if (isApprovalTransportTimeout(err)) {
+      if (isApprovalOutcomeUnknown(err)) {
         handleCancel();
-        message.warning("批准已提交，后台仍在执行。队列将刷新，请以刷新后的状态为准。");
+        notice.warning(UNKNOWN_APPROVAL);
         await refresh();
         return;
       }
       if (err instanceof ApiError) {
-        message.error(err.message || err.error_code || "审批操作失败");
+        notice.error(err.message || err.error_code || "审批操作失败");
       } else {
-        message.error("审批操作失败");
+        notice.error("审批操作失败");
       }
       throw err; // Retain the comment for retry in ApprovalActionModal.
     } finally {
@@ -135,6 +142,7 @@ export default function ApprovalPage() {
 
   return (
     <div style={{ padding: 24 }}>
+      {feedback.holder}
       <Title level={3}>
         <CheckCircleOutlined style={{ marginRight: 8 }} />
         审批中心

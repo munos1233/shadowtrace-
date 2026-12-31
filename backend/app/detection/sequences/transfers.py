@@ -1,24 +1,38 @@
 """同一签发主体内的传输待核。输入已按观察标识去重、按事件时间排序。"""
 
+from __future__ import annotations
+
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import timedelta
 from itertools import accumulate
 from operator import attrgetter
+from typing import Any
 
+from app.detection.sequences.evidence import Point
 from app.detection.sequences.releases import (
     BULK_MINIMUM,
     CUMULATIVE_TRANSFER,
     ORDINARY_TRANSFER,
     READ_SECONDS,
     UNKNOWN_TRANSFER,
+    SequenceRelease,
 )
-from app.detection.sequences.volume import UploadIndex, decorate, evidence_ref, expand, task
+from app.detection.sequences.volume import (
+    Run,
+    UploadIndex,
+    UploadKind,
+    decorate,
+    evidence_ref,
+    expand,
+    task,
+)
 
 _clock = attrgetter("observed_at")
 
 
-def _window(reads, session_only):
+def _window(reads: list[Point], session_only: bool) -> dict[str, Any]:
     aliases = {r.normalized_attributes.get("resource_alias") for r in reads} - {None}
     quantities = [r.normalized_attributes["quantity"] for r in reads]
     return {
@@ -34,19 +48,23 @@ def _window(reads, session_only):
     }
 
 
-def _eligible(release, strength, kind):
+def _eligible(release: SequenceRelease, strength: int, kind: UploadKind) -> bool:
     trust, new, _, large = kind
     # 同样的读取总量，无论由一条还是多条记录证明，均用同一目的地门槛。
     if release in (ORDINARY_TRANSFER, UNKNOWN_TRANSFER):
         return large
-    return large or trust == "untrusted" or (strength and (new or trust == "new"))
+    return large or trust == "untrusted" or (bool(strength) and (new or trust == "new"))
 
 
-def transfers(rows, release, window):
+def transfers(
+    rows: list[Point], release: SequenceRelease, window: float
+) -> Iterator[tuple[list[Point], list[Point]]]:
     aggregate = release == CUMULATIVE_TRANSFER
     span = timedelta(seconds=min(window, release.max_window_seconds))
-    logins = defaultdict(lambda: defaultdict(list))
-    groups = defaultdict(list)
+    logins: defaultdict[str | None, defaultdict[int, list[Point]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    groups: defaultdict[tuple[str | None, str | None, bool], list[Point]] = defaultdict(list)
     for row in rows:
         attrs = row.normalized_attributes
         if row.category == "identity":
@@ -63,19 +81,22 @@ def transfers(rows, release, window):
     if not groups or not logins:
         return
     uploads = UploadIndex(rows)
-    best = {}
+    best: dict[
+        tuple[str, UploadKind, str | None, bool],
+        tuple[tuple[int, bool, int], Point, Point, Point, Run[Point] | None],
+    ] = {}
     for (read_task, _resource, session_only), reads in groups.items():
         # 不同资源仅可佐证会话内出现了多种读取。这个分支不计算跨资源总量。
         if session_only:
             if len({r.normalized_attributes.get("resource_alias") for r in reads}) < 2:
                 continue
-            prefix = None
+            prefix: list[int] = []
         else:
             prefix = list(
                 accumulate((r.normalized_attributes["quantity"] for r in reads), initial=0)
             )
         alternate = -1
-        consumed = {}
+        consumed: dict[tuple[UploadKind, int, str | None], int] = {}
         for hi, read in enumerate(reads, 1):
             if session_only:
                 if hi > 1 and (
@@ -119,7 +140,9 @@ def transfers(rows, release, window):
                         latest = lo
                     login = None
                     for login_task in (scope, None) if scope else ("*",):
-                        starts = logins.get(login_task, {}).get(strength, ())
+                        group = logins.get(login_task)
+                        if not group or not (starts := group.get(strength)):
+                            continue
                         i = bisect_left(starts, reads[latest].observed_at, key=_clock)
                         if i and (not login or starts[i - 1].observed_at > login.observed_at):
                             login = starts[i - 1]

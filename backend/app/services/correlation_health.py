@@ -1,21 +1,27 @@
 """只在授权运维请求时统计队列。无输入、定时等待和处理故障分别显示。"""
 
+from datetime import datetime
+from typing import Any
+
 from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
 
 
-async def snapshot(db, tenant, *, connected=None):
+async def snapshot(
+    db: AsyncSession, tenant: str | None, *, connected: bool | None = None
+) -> dict[str, Any]:
     if not tenant:
         return {"status": "unscoped"}
     if not db.in_transaction():
         await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-    now = await db.scalar(select(func.now()))
+    now = (await db.execute(select(func.now()))).scalar_one()
 
-    def age(stamp):
+    def age(stamp: datetime | None) -> int | None:
         return max(0, int((now - stamp).total_seconds() * 1000)) if stamp else None
 
-    async def latest(table, column):
+    async def latest(table: Any, column: Any) -> datetime | None:
         return await db.scalar(select(func.max(column)).where(table.source_tenant_id == tenant))
 
     entry, fail, retry = m.CorrelationEntry, m.BehaviorObservationProjectionFailure, m.ShadowRetry
@@ -108,8 +114,11 @@ async def snapshot(db, tenant, *, connected=None):
         "queue": queue,
         "projection": projection,
         "last_batch": stats,
-        "input_queue_status": "backlog" if queue["ready"] or queue["backoff"] else
-                              "scheduled" if queue["scheduled"] else "caught_up",
+        "input_queue_status": "backlog"
+        if queue["ready"] or queue["backoff"]
+        else "scheduled"
+        if queue["scheduled"]
+        else "caught_up",
         "shadow_retry": retry_count,
         "shadow_oldest_ms": age(first),
         "shadow_governance": shadow,

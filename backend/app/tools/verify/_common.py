@@ -1,4 +1,4 @@
-"""Read-only execution path for Mock observation verification tools."""
+"""只读验证入口。只有显式开启模拟的开发环境才允许读取模拟观察结果。"""
 
 from __future__ import annotations
 
@@ -491,12 +491,35 @@ async def execute_verification_tool(
     tool_name: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    from app.adapters.factory import observe_disposition_verification
+    from app.adapters.factory import disposition_provider_name, observe_disposition_verification
+    from app.core.config import get_settings, is_mock_disposition_mode, is_mock_tool_mode
 
     observed = await observe_disposition_verification(tool_name, params)
     if observed is not None:
         return observed
-    return await get_mock_verification_runtime().execute(tool_name, params)
+    settings = get_settings()
+    if (
+        not settings.is_production()
+        and settings.simulation_enabled
+        and is_mock_disposition_mode(settings.disposition_mode)
+        and is_mock_tool_mode(settings.tool_mode)
+        and settings.disposition_adapter_kind.strip().lower() == "mock"
+    ):
+        return await get_mock_verification_runtime().execute(tool_name, params)
+    return ToolResult(
+        call_id=new_call_id(),
+        tool_name=tool_name,
+        provider_name=disposition_provider_name(settings),
+        status=ToolResultStatus.UNKNOWN,
+        data=VerificationData(
+            is_verified=False,
+            detail="readback_unavailable",
+            verified_at=datetime.now(UTC),
+            verification_method=VERIFICATION_SPECS[tool_name].method,
+            observed_version=None,
+            source_refs=[],
+        ).model_dump(mode="json"),
+    ).model_dump(mode="json")
 
 
 __all__ = [

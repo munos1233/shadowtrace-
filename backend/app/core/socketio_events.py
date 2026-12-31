@@ -28,6 +28,7 @@ from app.core.auth import (
     resolve_principal,
     resolve_principal_from_socketio_handshake,
 )
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------

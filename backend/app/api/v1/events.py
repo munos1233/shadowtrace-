@@ -6,12 +6,24 @@ that drive the full analysis lifecycle.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
+from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Path, Query, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Response,
+    status,
+)
 from sqlalchemy import exc as sa_exc
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -39,7 +51,6 @@ from app.api.v1.errors import (
 from app.core.auth import (
     ROLE_ADMIN,
     ROLE_ANALYST,
-    ROLE_APPROVER,
     ROLE_DISPOSITION_OPERATOR,
     AuthorizationError,
     Principal,
@@ -77,16 +88,23 @@ from app.models.workflow import TransitionContext
 from app.services import event_alert_groups as board
 from app.services.classification_source import derive_classification_source
 from app.services.decision_trace_service import DecisionTraceService
+from app.services.investigation_capability import (
+    InvestigationCapability,
+    capability,
+    check_versions,
+)
 from app.services.investigation_guidance import (
+    InvestigationGuidance,
     derive_investigation_guidance,
-    full_loop_available,
     record_investigation_workflow_path,
     workflow_path_from_request,
 )
 from app.services.investigation_intent_service import (
+    InlineRecovery,
     InvestigationIntentService,
     http_investigation_payload_sha256,
 )
+from app.services.investigation_progress import read_progress, tenant_required
 
 if TYPE_CHECKING:
     from app.services.event_service import EventService
@@ -588,6 +606,13 @@ async def create_event(
     principal: Annotated[Principal, require_roles(ROLE_ANALYST)],
     event_service: EventService = Depends(get_event_service),
 ) -> s.EventSummary:
+    from app.adapters.factory import reserved_reference
+
+    if reserved_reference(get_settings(), body.creation_source_ref):
+        raise HTTPException(403, "保留适配器来源")
+    scope = _board_scope(principal)
+    if scope and body.creation_source_ref.source_tenant_id != scope[0]:
+        raise HTTPException(403, "来源组织与当前身份不匹配")
     raw_alert: dict[str, Any] = {
         "title": body.title,
         "description": body.description,
@@ -595,6 +620,7 @@ async def create_event(
     event = await event_service.create_event(
         raw_alert,
         source_type="manual",
+        manual_reference=body.creation_source_ref,
         title=body.title,
         event_type=body.event_type,
         severity=body.severity,
@@ -645,7 +671,11 @@ async def _list_writeback_envelopes(
 
 
 def _board_scope(principal: Principal) -> board.Scope:
-    _ = principal
+    settings = get_settings()
+    if principal.tenant_id:
+        return principal.tenant_id, frozenset()
+    if tenant_required(settings):
+        raise HTTPException(403, "组织未授权")
     return None
 
 
@@ -666,6 +696,7 @@ async def list_events(
     event_service: EventService = Depends(get_event_service),
 ) -> s.EventListResponse:
     result = await event_service.list_events(
+        source_scope=_board_scope(principal),
         status=status,
         severity=severity,
         event_type=event_type,
@@ -678,13 +709,16 @@ async def list_events(
         sort_by=sort_by,
         sort_order=sort_order,
     )
-    from app.services.risk_verdict_projection import risk_observability_from_snapshot
+    from app.services.risk_verdict_projection import (
+        assessment_values,
+        risk_observability_from_snapshot,
+    )
 
     envelopes = await _list_writeback_envelopes(
         result.items,
         session_factory=event_service.session_factory,
     )
-    items: list[s.EventListItem] = []
+    items: list[s.EventListView] = []
     for event in result.items:
         wb_required = _writeback_required(event.disposition_policy)
         envelope = envelopes.get(event.event_id)
@@ -707,8 +741,14 @@ async def list_events(
         evidence_limited, scoring_mode, verdict_reason_codes = risk_observability_from_snapshot(
             snapshot
         )
+        values = assessment_values(
+            (snapshot or {}).get("risk_assessment"), event.risk_score, event.confidence
+        )
         items.append(
-            s.EventListItem(
+            s.EventListView(
+                assessment_score=event.risk_score
+                if values["assessment_score"] is not None
+                else None,
                 event_id=event.event_id,
                 event_type=event.event_type,
                 title=event.title,
@@ -879,8 +919,11 @@ async def get_event(
     principal: ReadPrincipal,
     event_service: EventService = Depends(get_event_service),
 ) -> s.EventDetailResponse:
+    from app.services.risk_verdict_projection import assessment_values, detection_severity
+
+    scope = _board_scope(principal)
     event = await event_service.get_event(event_id)
-    if event is None:
+    if event is None or (scope and event.creation_source_ref.source_tenant_id != scope[0]):
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
 
     required = _writeback_required(event.disposition_policy)
@@ -920,7 +963,15 @@ async def get_event(
             )
 
     side_effect_fields = await _side_effect_fields_for_event(event)
+    assessment = assessment_values(
+        (event.event_context_snapshot or {}).get("risk_assessment"),
+        event.risk_score,
+        event.confidence,
+    )
     return s.EventDetailResponse(
+        detection_severity=detection_severity(event.raw_alert_snapshot),
+        assessment_score=event.risk_score if assessment["assessment_score"] is not None else None,
+        assessment_confidence=assessment["assessment_confidence"],
         event=event,
         writeback_required=required,
         writeback_readiness=readiness,
@@ -936,13 +987,21 @@ async def get_event(
     )
 
 
-def _guidance_fields(event: Any, settings: Any) -> dict[str, Any]:
-    guidance = derive_investigation_guidance(
+def _event_guidance(event: Any, settings: Any) -> InvestigationGuidance:
+    from app.adapters.factory import response_manifest
+
+    ref = event.creation_source_ref
+    response_enabled = ref is not None and response_manifest(settings, ref).online
+    return derive_investigation_guidance(
         status=event.status,
         disposition_policy=event.disposition_policy,
         context_snapshot=event.event_context_snapshot,
-        orchestration_mode=settings.orchestration_mode,
+        orchestration_mode=settings.orchestration_mode if response_enabled else "analysis_only",
     )
+
+
+def _guidance_fields(event: Any, settings: Any) -> dict[str, Any]:
+    guidance = _event_guidance(event, settings)
     return {
         "analysis_only_complete": guidance.analysis_only_complete,
         "execution_substate": guidance.execution_substate,
@@ -972,6 +1031,34 @@ async def _acquire_investigation_lease(event_id: str) -> tuple[Any, str]:
     return lease, owner_id
 
 
+async def recover_background_once() -> None:
+    """一次只执行一个过期人工任务，不在持有数据库事务时抢租约或调用模型。"""
+    service: InvestigationIntentService = await get_investigation_intent_service()
+    for candidate in await service.inline_recovery_candidates():
+        background = BackgroundTasks()
+        try:
+            await _schedule_investigation(
+                event_id=candidate.event_id,
+                intent_id=candidate.intent_id,
+                task_id=candidate.task_id,
+                background=background,
+                state_machine=await get_state_machine(),
+                intent_service=service,
+                include_response=candidate.include_response_execution,
+                generate_report=candidate.generate_report,
+                recovery=candidate,
+            )
+            await background()
+        except InvestigationInProgressError:
+            # 尚有租约、轮次已变或预览已失效，不覆盖当前持有者。
+            continue
+        except DependencyUnavailableError:
+            # 租约存储暂不可用时保留原任务，下一次扫描再尝试。
+            raise
+        except Exception:
+            logger.exception("background recovery failed intent=%s", candidate.intent_id)
+
+
 async def _schedule_investigation(
     *,
     event_id: str,
@@ -982,20 +1069,21 @@ async def _schedule_investigation(
     intent_service: InvestigationIntentService,
     include_response: bool = False,
     generate_report: bool = True,
+    recovery: InlineRecovery | None = None,
 ) -> str:
     """Dispatch a committed intent; background execution is dev/test-only."""
     settings = get_settings()
     mode = (settings.orchestration_mode or "graph").strip().lower()
     task_mode = (settings.task_mode or "background").strip().lower()
 
-    if mode == "analysis_only" and include_response:
+    if recovery is None and mode == "analysis_only" and include_response:
         raise ValidationError(
             "include_response_execution is unavailable when ORCHESTRATION_MODE=analysis_only",
             error_code="full_loop_unavailable",
             details={"orchestration_mode": mode},
         )
 
-    if task_mode == TaskMode.CELERY.value:
+    if recovery is None and task_mode == TaskMode.CELERY.value:
         intent_service.schedule_dispatch(
             event_id=event_id,
             intent_id=intent_id,
@@ -1024,10 +1112,15 @@ async def _schedule_investigation(
 
     lease, owner_id = await _acquire_investigation_lease(event_id)
     try:
-        inline_task_id = await intent_service.mark_inline_started(intent_id)
-    except Exception:
+        inline_task_id = await intent_service.mark_inline_started(
+            intent_id, expected_task_id=task_id, recovery=recovery
+        )
+    except (Exception, asyncio.CancelledError):
         await lease.release(event_id, owner_id)
         raise
+    if inline_task_id is None:
+        await lease.release(event_id, owner_id)
+        return task_id
     if inline_task_id != task_id:
         await lease.release(event_id, owner_id)
         raise InvestigationInProgressError(
@@ -1038,18 +1131,30 @@ async def _schedule_investigation(
     if mode == "analysis_only":
 
         async def _run_pipeline() -> None:
+            renewal: asyncio.Task[None] | None = None
             try:
+                from app.agents.super_agent import _run_orchestration_with_renewal_watch
                 from app.services.evidence_projection import (
                     EvidenceProjection,
                     bind_evidence_projection,
                 )
 
+                failed = asyncio.Event()
+                renewal = await lease.start_renewal(event_id, owner_id, on_renewal_failed=failed)
                 pipeline = await get_pipeline()
                 projection = EvidenceProjection(_get_session_factory())
                 with bind_evidence_projection(projection):
-                    await pipeline.run(event_id, generate_report=generate_report)
+                    await _run_orchestration_with_renewal_watch(
+                        pipeline.run(event_id, generate_report=generate_report),
+                        failed,
+                        event_id=event_id,
+                    )
                 await _record_workflow_path()
                 await intent_service.mark_terminal(intent_id, broker_task_id=task_id)
+            except InvestigationLeaseLostError:
+                await intent_service.mark_dead(
+                    intent_id, error="investigation_lease_lost", broker_task_id=task_id
+                )
             except InvestigationInProgressError as exc:
                 logger.warning(
                     "AnalysisOnlyPipeline lease contention for event=%s: %s",
@@ -1093,6 +1198,10 @@ async def _schedule_investigation(
                     broker_task_id=task_id,
                 )
             finally:
+                if renewal is not None:
+                    renewal.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await renewal
                 await lease.release(event_id, owner_id)
 
         background.add_task(_run_pipeline)
@@ -1135,7 +1244,7 @@ async def _schedule_investigation(
                 "SuperAgent stopped — lease lost mid-run event=%s",
                 event_id,
             )
-            await intent_service.mark_retry(
+            await intent_service.mark_dead(
                 intent_id,
                 error="investigation_lease_lost",
                 broker_task_id=task_id,
@@ -1209,8 +1318,9 @@ async def update_event_classification(
     - Locked statuses ``executing_response`` / ``verifying`` return 409
       ``classification_conflict_active_investigation`` (no silent type change).
     """
+    scope = _board_scope(principal)
     existing = await event_service.get_event(event_id)
-    if existing is None:
+    if existing is None or (scope and existing.creation_source_ref.source_tenant_id != scope[0]):
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
     previous_type = existing.event_type
 
@@ -1220,6 +1330,8 @@ async def update_event_classification(
         reason=body.reason,
         operator=principal.subject,
         reinvestigate=bool(body.reinvestigate),
+        source_tenant_id=principal.tenant_id,
+        expected_row_version=existing.row_version,
     )
 
     side_effects = [
@@ -1229,8 +1341,10 @@ async def update_event_classification(
         "classification_override_persisted",
     ]
     reinvestigate_started = False
+    accepted = None
     if body.reinvestigate:
-        if updated.status is EventStatus.NEW:
+        preview = await _investigation_capability(event_id, principal, with_progress=True)
+        if updated.status is EventStatus.NEW and preview.can_analyze:
             settings = get_settings()
             orchestration_mode = (settings.orchestration_mode or "graph").strip().lower()
             request_key = f"classification:{event_id}:{updated.row_version}"
@@ -1244,16 +1358,33 @@ async def update_event_classification(
             intent = await intent_service.create_or_replay_http_intent(
                 event_id,
                 requested_by=principal.subject,
+                preview=preview,
+                principal=principal,
                 request_idempotency_key=request_key,
                 request_payload_sha256=payload_sha256,
                 orchestration_mode=orchestration_mode,
                 include_response_execution=False,
                 generate_report=False,
             )
-            if intent.created or intent.status in {
-                InvestigationIntentStatus.PENDING,
-                InvestigationIntentStatus.RETRY,
-            }:
+            accepted = s.InvestigateResponse(
+                event_id=event_id,
+                task_id=intent.task_id,
+                intent_id=intent.intent_id,
+                revision=intent.revision,
+                task_mode=TaskMode(intent.task_mode) if intent.task_mode else None,
+                status=updated.status,
+                include_response_execution=False,
+                generate_report=False,
+                full_loop_available=preview.analysis_mode == "full_loop",
+            )
+            if intent.task_mode == settings.task_mode.value and (
+                intent.created
+                or intent.status
+                in {
+                    InvestigationIntentStatus.PENDING,
+                    InvestigationIntentStatus.RETRY,
+                }
+            ):
                 try:
                     await _schedule_investigation(
                         event_id=event_id,
@@ -1273,7 +1404,9 @@ async def update_event_classification(
                         ]
                     )
                     reinvestigate_started = True
-                except InvestigationInProgressError:
+                except InvestigationInProgressError as exc:
+                    if exc.error_code == "investigation_preview_changed":
+                        raise
                     # Durable intent already committed; lease contention is recoverable.
                     side_effects.extend(
                         [
@@ -1284,6 +1417,12 @@ async def update_event_classification(
                     )
             else:
                 side_effects.append("investigation_intent_replayed_no_reschedule")
+        elif updated.status is EventStatus.NEW:
+            side_effects.append(
+                "reinvestigate_not_started:already_accepted"
+                if preview.active_task
+                else "reinvestigate_not_started:unavailable"
+            )
         else:
             side_effects.append(
                 "reinvestigate_not_started:status_not_new;"
@@ -1299,6 +1438,7 @@ async def update_event_classification(
         previous_event_type=previous_type,
         reinvestigate_requested=bool(body.reinvestigate),
         reinvestigate_started=reinvestigate_started,
+        investigation=accepted,
         side_effects=side_effects,
     )
 
@@ -1306,6 +1446,63 @@ async def update_event_classification(
 # --------------------------------------------------------------------------- #
 # POST /events/{event_id}/investigate — start analysis
 # --------------------------------------------------------------------------- #
+
+
+async def _investigation_capability(
+    event_id: str,
+    principal: Principal,
+    *,
+    with_progress: bool = False,
+) -> InvestigationCapability:
+    settings = get_settings()
+    async with _get_session_factory()() as db:
+        row = await db.get(orm.SecurityEvent, event_id)
+        if row is not None:
+            value = capability(row, principal, settings)
+            if value.can_review_evidence:
+                if with_progress:
+                    value.active_task = await read_progress(
+                        db, principal, settings, active_http_event=event_id
+                    )
+                    if value.active_task is not None:
+                        value.can_analyze = False
+                        value.can_propose_response = False
+                        value.auto_response_enabled = False
+                        value.disabled_reasons.append("本事件已有调查任务")
+                    if value.auto_response_enabled:
+                        from app.services.auto_investigate_policy import (
+                            AutoInvestigatePolicyService,
+                        )
+                        from app.services.auto_response_policy import AutoResponsePolicyService
+                        from app.services.investigation_intent_service import (
+                            resolve_response_link_role,
+                        )
+
+                        role = await resolve_response_link_role(db, row.event_id)
+                        # 站点开启开关不足以证明当前事件可自动响应，必须核实正式来源。
+                        admission = await AutoInvestigatePolicyService(settings).evaluate_current(
+                            db, row, link_role=role
+                        )
+                        value.auto_response_enabled = (
+                            admission.eligible
+                            and AutoResponsePolicyService(settings)
+                            .evaluate(
+                                row,
+                                link_role=role,
+                                source_product=row.creation_source_ref.get("source_product"),
+                            )
+                            .eligible
+                        )
+                return value
+    raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
+
+
+@router.get("/events/{event_id}/investigation-capability")
+async def get_investigation_capability(
+    event_id: str, principal: ReadPrincipal, response: Response
+) -> InvestigationCapability:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await _investigation_capability(event_id, principal, with_progress=True)
 
 
 @router.post(
@@ -1323,6 +1520,12 @@ async def investigate_event(
     state_machine: StateMachineService = Depends(get_state_machine),
     intent_service: InvestigationIntentService = Depends(get_investigation_intent_service),
 ) -> s.InvestigateResponse:
+    view = await _investigation_capability(event_id, principal)
+    check_versions(
+        view, body.evidence_version if body else None, body.policy_version if body else None
+    )
+    if body and body.include_response_execution and view.analysis_mode != "full_loop":
+        raise ValidationError("该事件未启用处置", error_code="full_loop_unavailable")
     event = await event_service.get_event(event_id)
     if event is None:
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
@@ -1351,6 +1554,8 @@ async def investigate_event(
     )
     intent = await intent_service.create_or_replay_http_intent(
         event_id,
+        preview=view,
+        principal=principal,
         requested_by=principal.subject,
         request_idempotency_key=request_key,
         request_payload_sha256=payload_sha256,
@@ -1359,10 +1564,14 @@ async def investigate_event(
         generate_report=generate_report,
     )
     task_id = intent.task_id
-    if intent.created or intent.status in {
-        InvestigationIntentStatus.PENDING,
-        InvestigationIntentStatus.RETRY,
-    }:
+    if intent.task_mode == settings.task_mode.value and (
+        intent.created
+        or intent.status
+        in {
+            InvestigationIntentStatus.PENDING,
+            InvestigationIntentStatus.RETRY,
+        }
+    ):
         try:
             task_id = await _schedule_investigation(
                 event_id=event_id,
@@ -1374,7 +1583,9 @@ async def investigate_event(
                 include_response=include_response,
                 generate_report=generate_report,
             )
-        except InvestigationInProgressError:
+        except InvestigationInProgressError as exc:
+            if exc.error_code == "investigation_preview_changed":
+                raise
             # Intent row is already durable truth; lease contention must not
             # turn an accepted intake into HTTP 409.
             logger.warning(
@@ -1389,7 +1600,9 @@ async def investigate_event(
         status=event.status,
         include_response_execution=include_response,
         generate_report=generate_report,
-        full_loop_available=full_loop_available(settings.orchestration_mode),
+        task_mode=TaskMode(intent.task_mode) if intent.task_mode else None,
+        revision=intent.revision,
+        full_loop_available=view.analysis_mode == "full_loop",
     )
 
 
@@ -1504,12 +1717,7 @@ async def set_event_final_verdict(
         body.final_verdict,
         operator=f"principal:{principal.subject}",
     )
-    guidance = derive_investigation_guidance(
-        status=event.status,
-        disposition_policy=event.disposition_policy,
-        context_snapshot=event.event_context_snapshot,
-        orchestration_mode=get_settings().orchestration_mode,
-    )
+    guidance = _event_guidance(event, get_settings())
     resume_status: Literal["queued", "not_held", "skipped"] = "skipped"
     if body.resume:
         # Journal is authoritative for MANUAL_RESOLUTION. Snapshot guidance can
@@ -2311,12 +2519,21 @@ async def get_actions(
 
         approval = orm.ApprovalRecordORM
         async with _get_session_factory()() as session:
-            current = await session.scalars(select(approval).where(
-                approval.event_id == event_id, approval.action_id.in_(waiting)
-            ).distinct(approval.action_id).order_by(approval.action_id, approval.approval_cycle.desc()))
-            decisions = {(r.action_id, r.plan_revision): r.approval_id for r in current if not r.decided_at}
-    items = [s.ListedAction(**item.model_dump(), approval_id=decisions.get((item.action_id, item.plan_revision)))
-             for item in actions]
+            current = await session.scalars(
+                select(approval)
+                .where(approval.event_id == event_id, approval.action_id.in_(waiting))
+                .distinct(approval.action_id)
+                .order_by(approval.action_id, approval.approval_cycle.desc())
+            )
+            decisions = {
+                (r.action_id, r.plan_revision): r.approval_id for r in current if not r.decided_at
+            }
+    items = [
+        s.ListedAction(
+            **item.model_dump(), approval_id=decisions.get((item.action_id, item.plan_revision))
+        )
+        for item in actions
+    ]
 
     return s.ActionListResponse(total=total, page=page, page_size=page_size, items=items)
 

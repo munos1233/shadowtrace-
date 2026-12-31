@@ -1,4 +1,6 @@
-# ShadowTrace 部署指南（ISSUE-088）
+# ShadowTrace 开发与演示部署指南
+
+本文中的快速启动、演示令牌和模拟服务仅适用于隔离开发环境。生产环境请按 [SOC Core 单站点部署手册](../infra/production.md) 验收镜像、迁移数据库、接入身份服务和可信审计。请勿把开发 Compose 和生产配置叠加。
 
 ## 前置要求
 
@@ -546,7 +548,7 @@ Mock 模式下的 `ALLOW_*` 始终为 `false`。
 
 独立构建生产 SPA / 前端 Docker 镜像时（**非** `infra/docker-compose.yml` 开发栈）：
 
-- [ ] **未**向 `docker build` / CI 传入 `VITE_DEV_AUTH_TOKEN`（`frontend/Dockerfile` 默认空，forget 覆盖即无 Bearer 内嵌）
+- [ ] **未**向生产构建传入 `VITE_DEV_AUTH_TOKEN`。生产前端仅在挂载并渲染站点代理配置后提供服务，缺少配置时默认返回 503。
 - [ ] **未**设置 `VITE_AUTH_ROLES`（见 ISSUE-207）
 - [ ] 使用 trusted-proxy 注入身份；backend 不暴露 `:8000` 到公网（见上节）
 - [ ] 本地 Compose 开发仍可通过 compose build-args 显式传入 `bootstrap-token` / `e2e-token`（`docker-compose.yml` 已配置）
@@ -571,7 +573,7 @@ docker build -f frontend/Dockerfile frontend \
 
 ```bash
 docker compose -f infra/docker-compose.yml build frontend
-# 等价于传入 VITE_DEV_AUTH_TOKEN=bootstrap-token（可经 infra/.env 覆盖）
+# 开发专用 Dockerfile.demo，默认使用普通演示操作者。管理员令牌仅供引导脚本使用。
 ```
 
 示例（内网 ingress 位于 `10.0.0.5`，backend 仅接受来自该地址的身份头）：

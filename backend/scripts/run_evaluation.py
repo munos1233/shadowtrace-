@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from scripts.evaluation_targets import evaluation_database_url
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
 DEFAULT_DATASET = REPO_ROOT / "data" / "evaluation" / "shadowtrace_demo_v1"
@@ -155,7 +157,9 @@ async def _run(args: argparse.Namespace) -> int:
                 "replay_fidelity": artifact.config.replay_fidelity,
                 "quality_metrics": {
                     metric.metric_id: metric.value
-                    for metric in (artifact.quality_report.metrics if artifact.quality_report else [])
+                    for metric in (
+                        artifact.quality_report.metrics if artifact.quality_report else []
+                    )
                 },
                 "output": str(output_path),
                 "loaded_cases": loaded_cases,
@@ -230,7 +234,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--database-url",
-        default="postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:5432/shadowtrace",
+        type=evaluation_database_url,
+        required=True,
         help="PostgreSQL URL for canonical truth persistence",
     )
     parser.add_argument(

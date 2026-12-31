@@ -757,6 +757,11 @@
     "entities": {
       "$ref": "#/$defs/EntitySet"
     },
+    "attributes": {
+      "additionalProperties": true,
+      "title": "Attributes",
+      "type": "object"
+    },
     "creation_source_ref": {
       "$ref": "#/$defs/SourceReference"
     },

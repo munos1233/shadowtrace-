@@ -4,6 +4,7 @@ import { memo, useEffect, useState } from "react";
 import { Button, Card, Tag, Typography, Space, theme } from "antd";
 import { ClockCircleOutlined, WarningOutlined } from "@ant-design/icons";
 import type { Action } from "../../types/action";
+import { hasApprovalId } from "../../utils/approvalDecision";
 import { formatDispositionPreview, APPROVAL_TIMEOUT_FALLBACK_MS } from "../../stores/approvalStore";
 
 const { Text } = Typography;
@@ -106,6 +107,8 @@ function ApprovalCard({
             <Text type="secondary" data-testid={`approval-card-disabled-${action.action_id}`}>
               无审批权限
             </Text>
+          ) : !hasApprovalId(action.approval_id) ? (
+            <Text type="warning">缺少审批轮次，请刷新。</Text>
           ) : (
             <Space>
               <Button
@@ -156,9 +159,10 @@ function ApprovalCard({
           <Text>{action.execution_phase}</Text>
         </div>
         <div>
-          <Text type="secondary">探针设备：</Text>
+          <Text type="secondary">来源对象：</Text>
           <Text code>{formatDispositionPreview(action.disposition_source_ref)}</Text>
         </div>
+        <Text type="secondary">批准仅授权当前动作，执行结果与效果核验分别读回。</Text>
         {isDeferred && (
           <Text type="warning">
             <WarningOutlined /> 效果验证后激活，须先批准。分析内容仅本地保存，不写回。

@@ -31,12 +31,14 @@ export interface WritebackBadgeProps {
   eventStatus: EventStatus;
   /** True if external side has not been synced yet (from SecurityEvent). */
   externalUnsynced?: boolean;
+  /** 事件详情页按当前终态回执独立读回，列表没有此字段。 */
+  receipt?: { label: string; verified: boolean };
 }
 
 const STATUS_LABELS: Record<WritebackStatus, string> = {
   pending: "待发送",
   sending: "发送中",
-  accepted: "已接收",
+  accepted: "已受理",
   confirmed: "已同步",
   partial: "部分成功",
   failed: "失败",
@@ -50,6 +52,7 @@ export default function WritebackBadge({
   confirmationEvidence,
   eventStatus,
   externalUnsynced,
+  receipt,
 }: WritebackBadgeProps) {
   // Case 1: writeback not required.
   if (!required) {
@@ -86,6 +89,12 @@ export default function WritebackBadge({
   }
 
   const label = STATUS_LABELS[status] ?? status;
+
+  if (receipt && status === "confirmed") {
+    return <Typography.Text type={receipt.verified ? "success" : "warning"}>
+      {receipt.label}
+    </Typography.Text>;
+  }
 
   // Case 3 & 4: CONFIRMED — must distinguish weak evidence.
   if (status === "confirmed") {

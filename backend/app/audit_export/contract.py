@@ -3,9 +3,14 @@
 import hashlib
 import json
 from datetime import timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
+
+from .identity import Closed as Closed
+from .identity import Identifier as Identifier
+from .identity import Namespace, SessionBindingV2
+from .legacy_identity_v1 import Binding as Binding
 
 EXCEPTIONS = frozenset(
     {
@@ -19,15 +24,11 @@ EXCEPTIONS = frozenset(
         "authorized_export",
     }
 )
-Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.@:-]+$")]
+SessionBinding = Binding | SessionBindingV2
 Count = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
 Product = Literal["account_audit", "business_audit", "upload_audit"]
 MAX_BODY = 16384
 SIGNING_DOMAIN = b"POST /api/v1/ingestion/trusted-audit\nv1\n"
-
-
-class Closed(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
 
 
 class Authority(Closed):
@@ -43,21 +44,37 @@ class Authority(Closed):
     # 多个签发方通过相同的租户内账号域共享身份，缺省按签发方隔离。
     audit_realm: Identifier | None = None
     bind_sessions: bool = Field(default=False, strict=True)
+    identity_namespaces: set[Namespace] | None = Field(default=None, min_length=1, max_length=64)
+    accept_legacy_bindings: bool | None = Field(default=None, strict=True)
     # 仅接入真实鉴权决定的业务审计源可以为读取提供使用证明。
     attest_authorization_use: bool = Field(default=False, strict=True)
     # 事件驱动的来源可以不设周期。未声明时不能根据安静时段断言掉线。
     expected_interval_seconds: int | None = Field(default=None, strict=True, ge=1, le=604800)
 
+    @model_validator(mode="after")
+    def check_namespace_grants(self) -> Self:
+        if (self.identity_namespaces or self.accept_legacy_bindings is not None) and (
+            not self.bind_sessions or "account_audit" not in self.products
+        ):
+            raise ValueError("签发绑定必须同时授权账号审计与会话绑定")
+        if self.accept_legacy_bindings is False and not self.identity_namespaces:
+            raise ValueError("禁用旧版绑定必须声明新版本地身份命名空间")
+        return self
 
-class Binding(Closed):
-    boot_id: str = Field(pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
-    process_observer_id: str = Field(pattern=r"^[0-9]{1,10}-[0-9]{1,20}$")
-    ohos_user_id: Count
-    uid: int = Field(strict=True, ge=200000, le=2**31 - 1)
-    pid: int = Field(strict=True, gt=0, le=2**31 - 1)
-    process_start_ticks: int = Field(strict=True, gt=0, le=2**63 - 1)
-    process_exec_generation: int = Field(strict=True, gt=0, le=2**63 - 1)
-    expires_at: AwareDatetime
+    def allows_binding(self, binding: SessionBinding | None) -> bool:
+        if binding is None:
+            return True
+        if not self.bind_sessions:
+            return False
+        if isinstance(binding, SessionBindingV2):
+            return (
+                self.identity_namespaces is not None
+                and binding.namespace in self.identity_namespaces
+            )
+        # 旧配置只接收旧版。新增命名空间后，兼容过渡期必须显式声明。
+        if self.accept_legacy_bindings is None:
+            return not self.identity_namespaces
+        return self.accept_legacy_bindings
 
 
 ACTIONS = {
@@ -104,7 +121,7 @@ class Record(Closed):
     exception: Identifier | None = None
     exception_scope: ExceptionScope | None = None
     task_id: Identifier | None = None
-    binding: Binding | None = None
+    binding: SessionBinding | None = None
     coarse_location: Identifier | None = None
     new_device: bool = Field(default=False, strict=True)
     baseline_samples: Count | None = None
@@ -129,7 +146,7 @@ class Record(Closed):
     object_count: Count | None = None
 
     @model_validator(mode="after")
-    def validate_contract(self):
+    def validate_contract(self) -> Self:
         if self.action not in ACTIONS[self.product]:
             raise ValueError("审计源与动作不符")
         fields = {
@@ -195,7 +212,7 @@ class Record(Closed):
                 or self.result != "success"
                 or self.withdrawn
                 or self.exception
-                or b.uid // 200000 != b.ohos_user_id
+                or (isinstance(b, SessionBindingV2) and not self.session_instance)
                 or not self.occurred_at < b.expires_at <= self.occurred_at + timedelta(minutes=15)
             ):
                 raise ValueError("会话绑定无效")
@@ -211,14 +228,14 @@ class Record(Closed):
         return self
 
 
-def unique_fields(pairs):
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     data = dict(pairs)
     if len(data) != len(pairs):
         raise ValueError("重复字段")
     return data
 
 
-def object_digest(*parts):
+def object_digest(*parts: object) -> str:
     return hashlib.sha256(
         json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()

@@ -58,7 +58,7 @@ async def _run_poll_sources_async() -> dict[str, Any]:
     queue=INGESTION_QUEUE,
 )
 def poll_sources() -> dict[str, Any]:
-    """Periodic Mock XDR poll — ingestion only, no investigate (ISSUE-108)."""
+    """Periodic registered source poll — ingestion only, no investigate (ISSUE-108)."""
     return asyncio.run(_run_poll_sources_async())
 
 

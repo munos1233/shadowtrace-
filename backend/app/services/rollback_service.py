@@ -699,7 +699,9 @@ class RollbackService:
                         orm.Action.status == ActionStatus.SUCCESS.value,
                         # Only rollback actions whose effect has been
                         # independently confirmed (ISSUE-061 §统一命名 point 7).
-                        orm.Action.effect_verification_status.in_(("verified", "readback_verified")),
+                        orm.Action.effect_verification_status.in_(
+                            ("verified", "readback_verified")
+                        ),
                         orm.Action.source_action_id.is_(None),
                         orm.Action.superseded_by_revision.is_(None),
                     )
@@ -817,7 +819,9 @@ class RollbackService:
                         orm.Action.action_category == ActionCategory.RESPONSE.value,
                         orm.Action.execution_phase == ActionExecutionPhase.IMMEDIATE.value,
                         orm.Action.status == ActionStatus.SUCCESS.value,
-                        orm.Action.effect_verification_status.in_(("verified", "readback_verified")),
+                        orm.Action.effect_verification_status.in_(
+                            ("verified", "readback_verified")
+                        ),
                         orm.Action.source_action_id.is_(None),
                         orm.Action.superseded_by_revision.is_(None),
                         orm.Action.action_id.not_in(failed_ids),

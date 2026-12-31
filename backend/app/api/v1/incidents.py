@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import ColumnElement, Select, and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
@@ -17,11 +17,10 @@ from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
 from app.db import models as orm
 from app.services import cross_context, cross_domain_case, investigation_queue
 from app.services import incident_work as work
-from app.services.incident_model_review import case_version
 from app.services.incident_publication import current_evidence
 
 
-async def _private_response(response: Response):
+async def _private_response(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
 
 
@@ -74,7 +73,7 @@ def _cross_identity_scope(
 ) -> dict[str, Any]:
     """只返回案件已冻结的指纹和当前授权模式，避免把未授权设备线索带出接口。"""
     raw = row.identity_scope
-    value = {
+    value: dict[str, Any] = {
         k: raw[k]
         for k in (
             "authority",
@@ -116,27 +115,11 @@ def _scope(principal: Principal) -> tuple[str, frozenset[str]] | None:
     return None
 
 
-def _check_scope(principal, expected):
+def _check_scope(principal: Principal, expected: tuple[str, frozenset[str]] | None) -> None:
     _ = principal, expected
 
 
-def _summary(row: orm.CrossDomainIncident, task=None) -> IncidentSummary:
-    return IncidentSummary(
-        work=task or {},
-        publication_version=row.publication_version,
-        incident_id=row.incident_id,
-        title=row.title,
-        device_id=row.device_id,
-        first_seen=row.first_seen.isoformat(),
-        last_seen=row.last_seen.isoformat(),
-        relation_codes=[s["relation_code"] for s in row.timeline if s.get("relation_code")],
-        order_status=next((s["order_status"] for s in row.timeline if s.get("order_status")), None),
-        evidence_strength=row.evidence_strength,
-        missing_steps=list(row.missing_steps or []),
-    )
-
-
-def _linked_events(tenant, devices):
+def _linked_events(tenant: str | None, devices: frozenset[str] | None) -> Select[tuple[str, str]]:
     # 只把主观察绑定到原始事件。弱线索、同名来源及其他设备不能借用事件入口。
     event, obs = orm.SecurityEvent, orm.BehaviorObservation
     ref = event.creation_source_ref
@@ -202,38 +185,31 @@ async def list_incidents(
         # 计数、三类结果与分页共享一个已提交快照，避免读到同一次撤回的前后两版。
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
 
-        def filtered(table):
-            filters = [table.source_tenant_id == tenant, current_evidence(table.observation_ids)]
-            query = select(table)
-            if table is orm.CrossDomainIncident:
-                query = query.options(defer(table.weak_context), defer(table.timeline))
-                if devices is not None:
-                    filters.append(cross_context.readable(table.observation_ids, tenant, devices))
-            elif devices is not None:
-                filters.append(table.device_id.in_(devices))
+        def filtered(
+            table: type[orm.CrossDomainIncident],
+        ) -> tuple[Select[Any], ColumnElement[str], ColumnElement[bool]]:
+            filters: list[ColumnElement[bool]] = [
+                table.source_tenant_id == tenant,
+                current_evidence(table.observation_ids),
+            ]
+            query: Select[Any] = select(table).options(
+                defer(table.weak_context), defer(table.timeline)
+            )
+            if devices is not None:
+                filters.append(work.permission(table, tenant, devices))
             query, last, status, late = work.projection(table, query, tenant, investigate)
             if device:
                 filters.append(
                     table.identity_scope["device_fingerprints"].contains(
                         [cross_context.fingerprint(device)]
                     )
-                    if table is orm.CrossDomainIncident
-                    else table.device_id == device
                 )
-            if table is orm.CrossDomainIncident:
-                if account:
-                    filters.append(table.account_id == account)
-                if rule:
-                    filters.append(table.sequence_ids.contains([rule]))
-                if asset:
-                    filters.append(table.timeline.contains([{"evidence": {"object_class": asset}}]))
-            else:
-                if account:
-                    filters.append(False)
-                if rule:
-                    filters.append(table.timeline.contains([{"relation_code": rule}]))
-                if asset:
-                    filters.append(table.file_path == asset)
+            if account:
+                filters.append(table.account_id == account)
+            if rule:
+                filters.append(table.sequence_ids.contains([rule]))
+            if asset:
+                filters.append(table.timeline.contains([{"evidence": {"object_class": asset}}]))
             if event_id:
                 filters.append(
                     _linked_events(tenant, devices)
@@ -260,11 +236,12 @@ async def list_incidents(
 
         cross = orm.CrossDomainIncident
         plans = {cross: filtered(cross)}
-        queue = []
+        queue: list[str] = []
         token, changed = None, False
-        totals = {}
+        totals: dict[str, int] = {}
         if priority:
-            def keys(table):
+
+            def keys(table: type[orm.CrossDomainIncident]) -> Select[Any]:
                 query, status, late = plans[table]
                 return query.with_only_columns(
                     table.incident_id,
@@ -286,8 +263,17 @@ async def list_incidents(
                 principal=principal,
                 devices=devices,
                 filters=[
-                    device, account, rule, asset, investigator, state, risk, overdue,
-                    since, until, event_id,
+                    device,
+                    account,
+                    rule,
+                    asset,
+                    investigator,
+                    state,
+                    risk,
+                    overdue,
+                    since,
+                    until,
+                    event_id,
                 ],
                 page=page,
                 size=page_size,
@@ -295,7 +281,9 @@ async def list_incidents(
             )
             totals = {"cross": counts[1]}
 
-        async def fetch(table):
+        async def fetch(
+            table: type[orm.CrossDomainIncident],
+        ) -> tuple[int, list[tuple[orm.CrossDomainIncident, dict[str, Any]]]]:
             query = plans[table][0]
             count = (
                 totals["cross"]
@@ -317,10 +305,11 @@ async def list_incidents(
                     .limit(page_size)
                 )
             rows = (await session.execute(query)).all()
-            return count, [(r[0], work.view(r, principal.subject)) for r in rows]
+            return int(count or 0), [(r[0], work.view(r, principal.subject)) for r in rows]
 
-        incident_total, incident_rows = 0, []
-        pending_total, pending_rows = 0, []
+        incident_total = 0
+        pending_total = 0
+        pending_rows: list[dict[str, Any]] = []
         cross_domain_total, cross_rows = await fetch(cross)
     _check_scope(principal, scope)
     return IncidentListResponse(
@@ -352,7 +341,9 @@ async def list_incidents(
     )
 
 
-async def _detail(db, table, query, principal):
+async def _detail(
+    db: AsyncSession, table: type[orm.CrossDomainIncident], query: Select[Any], principal: Principal
+) -> tuple[orm.CrossDomainIncident, dict[str, Any]] | None:
     investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
     query, *_ = work.projection(table, query, principal.tenant_id, investigate)
     result = (await db.execute(query)).first()
@@ -401,9 +392,7 @@ async def get_audit_health(
     from app.ingestion.trusted_audit import source_health
 
     async with session_factory() as session:
-        return await source_health(
-            session, None, device_id=device, tenant_id=principal.tenant_id
-        )
+        return await source_health(session, None, device_id=device, tenant_id=principal.tenant_id)
 
 
 @router.get("/cross-domain-incidents/{incident_id}/coverage")
@@ -466,7 +455,7 @@ async def get_cross_domain_incident(
             )
         )
         if devices is not None:
-            query = query.where(cross_context.readable(case.observation_ids, tenant, devices))
+            query = query.where(work.permission(case, tenant, devices))
         result = await _detail(session, case, query, principal)
         if result is None:
             raise HTTPException(404, "案件不存在")
@@ -498,7 +487,7 @@ async def get_cross_domain_incident(
                 after = dt, oid
             except (ValueError, TypeError, RecursionError) as exc:
                 raise HTTPException(422, "弱上下文分页参数无效") from exc
-        linked = set()
+        linked: set[str] = set()
         if any(step["relation"] == "端侧同会话" for step in row.timeline):
             for offset in range(0, len(row.observation_ids), 1024):
                 linked.update(
@@ -636,9 +625,27 @@ async def get_incident_revisions(
     """只读历史。只按证据版本关联旧结论，不返回可用于确认的请求参数。"""
     scope = _scope(principal)
     record = orm.IncidentRevision
+    # 只看同一组织、同一案号和发布版的已完成结论。重算后绝不作为当前研判返回。
+    review = orm.IncidentModelReview
+    previous = (
+        select(review.result["conclusion"].astext.label("conclusion"), review.simulated)
+        .where(
+            record.family == "cross",
+            review.source_tenant_id == record.source_tenant_id,
+            review.incident_id == record.incident_id,
+            review.publication_version == record.revision,
+            review.state == "completed",
+        )
+        .order_by(review.finished_at.desc(), review.review_id.desc())
+        .limit(1)
+        .correlate(record)
+        .lateral()
+    )
     stmt = (
         select(
             record.revision,
+            previous.c.conclusion,
+            previous.c.simulated,
             record.reason,
             record.retired_at,
             record.retired_by,
@@ -656,6 +663,7 @@ async def get_incident_revisions(
             .label("work_state"),
         )
         .select_from(record)
+        .outerjoin(previous, literal(True))
         .where(
             record.source_tenant_id == (scope[0] if scope else principal.tenant_id),
             record.incident_id == incident_id,
@@ -692,7 +700,8 @@ async def get_incident_revisions(
                 "retired_by": row.retired_by,
                 "observation_ids": row.observation_ids,
                 "candidate_ids": row.candidate_ids,
-                "review_conclusion": None,
+                "review_conclusion": row.conclusion,
+                "review_simulated": row.simulated,
                 "work_state": row.work_state,
             }
             for row in rows[:limit]
@@ -708,10 +717,9 @@ async def pending_sources(
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
     page: Annotated[int, Query(ge=1, le=10000000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=64)] = 32,
-):
+) -> Any:
     scope = _scope(principal)
     async with session_factory() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        result = {"total": 0, "items": [], "batch_id": batch_id, "page": page, "page_size": page_size}
     _check_scope(principal, scope)
     raise HTTPException(404, "待核批次不可访问")

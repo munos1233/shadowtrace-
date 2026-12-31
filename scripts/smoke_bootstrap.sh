@@ -26,6 +26,7 @@ SMOKE_TERMINAL_MIN_EVENTS="${SMOKE_TERMINAL_MIN_EVENTS:-3}"
 SMOKE_TERMINAL_POLL_S="${SMOKE_TERMINAL_POLL_S:-5}"
 
 BACKEND_HEALTH="http://127.0.0.1:${BACKEND_PORT}/api/v1/health"
+OPS_HEALTH="http://127.0.0.1:${BACKEND_PORT}/api/v1/ops/health"
 EVENTS_URL="http://127.0.0.1:${BACKEND_PORT}/api/v1/events?page_size=50"
 FRONTEND_HEALTH="http://127.0.0.1:${FRONTEND_PORT}/health"
 PROXY_HEALTH="http://127.0.0.1:${FRONTEND_PORT}/api/v1/health"
@@ -33,6 +34,13 @@ MOCK_XDR_HEALTH="http://127.0.0.1:${MOCK_XDR_PORT}/mock-xdr/v1/health"
 
 echo "[smoke] backend health ..."
 curl -sf "${BACKEND_HEALTH}" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+if data != {'status': 'ok'}:
+    raise SystemExit('unexpected public health response')
+"
+echo "[smoke] authenticated runtime diagnostics ..."
+curl -fsS -H "Authorization: Bearer ${AUTH_TOKEN}" "${OPS_HEALTH}" | python3 -c "
 import json, sys
 data = json.load(sys.stdin)
 assert data.get('status') == 'ok', data
@@ -43,7 +51,7 @@ print('  ok: simulation_enabled=true source_mode=mock_xdr')
 
 # ISSUE-245 / #820 — demo gate: playbook release must be active (not silent degrade).
 echo "[smoke] playbook_resources ready ..."
-curl -s "${BACKEND_HEALTH}" | python3 -c "
+curl -sS -H "Authorization: Bearer ${AUTH_TOKEN}" "${OPS_HEALTH}" | python3 -c "
 import json, sys
 data = json.load(sys.stdin)
 pb = data.get('playbook_resources') or {}

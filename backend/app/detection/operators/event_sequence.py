@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any, NamedTuple, TypeVar
+from typing import Any
 
 from app.core.errors import ValidationError
 from app.detection.operators.base import (
@@ -15,6 +16,8 @@ from app.detection.operators.base import (
     should_process_observation,
     unique_user_subject,
 )
+from app.detection.sequences.evidence import Point as _Point
+from app.detection.sequences.evidence import StepRef as _StepRef
 from app.detection.sequences.evidence import current_evidence
 from app.detection.sequences.privileges import FIELDS, proof, resolve_grants
 from app.detection.sequences.releases import (
@@ -36,16 +39,6 @@ from app.models.detection_rule import DetectionRuleDefinition, RuleOperatorKind
 _KNOWN_SEQUENCE_RELEASES = SEQUENCES
 
 
-class _StepRef(NamedTuple):
-    observation_id: str
-    observed_at: datetime
-    action: str | None
-    category: str | None
-    source_revision: int
-    normalized_attributes: dict[str, Any]
-
-
-_Point = TypeVar("_Point", BehaviorObservation, _StepRef)
 _IndexKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 
 
@@ -221,7 +214,9 @@ def find_ordered_sequence_matches(
             level = 0
 
 
-def selected_sequences(observations, release, window_seconds=None):
+def selected_sequences(
+    observations: list[_Point], release: SequenceRelease, window_seconds: float | None = None
+) -> Iterator[tuple[list[_Point], list[_Point]]]:
     steps = list(release.sequence_steps)
     window = release.max_window_seconds if window_seconds is None else window_seconds
     if release in TRANSFER_RULES:
@@ -229,8 +224,7 @@ def selected_sequences(observations, release, window_seconds=None):
 
         metered_rows = metered(_dedupe_observations(observations))
         filtered_rows = [
-            r for r in metered_rows
-            if r.action != "egress" or transfer_trust_matches(release, r)
+            r for r in metered_rows if r.action != "egress" or transfer_trust_matches(release, r)
         ]
         yield from transfers(filtered_rows, release, window)
         return
@@ -260,7 +254,7 @@ def selected_sequences(observations, release, window_seconds=None):
         start = end
 
 
-def trigger_refs(trigger):
+def trigger_refs(trigger: list[_Point]) -> list[dict[str, Any]]:
     return [
         {
             "observation_id": o.observation_id,
@@ -287,10 +281,13 @@ def find_ordered_sequence_match(
     return matches[0] if matches else None
 
 
+WeakMember = tuple[str, str, datetime, str | None]
+
+
 def weak_host_contexts(
     observations: list[BehaviorObservation],
     steps: list[dict[str, object]],
-    members: list | None = None,
+    members: list[WeakMember] | None = None,
 ) -> list[dict[str, Any]]:
     """Same host without one user is context only, not a completed chain."""
     by_host: dict[str, list[BehaviorObservation]] = {}
@@ -307,10 +304,19 @@ def weak_host_contexts(
         for host in hosts:
             by_host.setdefault(host, []).append(observation)
             if members is not None:
-                users = {ref.entity_id.strip() for ref in observation.entity_refs
-                         if ref.entity_type == "user" and ref.entity_id and ref.entity_id.strip()}
-                members.append((host, observation.observation_id, observation.observed_at,
-                                next(iter(users)) if len(users) == 1 else None))
+                users = {
+                    ref.entity_id.strip()
+                    for ref in observation.entity_refs
+                    if ref.entity_type == "user" and ref.entity_id and ref.entity_id.strip()
+                }
+                members.append(
+                    (
+                        host,
+                        observation.observation_id,
+                        observation.observed_at,
+                        next(iter(users)) if len(users) == 1 else None,
+                    )
+                )
     notes: list[dict[str, Any]] = []
     for host, rows in by_host.items():
         if len(rows) < 2:
@@ -393,7 +399,7 @@ class EventSequenceOperator:
             for observation in eligible_rows(release, map(current_evidence, observations))
             if should_process_observation(rule, observation)
         ]
-        self.weak_members = []
+        self.weak_members: list[WeakMember] = []
         self.weak_contexts = weak_host_contexts(eligible, steps, self.weak_members)
         # 分页仅索引命中步骤的最小引用，跨页不复制正文，不按候选个数截断。
         for observation in eligible:

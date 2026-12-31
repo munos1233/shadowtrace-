@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.config import TaskMode
 from app.models.action import Action
 from app.models.agent_io import CollectionStatus
 from app.models.decision_trace import DecisionTraceSummary
@@ -53,6 +54,7 @@ from app.models.security_event import EventSummary as EventSummary
 from app.models.security_event import SecurityEvent
 from app.models.side_effect_convergence import OutstandingSideEffectView
 from app.models.source import SourceReference
+from app.services.investigation_progress import TaskResponse as TaskResponse
 
 
 class _StrictRequest(BaseModel):
@@ -117,6 +119,7 @@ class ClassificationUpdateResponse(BaseModel):
     previous_event_type: EventType | None = None
     reinvestigate_requested: bool = False
     reinvestigate_started: bool = False
+    investigation: InvestigateResponse | None = None
     side_effects: list[str] = Field(default_factory=list)
 
 
@@ -355,6 +358,8 @@ class EventDetailResponse(BaseModel):
 
 
 class InvestigateResponse(BaseModel):
+    revision: int = Field(ge=1)
+    task_mode: TaskMode | None
     event_id: str
     task_id: str
     intent_id: str | None = None
@@ -638,6 +643,9 @@ class ConnectorPublic(BaseModel):
     device_type: str | None = None
     status: str
     capabilities: dict[str, str] = Field(default_factory=dict)
+    configured: bool = False
+    online: bool = False
+    simulated: bool = False
     # None means "not provisioned" — live connectors must fail closed rather than
     # silently reporting NOT_REQUIRED to API clients.
     disposition_policy_default: DispositionPolicy | None = None
@@ -728,18 +736,6 @@ class ExecutionJobResponse(BaseModel):
     target_results: list[dict[str, Any]] = Field(default_factory=list)
     # ISSUE-272: historical jobs with no persisted child rows stay empty (not invented).
     legacy_target_results: bool = False
-
-
-class TaskResponse(BaseModel):
-    task_id: str
-    state: str = Field(
-        ...,
-        description=(
-            "Celery task state. RETRY/REVOKED are surfaced as UNKNOWN — "
-            "poll event investigation status via event_id."
-        ),
-    )
-    event_id: str | None = None
 
 
 class ToolMetaItem(BaseModel):

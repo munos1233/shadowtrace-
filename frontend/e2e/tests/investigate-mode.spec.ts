@@ -1,4 +1,5 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
+import { E2E_TENANT_ID } from "../fixtures/seed";
 
 const BACKEND_BASE_URL =
   process.env.E2E_BACKEND_URL ?? "http://127.0.0.1:8000/api/v1";
@@ -21,7 +22,7 @@ async function createNewEvent(): Promise<string> {
       creation_source_ref: {
         source_kind: "incident",
         source_product: "mock_xdr",
-        source_tenant_id: "tenant-demo",
+        source_tenant_id: E2E_TENANT_ID,
         connector_id: "conn-e2e",
         source_object_id: `INC-E2E-${suffix}`,
         ingested_at: new Date().toISOString(),
@@ -37,73 +38,59 @@ async function createNewEvent(): Promise<string> {
   return data.event_id;
 }
 
+async function startInvestigation(page: Page, withResponse: boolean) {
+  const eventId = await createNewEvent();
+  await page.goto("/events?status=new");
+  await expect(page.getByTestId("event-table")).toBeVisible();
+  await expect(page.getByTestId(`event-row-${eventId}`)).toBeVisible({ timeout: 60_000 });
+
+  const previewRequest = page.waitForResponse(response =>
+    new URL(response.url()).pathname === `/api/v1/events/${eventId}/investigation-capability` &&
+    response.request().method() === "GET"
+  );
+  await page.getByTestId(`trigger-investigation-${eventId}`).click();
+  // Ant Design 的 portal 根元素没有布局尺寸，核验用户实际看到的对话框。
+  const dialog = page.getByRole("dialog", { name: "选择调查模式" });
+  await expect(dialog).toBeVisible();
+  const response = await previewRequest;
+  expect(response.status()).toBe(200);
+  const preview = await response.json();
+  expect(preview).toMatchObject({
+    event_id: eventId, can_analyze: true, can_propose_response: true, model_state: "simulated",
+    policy_version: expect.any(String), evidence_version: expect.any(Number),
+  });
+  await expect(dialog.getByRole("radio", { name: /仅分析/ })).toBeChecked();
+  if (withResponse) {
+    const full = dialog.getByRole("radio", { name: /分析并生成处置方案/ });
+    await expect(full).toBeEnabled();
+    await dialog.getByText("分析并生成处置方案", { exact: true }).click();
+    await expect(full).toBeChecked();
+  }
+  const submission = page.waitForResponse(result =>
+    new URL(result.url()).pathname === `/api/v1/events/${eventId}/investigate` &&
+    result.request().method() === "POST"
+  );
+  await dialog.getByRole("button", { name: "开始调查" }).click();
+  const accepted = await submission;
+  expect(accepted.request().postDataJSON()).toMatchObject({
+    include_response_execution: withResponse,
+    generate_report: true,
+    evidence_version: preview.evidence_version,
+    policy_version: preview.policy_version,
+  });
+  expect(accepted.status()).toBe(202);
+  expect(await accepted.json()).toMatchObject({
+    event_id: eventId, task_id: expect.any(String), task_mode: preview.task_mode,
+    include_response_execution: withResponse, generate_report: true,
+  });
+}
+
 test.describe("ISSUE-103 · investigate mode modal", () => {
   test("defaults to analysis-only investigate request", async ({ page }) => {
-    const eventId = await createNewEvent();
-    let capturedBody: Record<string, unknown> | null = null;
-
-    await page.route(`**/api/v1/events/${eventId}/investigate`, async (route) => {
-      capturedBody = route.request().postDataJSON() as Record<string, unknown>;
-      await route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          event_id: eventId,
-          task_id: eventId,
-          status: "new",
-          include_response_execution: false,
-          full_loop_available: true,
-        }),
-      });
-    });
-
-    await page.goto("/events?status=new");
-    await expect(page.getByTestId("event-table")).toBeVisible();
-    await expect(page.getByTestId(`event-row-${eventId}`)).toBeVisible({
-      timeout: 60_000,
-    });
-
-    await page.getByTestId(`trigger-investigation-${eventId}`).click();
-    await expect(page.getByTestId("investigate-mode-modal")).toBeVisible();
-    await page.getByRole("button", { name: "开始调查" }).click();
-
-    await expect.poll(() => capturedBody).not.toBeNull();
-    expect(capturedBody).toMatchObject({
-      include_response_execution: false,
-      generate_report: false,
-    });
+    await startInvestigation(page, false);
   });
 
   test("full-loop selection sends include_response_execution=true", async ({ page }) => {
-    const eventId = await createNewEvent();
-    let capturedBody: Record<string, unknown> | null = null;
-
-    await page.route(`**/api/v1/events/${eventId}/investigate`, async (route) => {
-      capturedBody = route.request().postDataJSON() as Record<string, unknown>;
-      await route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          event_id: eventId,
-          task_id: eventId,
-          status: "new",
-          include_response_execution: true,
-          full_loop_available: true,
-        }),
-      });
-    });
-
-    await page.goto("/events?status=new");
-    await expect(page.getByTestId(`event-row-${eventId}`)).toBeVisible({
-      timeout: 60_000,
-    });
-
-    await page.getByTestId(`trigger-investigation-${eventId}`).click();
-    await expect(page.getByTestId("investigate-mode-modal")).toBeVisible();
-    await page.getByTestId("investigate-mode-full-loop").click();
-    await page.getByRole("button", { name: "开始调查" }).click();
-
-    await expect.poll(() => capturedBody).not.toBeNull();
-    expect(capturedBody).toMatchObject({ include_response_execution: true });
+    await startInvestigation(page, true);
   });
 });

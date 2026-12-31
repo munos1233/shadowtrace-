@@ -1,98 +1,115 @@
-# ShadowTrace 中控生产部署
+# ShadowTrace SOC Core 生产部署
 
-此配置运行单组织、单活探针网关。PostgreSQL 和 Redis 只接入数据网。业务 Web 入口绑定宿主机回环地址，由站点的 HTTPS 入口代理。RK3568 的 TLS 入口单独发布到受管网地址。
+适用于一套独立的单站点 Core。入口是站点 HTTPS 网关，后接本机回环端口的前端 Nginx。浏览器走身份验证，业务审计单独验签。API、PostgreSQL 和 Redis 均不发布宿主端口。默认关闭外部处置、回写、模拟和演示凭据。开发演示用 `infra/docker-compose.yml`，请勿把它叠加进生产栈。
 
-## 身份与设备配置
+## 锁定输入并验收镜像
 
-从 `.env.production.example` 建立站点配置文件。创建 `SOC_RUNTIME_ENV` 指定的运行时配置，按站点设置真实 `LLM_MODE`、`EMBEDDING_MODE` 及对应端点和凭据。保留框架生产模式校验。启用处置时在运行时设置 `ALLOW_XDR_WRITEBACK=true` 和 `BLOCK_LIVE_ACTION_EXECUTION=false`。默认配置停用自动研判和自动处置。发布变更时重启网关与任务进程，使所有进程加载同一份授权清单。
+在受控构建机上使用 Python 3.11、锁定的后端开发依赖、Node、Docker Compose v2.24.4 以上和 OpenSSL。准备好 `pgvector/pgvector:pg16` 与 `redis:7`。从 Core 仓库根执行下列命令。
 
-将 `SOC_AUTH_VERIFY_URL` 指向实际认证服务的 HTTPS 校验端点。`SOC_PUBLIC_ORIGIN` 使用浏览器实际访问的 HTTPS origin。校验服务应根据用户会话或 bearer token 返回 2xx，并在响应头返回可信的 `X-Auth-Subject`、`X-Auth-Roles` 和 `X-Auth-Tenant-Id`。未认证请求返回 401，已认证但未授权请求返回 403。站点 HTTPS 入口负责登录流程。生产 Nginx 从校验响应写入身份头，浏览器请求中的同名头不会进入应用。诊断接口 `/api/v1/ops/health` 需要管理员角色和全设备运维授权。
+```bash
+set -euo pipefail
+PY=backend/.venv/bin/python
+"$PY" -B scripts/release_baseline.py --verify-head
+"$PY" -B scripts/check_migration_revisions.py
+export SOC_IMAGE_TAG="$("$PY" -B scripts/release_baseline.py)"
+bash scripts/check_release_image.sh --build
+```
 
-授权清单格式如下。设备凭据注册表使用同一批设备 ID，每台设备配置独立凭据。探针按 TLS 或 mTLS 模式安装站点 CA。挂载证书和清单前确认中控容器运行账户具备读取权限。
+按[干净检出与交付清单](../docs/CORE_RELEASE.md)核对同一轮的 `SOC_RELEASE_RECORD` 和 `SOC_IMAGE_PASS`。单独出现元数据不能证明成功。归档本次验收日志、源码摘要、后端和前端镜像 ID、数据库与 Redis 镜像摘要，以及相同版本的 `infra/`。部署节点预先导入验收过的镜像并核对 ID。生产 Compose 按 `shadowtrace-core-backend` 和 `shadowtrace-core-frontend` 的同一摘要标签选取本地镜像，禁止现场重新构建。标签相同仍需比对验收报告中的镜像 ID。
+
+单独复跑生产冒烟可用 `"$PY" -B scripts/check_core_production.py "$SOC_IMAGE_TAG"`。脚本创建独立随机项目、一次性卷、临时 TLS 身份校验器和签发者，全程不开放宿主端口。成功时输出 `SOC_PRODUCTION_OK` 并销毁该项目。此验证不接触站点身份提供方、外部模型和真实处置接口。
+
+发行门禁还会执行 `"$PY" -B scripts/check_core_production.py --adapter "$SOC_IMAGE_TAG"`。它在另一个临时项目中离线安装仅供验收的 SDK 包，使用实际代理、生产配置、Beat、worker 和独立数据库，检查采集与去重、未知价格拒绝、租户隔离、白名单、审批轮次、重放及效果读回。成功后输出 `SOC_PRODUCTION_SDK_OK`。外部系统由测试包在内存中模拟。测试包仅装入临时派生镜像，不能用于站点部署。
+
+## 站点配置
+
+将 [站点变量](.env.production.example) 和 [运行配置](runtime.production.env.example) 分别复制到仓库外的 `/etc/shadowtrace/site.env` 和 `/etc/shadowtrace/runtime.env`，只允许部署账户读取。真实密钥、凭据、部署日志及 Compose 渲染结果均不得提交。用固定项目名称并确保宿主环境没有遗留同名站点变量。
+
+- `SOC_POSTGRES_PASSWORD` 使用独立随机密码。`SOC_DATABASE_URL` 格式为 `postgresql+asyncpg://soc:<编码后的密码>@postgres:5432/soc`，必须指向本项目库。已初始化的 PostgreSQL 数据卷需通过数据库流程轮换密码。
+- `SOC_PUBLIC_ORIGIN` 填浏览器的完整 HTTPS 源，含非默认端口，无尾斜杠。站点网关转发到 `127.0.0.1:3000`，支持长连接和 WebSocket，限制允许的 Origin，并落实 Cookie 安全属性与跨站请求防护。
+- `SOC_AUTH_VERIFY_URL` 指向可由前端容器访问的 HTTPS 校验路径，`SOC_AUTH_SERVER_NAME` 必须与该地址的主机名及证书匹配。配置内网 CA 时将含所需系统根的完整 CA 包只读挂载到前端 `/etc/ssl/certs/ca-certificates.crt`。校验器从登录 Cookie 或 Bearer 凭据验证身份。未登录返回 401，未授权返回 403。成功返回 2xx 和 `X-Auth-Subject`、`X-Auth-Roles`、`X-Auth-Tenant-Id`，可附 `X-Auth-Display-Name`。角色以英文逗号分隔。浏览器 Socket.IO 使用同源会话 Cookie。仅校验器返回的身份头进入 API。
+- 默认 `SOC_PROXY_SUBNET=172.29.73.0/24`、`SOC_PROXY_IP=172.29.73.10`。如有冲突，配套调整为独立网段及其中一个固定地址。后端信任列表只含该代理地址。限制 Docker 管理权限和非授权容器入网。
+- 在运行配置中填写实际模型 ID、供应商密钥和端点。向量服务按示例设置基地址，客户端另加 `/v1/embeddings`。验证模型连通性、维度、知识和剧本发布状态前，不接受自动研判流量。演示数据回退和开发令牌保持关闭。
+- 默认使用 `trusted_audit`、`live` 工具与 `disabled` 处置，保持只读。旧 HTTP 配置即使具备 HTTPS 地址与凭据，也不能凭此向研判、审批或操作目录声明处置能力。
+
+## 可选的 SDK 接入
+
+每套实例可选择一个经审查的 [Adapter SDK v1](../backend/app/adapters/sdk.py) 扩展，固定产品、组织与连接器。扩展代码在服务进程内运行，具备服务本身的权限。先在独立适配仓锁定扩展发行包及依赖摘要，基于已验收的 Core 后端镜像构建派生镜像。安装到镜像的 `/app/.venv`，保留 UID 10001、入口及 Core 文件。禁止在站点动态安装、挂载可执行脚本或由请求指定模块。
+
+Core 原版不包含平台扩展。派生发行版必须另用唯一摘要标签与同版前端配套，保留原镜像，归档上游摘要、扩展摘要及两份镜像 ID。在隔离环境复跑 Core 门禁和扩展契约测试，使用派生版的 `SOC_IMAGE_TAG` 启动同一套 Compose。迁移、API、worker 和 beat 共用一个后端镜像。构造函数不得访问网络，健康回调只能读取本地缓存，跨进程的观测同步由适配仓实现。不得仅因 worker 能连通就向 API 报告在线。
+
+以下为只读接入示例。将选项写入站点的 `site.env`。示例要求镜像已安装发行包 `shadowtrace-adapter-portlab==1.0.0`，且 `shadowtrace.adapters.v1` 组仅有一个名为 `portlab` 的入口点。替换成实际发行名、精确版本和授权范围。入口点重复、缺失或版本不符应停止启动。
+
+```dotenv
+SOC_SOURCE_MODE=adapter
+SOC_ADAPTER_NAME=portlab
+SOC_ADAPTER_VERSION=1.0.0
+SOC_ADAPTER_TENANT=org-a
+SOC_ADAPTER_CONNECTOR=portlab-main
+SOC_INGESTION_SCHEDULER_ENABLED=true
+SOC_ADAPTER_OPERATIONS=
+SOC_DISPOSITION_MODE=disabled
+SOC_DISPOSITION_ADAPTER_KIND=disabled
+SOC_ALLOW_LIVE_SIDE_EFFECTS=false
+SOC_ALLOW_XDR_WRITEBACK=false
+SOC_BLOCK_LIVE_ACTION_EXECUTION=true
+```
+
+beat 默认每 60 秒向 `ingestion` 队列派发 `shadowtrace.poll_sources`，间隔可在 `runtime.env` 中用 `INGESTION_POLL_INTERVAL_S` 调整。worker 按已声明的对象类型拉取，每页 50 条。使用本组织账号检查 `GET /api/v1/connectors`，回放同一页确认游标与事件去重，再检查 `GET /api/v1/events/{event_id}/investigation-capability`。只读模式的 `response_operations` 应为空。其他组织不能看到该连接器。
+
+自动调查默认关闭。启用前确认接入范围、模型服务、主备价格和预算策略，在站点环境文件中设置 `SOC_AUTO_INVESTIGATE_ENABLED=true`，并同步重建 API、worker 与 beat。Compose 显式传入此开关，仅修改 runtime.env 中的 AUTO_INVESTIGATE_ENABLED 不会生效。核验入库审计中记录的准入或跳过原因，未知价格必须跳过。此开关不启用自动处置，保留人工审批。
+
+站点授权真实处置前，须在隔离环境核验人工审批、同范围绑定、幂等查单及独立读回。部署时成对指定 `SOC_DISPOSITION_MODE=live_xdr` 和 `SOC_DISPOSITION_ADAPTER_KIND=adapter`，在 `SOC_ADAPTER_OPERATIONS` 中逐项列出批准的操作码，用英文逗号分隔。仅在放行时同时设置 `SOC_ALLOW_LIVE_SIDE_EFFECTS=true`、`SOC_ALLOW_XDR_WRITEBACK=true` 和 `SOC_BLOCK_LIVE_ACTION_EXECUTION=false`。来源保持只读，自动处置保持关闭。验证未授权操作、健康过期、读回缺失都不能变成已确认。核对 `investigation` 队列的 outbox 定时任务，默认每 5 秒调度。升级或撤销权限前冻结新下发，逐一核实在途任务与迟到回执。
+
+## 接入业务审计
+
+使用 `docker-compose.audit.yml` 叠加时，`SOC_AUDIT_DIRECTORY` 指向只包含 `issuers.json` 的目录。仅后端进程只读挂载，UID/GID 均为 10001。可将目录设置为管理员所有、组 10001、权限 0750，文件 0640。按 [Authority](../backend/app/audit_export/contract.py) 为每个真实签发者分配独立的 32 字节随机密钥，使用 64 位十六进制编码。下面的占位文本故意不能直接启用。
 
 ```json
 {
-  "tenant_id": "ohos",
-  "devices": ["rk3568-a", "rk3568-b"],
-  "subjects": {
-    "analyst-a": {"read": ["rk3568-a"]},
-    "approver-a": {"read": ["rk3568-a"], "respond": ["rk3568-a"], "evidence": ["rk3568-a"]},
-    "ops-a": {"read": ["rk3568-a", "rk3568-b"], "ops": true}
+  "erp": {
+    "tenant_id": "org-a",
+    "key_hex": "<由站点安全生成和分发>",
+    "products": ["account_audit", "business_audit"],
+    "devices": ["terminal-01"]
   }
 }
 ```
 
-旧探针事件的来源组织是 `ohos`。沿用此组织 ID 可继续查看该组织的存量记录。采用新组织 ID 时，先在隔离环境核对旧记录归属，再迁移可信来源数据。此配置关闭跨设备全局搜索、聚合统计和广播。
+只授权实际签发范围。仅在组织确认多个签发者复用相同账号空间后共享 `audit_realm`。通过 [签发端](../backend/app/audit_export/producer.py) 发送至 `POST /api/v1/ingestion/trusted-audit`，校准两端时钟。未挂载注册表时此入口保持不可用。正常提交返回 202，重复提交应返回相同的 `source_record_id` 和 `duplicate=true`。注册表更换用目录内原子替换。
 
-## 锁定发行输入
+授权签发进程会话绑定时，签发者必须有 `account_audit` 和 `bind_sessions=true`。新站点按真实授权设置非空的 `identity_namespaces` 列表，仅允许相应命名空间的 v2 身份。已有绑定授权但未配置命名空间的签发者沿用 v1。迁移期间需双收时显式设置 `accept_legacy_bindings=true`，完成后移除该选项并保留命名空间。
 
-每次发布先在 `soc/` 执行下面的检查。准备 Git、Python 3.11 的后端开发依赖、Node 和 Docker，本机需已有 `pgvector/pgvector:pg16`。测试用的 Python 默认在 `backend/.venv/bin/python`，也可设置 `SOC_TEST_PYTHON` 为绝对路径。双树联合验收先将环境变量 `SOC_PEER` 设为另一工作树的 `soc/` 绝对路径，镜像脚本会在冻结前和验收后比较文件内容、执行位及两边的发行锁。单树发行可不设。
+## 迁移、启动和恢复
 
-```bash
-set -e
-python3 scripts/check_migration_revisions.py
-python3 scripts/release_baseline.py
-bash scripts/check_release_image.sh --build
-SOC_IMAGE_TAG=$(python3 scripts/release_baseline.py)
-export SOC_IMAGE_TAG
-cd infra
-```
+**禁止将 Core 迁移直接用于其他发行分支的库。** `0070_drop_probe_adaptation` 删除专用表、列和索引且禁止直接降级。新站点使用空库。升级仅面向已核实的独立 Core 数据卷，先在隔离环境验证恢复并升级。迁移读回不通过时停止发布，保留现场，禁止手工改写版本号。
 
-只有出现 `SOC_IMAGE_PASS` 才使用本次构建。记录摘要和前后端镜像 ID。验收脚本对冻结目录执行契约检查，构建两张镜像，直接按镜像 ID 校验后端文件、迁移、跨组件回放和前端产物。重复验收已构建镜像时省略 `--build`。现场目录保留的 `local` 标签只用于兼容旧流程。发行时显式指定摘要标签，禁止重新构建或在验收后改标。迁移、网关、worker、beat 共用一张后端镜像。
-
-摘要纳入源码、依赖锁、测试、契约、生产与审计配置模板、八份静态资源，覆盖 Git 未跟踪且未忽略的发行文件。现场配置、密钥、运行状态和评测产物另行管理。发布前检查新增文件均已纳入交付。预期的源码变更经审查后，用 `python3 scripts/release_baseline.py --candidate` 得到待审核值，更新 `infra/release-baseline.sha256` 并重新验收。不要用更新摘要处理未查明的差异。摘要表示输入版本，部署时还需核对实测镜像 ID。
-
-## 迁移门禁
-
-唯一审核目标保存在 [release-head](../backend/migrations/release-head)。新增迁移时先审查迁移和数据回填范围，再一并更新目标、读回检查及回归夹具，最后冻结摘要。禁止从当前库反写目标、绕过校验直接盖章，或以首个迁移头作为目标。
-
-- 源码门禁按实际发行文件检查编号长度、重复编号、缺失祖先、环和唯一头。镜像门禁分别从冻结源码和后端镜像解析 Alembic 迁移图，要求唯一头与审核目标一致。
-- 生产 Compose 的 `migrate` 运行 `python -m app.db.release_migration --upgrade`。只允许单个迁移者。完成时在提交前检查数据库版本、调查工作日志、身份和评分字段以及历史索引。失败时后端依赖条件不成立。0044 含自动提交的并发索引，整条历史迁移不可假设为单次原子操作。
-- 在 `soc/infra` 可用下列命令离线读取已验收镜像的目标，不连接现场数据库。
+从仓库根或同版发行包运行。下例使用原版 Core 并启用签名业务审计。使用 SDK 派生版时将第一条 `export` 改为对应的已验收派生摘要。无签发者的站点移除最后一个 `-f` 选项。
 
 ```bash
-docker run --pull=never --rm --network none --entrypoint python \
-  "shadowtrace-core-backend:${SOC_IMAGE_TAG:?}" -B -m app.db.release_migration --check
+set -euo pipefail
+export SOC_IMAGE_TAG="$(cat infra/release-baseline.sha256)"
+stack=(docker compose --env-file /etc/shadowtrace/site.env
+       -p shadowtrace-core -f infra/docker-compose.production.yml
+       -f infra/docker-compose.audit.yml)
+"${stack[@]}" config --quiet
+"${stack[@]}" up -d --no-build --pull never --wait --wait-timeout 240
+"${stack[@]}" ps -a
+"${stack[@]}" exec -T backend curl -fsS http://127.0.0.1:8000/api/v1/ready
+"${stack[@]}" exec -T worker python -m celery -A app.core.celery_app inspect active_queues
 ```
 
-## 启动已验收的版本
+验收时 `migrate` 应以 0 退出，API 就绪返回 `{"status":"ok"}`，worker 监听 `investigation` 和 `ingestion`，beat 持续运行。外部 `/health` 仅表示前端存活。用站点登录验证 `/api/v1/ops/correlation` 未登录、只读用户、管理员依次返回 401、403、200，再核验签名审计入库和检测结果。API、worker、beat 更新时同步切换版本，避免旧 worker 处理新任务。
 
-以下命令在 `soc/infra` 运行。
-
-```bash
-: "${SOC_IMAGE_TAG:?先完成发行校验并导出镜像标签}"
-docker compose --env-file .env.production -f docker-compose.production.yml config --quiet
-docker compose --env-file .env.production -f docker-compose.production.yml up -d --no-build --pull never
-```
-
-配置校验后应看到数据库迁移服务成功退出，后端就绪接口返回 `{"status":"ok"}`。在站点认证完成后核对至少两个只授权各自设备的操作者。在设备列表、事件列表、审批和证据下载上分别校验。切换证书或认证服务后再次重复上述验证。
-
-## 备份恢复演练
-
-从旧库升级到已审核的发行目标前，保存上一版前后端镜像 ID 和站点配置，冻结写入与处置，备份数据库和状态卷。先在副本升级，待关联队列排空后确认旧案可查修订，设备授权范围、证据和待处置数量符合预期。若需回退，停止新版本全部写入进程，使用同一时点的旧库、卷和旧镜像恢复。单独降级表结构不能反向合并已重算的案件。切换后新增的记录需要另行核对并按业务 ID 补传，禁止重放未知结果的处置。
-
-0065 按当前探针案件引用的执行观察入队。0066 至 0069 按租户、账号和会话为历史审计安排重算，补齐设备身份范围、风险投影、人工工作日志和历史索引，并重置影子消费游标。迁移成功后仍需等待业务重算完成。迁移前停止旧版写入进程，迁移后只启动新版本的关联消费者。后端进程启动时会启动 `CorrelationWorker`。未重算的旧案暂不作为现行证据，历史研判按原案件版本保留。保持业务写入和处置冻结，在数据库副本上检查下列结果，再对正式升级核对相同指标。
-
-```sql
-SELECT version_num FROM alembic_version;
-SELECT count(*) FILTER (WHERE ready_at IS NOT NULL) AS pending,
-       count(*) FILTER (WHERE ready_at IS NOT NULL AND attempts > 0) AS retrying
-FROM correlation_entry;
-SELECT count(*) AS unchecked
-FROM probe_incident
-WHERE NOT (timeline @> '[{"relation_code":"execution","execution_status":"observed"}]'::jsonb);
-```
-
-版本查询必须只返回一行，且等于已验收镜像的 `--check` 输出。冻结写入且重算完成后，`pending`、`retrying`、`unchecked` 均为 0。队列有退避时不能把单次无就绪项视作完成。如果 `unchecked` 不归零，按租户、设备和观察 ID 核对原证据与投影失败记录。缺失观察需先从受信备份恢复，不能直接删案或补写可信标记。见[本批升级验收](../docs/SOC_P0_1_2_CHAIN_VERDICT_2026-12-20.md)。
-
-应用数据的权威来源是 PostgreSQL。IOC 等网关本地状态还使用 `probe_state` 卷。将数据库转储、该卷和站点配置备份分别加密保管。证书私钥与设备凭据使用站点密钥管理流程。演练期间通过已建立的 HTTPS 运维通道访问；恢复目标使用独立实例，保持处置冻结。
+升级前关闭入口并排空任务，停止旧 beat、API、worker，备份数据库和停写后的 Redis 数据卷。加密保留旧配置、发行物及验收记录。使用独立项目和新建空库演练备份恢复，示例中的 `restore` 数组指向仅用于恢复演练的隔离 Compose 项目。
 
 ```bash
 umask 077
-docker compose --env-file .env.production -f docker-compose.production.yml \
-  exec -T postgres pg_dump -U soc -d soc -Fc > soc-backup.dump
-pg_restore --exit-on-error --single-transaction --no-owner --no-privileges \
-  --dbname="$SOC_RESTORE_TEST_URL" soc-backup.dump
+"${stack[@]}" exec -T postgres pg_dump -U soc -Fc soc > "$BACKUP_DIR/core.dump"
+"${restore[@]}" exec -T postgres pg_restore -U soc -d soc --exit-on-error --single-transaction < "$BACKUP_DIR/core.dump"
+"${restore[@]}" run --rm --no-deps migrate
 ```
 
-对比恢复前后的迁移版本、设备观测、处置 outbox 与回执行数。至少抽查一条超过 64 项的完整清单、一条带证据 SHA-256 的回执和一条结果未知的命令。恢复后使用只读账号验证设备授权，并确认结果未知的处置没有再次发送。
+遇到 `CORE_LEGACY_EVIDENCE` 时停止升级。含设备证据或未完成设备命令的旧库需要先用原系统完成核账、归档和数据转换，保留原库。发行验证仅在一次性恢复副本中删除测试自己注入的模拟回执。请勿在站点数据库复用该操作。
+
+复核迁移头、记录计数、案件历史、未完成任务和处置回执。升级失败时用旧发行物及同一时间点的数据库、Redis 快照恢复到独立卷，核对一致性后切换入口。对外部处置先读回真实状态，禁止盲目重发。不要删除旧卷来尝试修复迁移错误。

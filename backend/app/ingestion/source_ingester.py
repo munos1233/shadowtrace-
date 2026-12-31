@@ -57,6 +57,7 @@ def _schedule_cross_domain(session_factory: async_sessionmaker[AsyncSession]) ->
     except Exception:
         logger.exception("跨域案件未能排入，来源提交结果保持不变")
 
+
 SUPPORTED_SCHEMA_VERSIONS = frozenset({"1"})
 _EVENT_SOURCE_TYPES = (SourceIncident, SourceAlert)
 _SUPPORTING_SOURCE_TYPES = (SourceAsset, SourceLog)
@@ -167,8 +168,12 @@ class SourceIngester:
     ) -> None:
         self._events = event_service
         self._session_factory = session_factory
-        self._source_mode = source_mode or get_settings().source_mode
-        self._supported_schema_versions = supported_schema_versions
+        self._source_mode = (source_mode or get_settings().source_mode).strip().lower()
+        self._supported_schema_versions = (
+            supported_schema_versions | {"2"}
+            if self._source_mode == "adapter"
+            else supported_schema_versions
+        )
         self._evidence_projection = evidence_projection or EvidenceProjection(session_factory)
         if behavior_observation_projection is not None:
             self._behavior_observation = behavior_observation_projection
@@ -250,13 +255,11 @@ class SourceIngester:
                 }
             )
             await self._mark_adapter_status(
-                adapter.name,
+                adapter,
                 health,
                 error_category="connector_unavailable",
             )
-            connector_ids = {
-                row.connector_id for row in await self._adapter_connectors(adapter.name)
-            }
+            connector_ids = {row.connector_id for row in await self._adapter_connectors(adapter)}
             for kind in kinds:
                 for connector_id in connector_ids:
                     await self._mark_kind_checkpoint(
@@ -285,18 +288,23 @@ class SourceIngester:
                 }
             )
             await self._mark_adapter_status(
-                adapter.name,
+                adapter,
                 ConnectorStatus.DEGRADED,
                 error_category="adapter_unavailable",
             )
             return aggregate
 
         await self._mark_adapter_status(
-            adapter.name,
+            adapter,
             ConnectorStatus.ONLINE,
             error_category="",
         )
-        connector_ids = {row.connector_id for row in await self._adapter_connectors(adapter.name)}
+        scope = getattr(adapter, "connector_scope", None)
+        connector_ids = (
+            {scope}
+            if scope
+            else {row.connector_id for row in await self._adapter_connectors(adapter)}
+        )
         for kind in kinds:
             result = await self._poll_kind(
                 adapter,
@@ -790,6 +798,13 @@ class SourceIngester:
                     .with_for_update()
                 )
                 if existing is not None:
+                    from app.audit_export.identity import ADAPTER_OBSERVATION
+
+                    if (
+                        ADAPTER_OBSERVATION in (existing.source_object_type, ref.source_object_type)
+                        and existing.source_object_type != ref.source_object_type
+                    ):
+                        raise ValueError("adapter_observation_type_conflict")
                     if not should_apply_source_update(
                         stored_updated_at=existing.current_source_updated_at,
                         stored_token=existing.current_concurrency_token,
@@ -853,7 +868,37 @@ class SourceIngester:
     ) -> bool:
         async with self._session_factory() as session:
             async with session.begin():
-                existing = await session.get(orm.SourceConnector, item.connector_id)
+                existing = await session.get(
+                    orm.SourceConnector, item.connector_id, with_for_update=True
+                )
+                if existing and self._source_mode == "mock_xdr":
+                    old = existing.connector_metadata or {}
+                    tenant = item.metadata.get("source_tenant_id")
+                    if (
+                        existing.source_product != item.source_product
+                        or old.get("ingestion_adapter") not in (None, adapter_name)
+                        or (tenant and old.get("source_tenant_id") not in (None, tenant))
+                    ):
+                        raise ValueError("mock_connector_conflict")
+                    if tenant and not old.get("source_tenant_id"):
+                        other = await session.scalar(
+                            select(orm.SourceObject.source_record_id)
+                            .where(
+                                orm.SourceObject.connector_id == item.connector_id,
+                                orm.SourceObject.source_tenant_id != tenant,
+                            )
+                            .limit(1)
+                        )
+                        if other:
+                            raise ValueError("mock_connector_conflict")
+                if existing and self._source_mode == "adapter":
+                    old = existing.connector_metadata or {}
+                    if (
+                        existing.source_product != item.source_product
+                        or old.get("ingestion_adapter") != adapter_name
+                        or old.get("source_tenant_id") != item.metadata.get("source_tenant_id")
+                    ):
+                        raise ValueError("adapter_connector_conflict")
                 duplicate = existing is not None
                 row = existing or orm.SourceConnector(
                     connector_id=item.connector_id,
@@ -1060,12 +1105,12 @@ class SourceIngester:
 
     async def _mark_adapter_status(
         self,
-        adapter_name: str,
+        adapter: BaseSourceAdapter,
         status: ConnectorStatus,
         *,
         error_category: str,
     ) -> None:
-        rows = await self._adapter_connectors(adapter_name)
+        rows = await self._adapter_connectors(adapter)
         await self._mark_connectors(
             {row.connector_id for row in rows},
             status,
@@ -1146,10 +1191,20 @@ class SourceIngester:
                 raise TypeError("list_connectors must return SourceConnector items")
             await self._persist_connector(connector, adapter_name=adapter.name)
 
-    async def _adapter_connectors(self, adapter_name: str) -> list[orm.SourceConnector]:
+    async def _adapter_connectors(self, adapter: BaseSourceAdapter) -> list[orm.SourceConnector]:
+        # 旧组织或同产品其他实例的健康和断点不能由本次轮询刷新。
+        from app.adapters.extension import ScopedSource
+
+        row = orm.SourceConnector
+        stmt = select(row).where(row.connector_metadata["ingestion_adapter"].astext == adapter.name)
+        if isinstance(adapter, ScopedSource):
+            stmt = stmt.where(
+                row.connector_id == adapter.scope.connector_id,
+                row.source_product == adapter.scope.source_product,
+                row.connector_metadata["source_tenant_id"].astext == adapter.scope.source_tenant_id,
+            )
         async with self._session_factory() as session:
-            rows = (await session.scalars(select(orm.SourceConnector))).all()
-            return [row for row in rows if _row_matches_adapter(row, adapter_name)]
+            return list((await session.scalars(stmt)).all())
 
     async def _reject_page(
         self,
@@ -1388,11 +1443,6 @@ def _supporting_projection(item: SourceAsset | SourceLog) -> dict[str, Any]:
         }.get(device_source, device_source or "log")
         projected.setdefault("channel", channel)
     return projected
-
-
-def _row_matches_adapter(row: orm.SourceConnector, adapter_name: str) -> bool:
-    metadata = row.connector_metadata or {}
-    return metadata.get("ingestion_adapter") == adapter_name
 
 
 def _event_type(normalized: dict[str, Any], item: SourceIncident | SourceAlert) -> EventType:

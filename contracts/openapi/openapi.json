@@ -80,6 +80,103 @@
         }
       }
     },
+    "/api/v1/ops/correlation": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Correlation",
+        "description": "按需读取关联积压，不等待模型或其他健康探测。",
+        "operationId": "correlation_api_v1_ops_correlation_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Correlation Api V1 Ops Correlation Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ops/correlation/weak/{note_id}": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Weak References",
+        "operationId": "weak_references_api_v1_ops_correlation_weak__note_id__get",
+        "parameters": [
+          {
+            "name": "note_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Note Id"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Weak References Api V1 Ops Correlation Weak  Note Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ops/health": {
       "get": {
         "tags": [
@@ -351,8 +448,8 @@
         "tags": [
           "events"
         ],
-        "summary": "List Raw Probe Sources",
-        "operationId": "list_raw_probe_sources_api_v1_events_raw_sources_get",
+        "summary": "List Raw Sources",
+        "operationId": "list_raw_sources_api_v1_events_raw_sources_get",
         "parameters": [
           {
             "name": "page",
@@ -885,6 +982,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/{event_id}/investigation-capability": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Get Investigation Capability",
+        "operationId": "get_investigation_capability_api_v1_events__event_id__investigation_capability_get",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvestigationCapability"
                 }
               }
             }
@@ -2089,6 +2228,25 @@
               ],
               "title": "Event Id"
             }
+          },
+          {
+            "name": "queue_snapshot",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 32,
+                  "maxLength": 32,
+                  "pattern": "^[A-Za-z0-9_-]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Queue Snapshot"
+            }
           }
         ],
         "responses": {
@@ -2149,6 +2307,107 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Update Work Api V1 Incidents  Incident Id  Work Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/incidents/behavior-coverage": {
+      "get": {
+        "summary": "Get Behavior Coverage",
+        "description": "按当前组织汇总账号、业务、上传、模型和影子规则状态。",
+        "operationId": "get_behavior_coverage_api_v1_incidents_behavior_coverage_get",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Device"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Behavior Coverage Api V1 Incidents Behavior Coverage Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/incidents/audit-health": {
+      "get": {
+        "summary": "Get Audit Health",
+        "operationId": "get_audit_health_api_v1_incidents_audit_health_get",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Device"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Audit Health Api V1 Incidents Audit Health Get"
                 }
               }
             }
@@ -2272,6 +2531,36 @@
               "default": 50,
               "title": "Weak Limit"
             }
+          },
+          {
+            "name": "background_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 2147483647,
+              "minimum": 1,
+              "default": 1,
+              "title": "Background Page"
+            }
+          },
+          {
+            "name": "context_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 9223372036854775807,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Context Version"
+            }
           }
         ],
         "responses": {
@@ -2322,6 +2611,88 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/IncidentDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/incidents/{incident_id}/work-history": {
+      "get": {
+        "summary": "Get Work History",
+        "operationId": "get_work_history_api_v1_incidents__incident_id__work_history_get",
+        "parameters": [
+          {
+            "name": "incident_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Incident Id"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "Version"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 2147483647,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Work History Api V1 Incidents  Incident Id  Work History Get"
                 }
               }
             }
@@ -2454,7 +2825,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "title": "Response Pending Sources Api V1 Incidents Pending  Batch Id  Get"
+                }
               }
             }
           },
@@ -2492,9 +2865,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Read Model Review Api V1 Incidents  Incident Id  Model Review Get"
+                  "$ref": "#/components/schemas/ReviewView"
                 }
               }
             }
@@ -2541,9 +2912,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Confirm Model Review Api V1 Incidents  Incident Id  Model Review Post"
+                  "$ref": "#/components/schemas/ReviewView"
                 }
               }
             }
@@ -3942,94 +4311,6 @@
         }
       }
     },
-    "/api/v1/connectors/{device_id}/collector-gaps": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Collector Gaps",
-        "operationId": "probe_collector_gaps_api_v1_connectors__device_id__collector_gaps_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Collector Gaps Api V1 Connectors  Device Id  Collector Gaps Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/collection-coverage": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Collection Coverage",
-        "operationId": "probe_collection_coverage_api_v1_connectors__device_id__collection_coverage_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Collection Coverage Api V1 Connectors  Device Id  Collection Coverage Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/connectors": {
       "get": {
         "tags": [
@@ -4044,502 +4325,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ConnectorsResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/operations": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Operations",
-        "operationId": "probe_operations_api_v1_connectors__device_id__operations_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          },
-          {
-            "name": "event_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Event Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Operations Api V1 Connectors  Device Id  Operations Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/inventory": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Inventory",
-        "operationId": "probe_inventory_api_v1_connectors__device_id__inventory_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Inventory Api V1 Connectors  Device Id  Inventory Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/net-snapshot": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Net Snapshot",
-        "operationId": "probe_net_snapshot_api_v1_connectors__device_id__net_snapshot_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Net Snapshot Api V1 Connectors  Device Id  Net Snapshot Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/receipts": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Receipts",
-        "operationId": "probe_receipts_api_v1_connectors__device_id__receipts_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Receipts Api V1 Connectors  Device Id  Receipts Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/receipts/{command_id}/artifacts/{artifact_id}/download": {
-      "post": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Download Probe Evidence",
-        "operationId": "download_probe_evidence_api_v1_connectors__device_id__receipts__command_id__artifacts__artifact_id__download_post",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "title": "Device Id"
-            }
-          },
-          {
-            "name": "command_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "title": "Command Id"
-            }
-          },
-          {
-            "name": "artifact_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Artifact Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/evidence/{artifact_id}/legal-hold": {
-      "post": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Set Evidence Legal Hold",
-        "description": "P1-13：保全例外——置位后过期不回收、下载窗口过期仍可取证。",
-        "operationId": "set_evidence_legal_hold_api_v1_connectors__device_id__evidence__artifact_id__legal_hold_post",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "title": "Device Id"
-            }
-          },
-          {
-            "name": "artifact_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Artifact Id"
-            }
-          },
-          {
-            "name": "hold",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Hold"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Set Evidence Legal Hold Api V1 Connectors  Device Id  Evidence  Artifact Id  Legal Hold Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/evidence/{artifact_id}/handoff": {
-      "post": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Confirm Evidence Handoff",
-        "description": "P1-13：客户端显式确认接管已下载制品（下载≠交接完成）。\n\n须核对对象归属（制品属该路由设备）与主体证据授权，再推进 handed_off；\n未登记/不归属/无授权一律拒绝，不得仅凭 artifact_id 更新账本。",
-        "operationId": "confirm_evidence_handoff_api_v1_connectors__device_id__evidence__artifact_id__handoff_post",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "title": "Device Id"
-            }
-          },
-          {
-            "name": "artifact_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Artifact Id"
-            }
-          },
-          {
-            "name": "download_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{32}$"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Download Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Confirm Evidence Handoff Api V1 Connectors  Device Id  Evidence  Artifact Id  Handoff Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/evidence-manifest": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Evidence Manifest",
-        "description": "P1-13：签名制品清单 + 空间预警（只读，跨设备运营审计）。\n\nF1：配置授权清单时仅返回主体有读授权设备的制品（守卫已要求非空 read grants）。",
-        "operationId": "evidence_manifest_api_v1_connectors_evidence_manifest_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Evidence Manifest Api V1 Connectors Evidence Manifest Get"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connectors/{device_id}/verification": {
-      "get": {
-        "tags": [
-          "connectors"
-        ],
-        "summary": "Probe Verification",
-        "operationId": "probe_verification_api_v1_connectors__device_id__verification_get",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Device Id"
-            }
-          },
-          {
-            "name": "command_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Command Id"
-            }
-          },
-          {
-            "name": "event_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Event Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Probe Verification Api V1 Connectors  Device Id  Verification Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -4832,7 +4617,7 @@
           "platform"
         ],
         "summary": "Get Task",
-        "description": "Return Celery task state for an investigation dispatched via ``TASK_MODE=celery``.",
+        "description": "按任务号核对当前轮次。过期任务号和越权请求均返回 404。",
         "operationId": "get_task_api_v1_tasks__task_id__get",
         "parameters": [
           {
@@ -4842,6 +4627,49 @@
             "schema": {
               "type": "string",
               "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/investigation-intents/{intent_id}": {
+      "get": {
+        "tags": [
+          "platform"
+        ],
+        "summary": "Get Investigation Progress",
+        "description": "跟踪同一意图的当前轮次。只返回进度与业务状态。",
+        "operationId": "get_investigation_progress_api_v1_investigation_intents__intent_id__get",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Intent Id"
             }
           }
         ],
@@ -5193,84 +5021,6 @@
         }
       }
     },
-    "/api/v1/events/{event_id}/probe-timeline": {
-      "get": {
-        "summary": "Get Probe Timeline",
-        "operationId": "get_probe_timeline_api_v1_events__event_id__probe_timeline_get",
-        "parameters": [
-          {
-            "name": "event_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Event Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProbeTimelineResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/source-records/{source_record_id}/probe-timeline": {
-      "get": {
-        "summary": "Get Source Timeline",
-        "operationId": "get_source_timeline_api_v1_source_records__source_record_id__probe_timeline_get",
-        "parameters": [
-          {
-            "name": "source_record_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Source Record Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProbeTimelineResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/events/{event_id}/timeline": {
       "get": {
         "summary": "Get Timeline",
@@ -5294,96 +5044,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AttackStoryline"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/events/{event_id}/evidence-reviews": {
-      "get": {
-        "summary": "Read Reviews",
-        "operationId": "read_reviews_api_v1_events__event_id__evidence_reviews_get",
-        "parameters": [
-          {
-            "name": "event_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Event Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Read Reviews Api V1 Events  Event Id  Evidence Reviews Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "summary": "Create Review",
-        "operationId": "create_review_api_v1_events__event_id__evidence_reviews_post",
-        "parameters": [
-          {
-            "name": "event_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Event Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReviewRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Create Review Api V1 Events  Event Id  Evidence Reviews Post"
                 }
               }
             }
@@ -6070,65 +5730,6 @@
         "title": "ActionStatus",
         "description": "Action lifecycle state (11 states)."
       },
-      "Activity": {
-        "properties": {
-          "event_id": {
-            "type": "string",
-            "title": "Event Id"
-          },
-          "reason": {
-            "type": "string",
-            "title": "Reason"
-          },
-          "first_ms": {
-            "type": "integer",
-            "title": "First Ms"
-          },
-          "last_ms": {
-            "type": "integer",
-            "title": "Last Ms"
-          },
-          "counts": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "type": "object",
-            "title": "Counts"
-          },
-          "evidence_truncated": {
-            "type": "boolean",
-            "title": "Evidence Truncated"
-          },
-          "claimed": {
-            "type": "integer",
-            "title": "Claimed"
-          },
-          "matched_objects": {
-            "type": "integer",
-            "title": "Matched Objects"
-          },
-          "references": {
-            "items": {
-              "$ref": "#/components/schemas/Representative"
-            },
-            "type": "array",
-            "title": "References"
-          }
-        },
-        "type": "object",
-        "required": [
-          "event_id",
-          "reason",
-          "first_ms",
-          "last_ms",
-          "counts",
-          "evidence_truncated",
-          "claimed",
-          "matched_objects",
-          "references"
-        ],
-        "title": "Activity"
-      },
       "AlertGroup": {
         "properties": {
           "group_id": {
@@ -6260,6 +5861,82 @@
           "items"
         ],
         "title": "AlertGroupPage"
+      },
+      "AssessmentView": {
+        "properties": {
+          "model_name": {
+            "type": "string",
+            "title": "Model Name"
+          },
+          "simulated": {
+            "type": "boolean",
+            "title": "Simulated"
+          },
+          "actor": {
+            "type": "string",
+            "title": "Actor"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "conclusion": {
+            "type": "string",
+            "enum": [
+              "insufficient",
+              "suspicious",
+              "likely_benign"
+            ],
+            "title": "Conclusion"
+          },
+          "explanation": {
+            "type": "string",
+            "title": "Explanation"
+          },
+          "alternative": {
+            "type": "string",
+            "title": "Alternative"
+          },
+          "next_check": {
+            "type": "string",
+            "title": "Next Check"
+          },
+          "references": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "References"
+          },
+          "evidence_fingerprint": {
+            "type": "string",
+            "title": "Evidence Fingerprint"
+          },
+          "case_version": {
+            "type": "string",
+            "title": "Case Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "model_name",
+          "simulated",
+          "actor",
+          "reason",
+          "created_at",
+          "conclusion",
+          "explanation",
+          "alternative",
+          "next_check",
+          "references",
+          "evidence_fingerprint",
+          "case_version"
+        ],
+        "title": "AssessmentView"
       },
       "AttackStoryline": {
         "properties": {
@@ -7064,6 +6741,16 @@
             "title": "Reinvestigate Started",
             "default": false
           },
+          "investigation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InvestigateResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "side_effects": {
             "items": {
               "type": "string"
@@ -7095,7 +6782,6 @@
         "properties": {
           "confirm": {
             "type": "boolean",
-            "const": true,
             "title": "Confirm"
           },
           "fingerprint": {
@@ -7104,23 +6790,24 @@
             "title": "Fingerprint"
           },
           "case_version": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,18}$",
             "title": "Case Version"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "confirm",
-          "fingerprint"
+          "fingerprint",
+          "case_version",
+          "reason"
         ],
         "title": "ConfirmModelReview"
       },
@@ -7170,6 +6857,21 @@
             "type": "object",
             "title": "Capabilities"
           },
+          "configured": {
+            "type": "boolean",
+            "title": "Configured",
+            "default": false
+          },
+          "online": {
+            "type": "boolean",
+            "title": "Online",
+            "default": false
+          },
+          "simulated": {
+            "type": "boolean",
+            "title": "Simulated",
+            "default": false
+          },
           "disposition_policy_default": {
             "anyOf": [
               {
@@ -7214,6 +6916,17 @@
             ],
             "title": "Last Command Status"
           },
+          "last_command_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Command At Ms"
+          },
           "uptime_sec": {
             "anyOf": [
               {
@@ -7224,6 +6937,28 @@
               }
             ],
             "title": "Uptime Sec"
+          },
+          "os_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Os Version"
+          },
+          "probe_build_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probe Build Version"
           },
           "health_reasons": {
             "items": {
@@ -7328,6 +7063,35 @@
             "maxLength": 500,
             "title": "Reason",
             "default": ""
+          },
+          "assignee": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "no_action",
+                  "risk_accepted",
+                  "response_required"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
           }
         },
         "additionalProperties": false,
@@ -8846,15 +8610,38 @@
       },
       "EventDetailResponse": {
         "properties": {
-          "probe_grade": {
+          "detection_severity": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ProbeGrade"
+                "type": "string"
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Detection Severity"
+          },
+          "assessment_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assessment Score"
+          },
+          "assessment_confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assessment Confidence"
           },
           "event": {
             "$ref": "#/components/schemas/SecurityEvent"
@@ -8880,29 +8667,6 @@
             "type": "integer",
             "title": "Pending Writeback Count",
             "default": 0
-          },
-          "probe_execution": {
-            "anyOf": [
-              {
-                "items": {
-                  "additionalProperties": true,
-                  "type": "object"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Probe Execution"
-          },
-          "probe_scheduling": {
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array",
-            "title": "Probe Scheduling"
           },
           "context_incidents": {
             "items": {
@@ -8997,6 +8761,18 @@
             "type": "array",
             "title": "Outstanding Side Effects",
             "description": "Outstanding side effects with blocking_reason and convergence_policy for operator diagnosis. Empty when none or when the projection degraded (counts == -1)."
+          },
+          "investigation_capability": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Investigation Capability"
           }
         },
         "type": "object",
@@ -9163,7 +8939,35 @@
         ],
         "title": "EventFinalVerdictResponse"
       },
-      "EventListItem": {
+      "EventListResponse": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "page": {
+            "type": "integer",
+            "title": "Page",
+            "default": 1
+          },
+          "page_size": {
+            "type": "integer",
+            "title": "Page Size",
+            "default": 20
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EventListView"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "title": "EventListResponse"
+      },
+      "EventListView": {
         "properties": {
           "event_id": {
             "type": "string",
@@ -9272,6 +9076,17 @@
             },
             "type": "array",
             "title": "Verdict Reason Codes"
+          },
+          "assessment_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assessment Score"
           }
         },
         "additionalProperties": false,
@@ -9287,36 +9102,7 @@
           "writeback_required",
           "writeback_readiness"
         ],
-        "title": "EventListItem",
-        "description": "Redacted list-view projection of a :class:`SecurityEvent` (ISSUE-004).\n\nLives alongside ``SecurityEvent`` (not in the API schemas module) so that\n``EventContext.event`` (ISSUE-094 §2) can be typed as ``EventSummary``\nwithout the models layer depending on the API layer."
-      },
-      "EventListResponse": {
-        "properties": {
-          "total": {
-            "type": "integer",
-            "title": "Total",
-            "default": 0
-          },
-          "page": {
-            "type": "integer",
-            "title": "Page",
-            "default": 1
-          },
-          "page_size": {
-            "type": "integer",
-            "title": "Page Size",
-            "default": 20
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/EventListItem"
-            },
-            "type": "array",
-            "title": "Items"
-          }
-        },
-        "type": "object",
-        "title": "EventListResponse"
+        "title": "EventListView"
       },
       "EventStatus": {
         "type": "string",
@@ -9483,49 +9269,17 @@
       "EventType": {
         "type": "string",
         "enum": [
+          "account_anomaly",
+          "host_compromise",
+          "data_exfiltration",
+          "insider_threat",
           "malicious_process",
-          "A2_FILE",
-          "A3_NETWORK",
-          "A4_MEM_INJECT",
-          "A5_PERSISTENCE",
-          "A7_BASELINE",
-          "A8_HAP_PERM",
-          "A9_SYS_LOG",
-          "B1_DSOFTBUS"
+          "suspicious_domain",
+          "lateral_movement",
+          "other"
         ],
         "title": "EventType",
-        "description": "ShadowTrace 9 security event categories (Section 6.1)."
-      },
-      "Evidence": {
-        "properties": {
-          "directory": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Directory"
-          },
-          "windows": {
-            "items": {
-              "$ref": "#/components/schemas/Activity"
-            },
-            "type": "array",
-            "title": "Windows"
-          },
-          "gaps": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Gaps"
-          }
-        },
-        "type": "object",
-        "title": "Evidence"
+        "description": "Supported security event types (intro §1); extensible via scenario packs."
       },
       "EvidenceConflict": {
         "properties": {
@@ -9783,6 +9537,29 @@
         ],
         "title": "EvidenceSource",
         "description": "Eight evidence sources."
+      },
+      "EvidenceStep": {
+        "properties": {
+          "index": {
+            "type": "integer",
+            "title": "Index"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category"
+          },
+          "seconds": {
+            "type": "number",
+            "title": "Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "index",
+          "category",
+          "seconds"
+        ],
+        "title": "EvidenceStep"
       },
       "EvidenceTriageContextResponse": {
         "properties": {
@@ -10783,6 +10560,22 @@
       },
       "IncidentListResponse": {
         "properties": {
+          "queue_snapshot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Snapshot"
+          },
+          "queue_changed": {
+            "type": "boolean",
+            "title": "Queue Changed",
+            "default": false
+          },
           "queue_order": {
             "items": {
               "type": "string"
@@ -11004,6 +10797,31 @@
             "type": "boolean",
             "title": "Generate Report",
             "default": true
+          },
+          "evidence_version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Version"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
           }
         },
         "additionalProperties": false,
@@ -11012,6 +10830,21 @@
       },
       "InvestigateResponse": {
         "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "task_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "event_id": {
             "type": "string",
             "title": "Event Id"
@@ -11052,11 +10885,135 @@
         },
         "type": "object",
         "required": [
+          "revision",
+          "task_mode",
           "event_id",
           "task_id",
           "status"
         ],
         "title": "InvestigateResponse"
+      },
+      "InvestigationCapability": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "connector_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connector Id"
+          },
+          "configured": {
+            "type": "boolean",
+            "title": "Configured",
+            "default": false
+          },
+          "online": {
+            "type": "boolean",
+            "title": "Online",
+            "default": false
+          },
+          "simulated": {
+            "type": "boolean",
+            "title": "Simulated",
+            "default": false
+          },
+          "response_operations": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Response Operations"
+          },
+          "can_analyze": {
+            "type": "boolean",
+            "title": "Can Analyze"
+          },
+          "can_review_evidence": {
+            "type": "boolean",
+            "title": "Can Review Evidence"
+          },
+          "can_propose_response": {
+            "type": "boolean",
+            "title": "Can Propose Response"
+          },
+          "analysis_mode": {
+            "type": "string",
+            "title": "Analysis Mode"
+          },
+          "model_state": {
+            "type": "string",
+            "title": "Model State"
+          },
+          "task_mode": {
+            "$ref": "#/components/schemas/TaskMode"
+          },
+          "orchestration_mode": {
+            "type": "string",
+            "title": "Orchestration Mode"
+          },
+          "approval_policy_version": {
+            "type": "string",
+            "title": "Approval Policy Version"
+          },
+          "auto_response_enabled": {
+            "type": "boolean",
+            "title": "Auto Response Enabled"
+          },
+          "disabled_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Disabled Reasons"
+          },
+          "evidence_version": {
+            "type": "integer",
+            "title": "Evidence Version"
+          },
+          "policy_version": {
+            "type": "string",
+            "title": "Policy Version"
+          },
+          "active_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "response_operations",
+          "can_analyze",
+          "can_review_evidence",
+          "can_propose_response",
+          "analysis_mode",
+          "model_state",
+          "task_mode",
+          "orchestration_mode",
+          "approval_policy_version",
+          "auto_response_enabled",
+          "disabled_reasons",
+          "evidence_version",
+          "policy_version"
+        ],
+        "title": "InvestigationCapability"
       },
       "InvestigationIntentDispatchResponse": {
         "properties": {
@@ -11075,6 +11032,21 @@
           "published"
         ],
         "title": "InvestigationIntentDispatchResponse"
+      },
+      "InvestigationIntentStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "claimed",
+          "enqueued",
+          "started",
+          "terminal",
+          "skipped",
+          "retry",
+          "dead"
+        ],
+        "title": "InvestigationIntentStatus",
+        "description": "Durable auto-investigate intent ledger (#612)."
       },
       "InvestigationReport": {
         "properties": {
@@ -12359,114 +12331,6 @@
         "title": "PlaybookRef",
         "description": "Immutable playbook version/hash reference — not a bare playbook_id string."
       },
-      "ProbeGrade": {
-        "properties": {
-          "original": {
-            "type": "string",
-            "title": "Original"
-          },
-          "reported": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reported"
-          },
-          "current": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Current"
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "review",
-              "retained",
-              "reclassified"
-            ],
-            "title": "Status"
-          },
-          "event_name": {
-            "type": "string",
-            "title": "Event Name"
-          },
-          "version": {
-            "type": "string",
-            "title": "Version"
-          },
-          "reason": {
-            "type": "string",
-            "title": "Reason"
-          },
-          "facts": {
-            "additionalProperties": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "integer"
-                }
-              ]
-            },
-            "type": "object",
-            "title": "Facts"
-          }
-        },
-        "type": "object",
-        "required": [
-          "original",
-          "status",
-          "event_name",
-          "version",
-          "reason",
-          "facts"
-        ],
-        "title": "ProbeGrade"
-      },
-      "ProbeTimelineResponse": {
-        "properties": {
-          "entries": {
-            "items": {
-              "$ref": "#/components/schemas/app__adapters__mock_xdr__timeline__TimelineEntry"
-            },
-            "type": "array",
-            "title": "Entries"
-          },
-          "limited": {
-            "type": "boolean",
-            "title": "Limited"
-          },
-          "window_seconds": {
-            "type": "integer",
-            "title": "Window Seconds"
-          },
-          "limit_reasons": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Limit Reasons"
-          }
-        },
-        "type": "object",
-        "required": [
-          "entries",
-          "limited",
-          "window_seconds"
-        ],
-        "title": "ProbeTimelineResponse"
-      },
       "ProcessEntity": {
         "properties": {
           "entity_id": {
@@ -12542,6 +12406,30 @@
           "entity_id"
         ],
         "title": "ProcessEntity"
+      },
+      "Projection": {
+        "properties": {
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "gaps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Gaps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "steps",
+          "gaps"
+        ],
+        "title": "Projection"
       },
       "ProjectionRepairFailure": {
         "properties": {
@@ -12887,68 +12775,6 @@
         "title": "ReportSection",
         "description": "One chapter of the structured report."
       },
-      "Representative": {
-        "properties": {
-          "event_id": {
-            "type": "string",
-            "title": "Event Id"
-          },
-          "source_record_id": {
-            "type": "string",
-            "title": "Source Record Id"
-          },
-          "timestamp_ms": {
-            "type": "integer",
-            "title": "Timestamp Ms"
-          },
-          "file_path": {
-            "type": "string",
-            "title": "File Path"
-          },
-          "from_path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "From Path"
-          },
-          "high_entropy": {
-            "type": "boolean",
-            "title": "High Entropy"
-          },
-          "paired": {
-            "type": "boolean",
-            "title": "Paired"
-          },
-          "object_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Object Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "event_id",
-          "source_record_id",
-          "timestamp_ms",
-          "file_path",
-          "from_path",
-          "high_entropy",
-          "paired",
-          "object_id"
-        ],
-        "title": "Representative"
-      },
       "ResolveUnknownRequest": {
         "properties": {
           "resolution": {
@@ -13091,50 +12917,99 @@
         "type": "object",
         "title": "RetryWritebackRequest"
       },
-      "ReviewRequest": {
+      "ReviewView": {
         "properties": {
-          "revision": {
+          "eligible": {
+            "type": "boolean",
+            "title": "Eligible"
+          },
+          "can_confirm": {
+            "type": "boolean",
+            "title": "Can Confirm"
+          },
+          "called": {
+            "type": "boolean",
+            "title": "Called"
+          },
+          "reused": {
+            "type": "boolean",
+            "title": "Reused"
+          },
+          "in_progress": {
+            "type": "boolean",
+            "title": "In Progress"
+          },
+          "simulated": {
+            "type": "boolean",
+            "title": "Simulated"
+          },
+          "case_version": {
+            "type": "string",
+            "title": "Case Version"
+          },
+          "publication_version": {
             "type": "integer",
-            "minimum": 0.0,
-            "title": "Revision"
+            "title": "Publication Version"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
           "fingerprint": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Fingerprint"
           },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "checkpoint",
-              "analyse"
-            ],
-            "title": "Mode"
-          },
-          "findings": {
-            "patternProperties": {
-              "^[a-f0-9]{64}$": {
-                "type": "string",
-                "enum": [
-                  "supports",
-                  "contradicts",
-                  "inconclusive"
-                ]
+          "projection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Projection"
+              },
+              {
+                "type": "null"
               }
-            },
-            "type": "object",
-            "maxProperties": 16,
-            "title": "Findings"
+            ]
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AssessmentView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
-          "revision",
+          "eligible",
+          "can_confirm",
+          "called",
+          "reused",
+          "in_progress",
+          "simulated",
+          "case_version",
+          "publication_version",
+          "reason",
           "fingerprint",
-          "mode"
+          "projection",
+          "review"
         ],
-        "title": "ReviewRequest"
+        "title": "ReviewView"
       },
       "ScoringMode": {
         "type": "string",
@@ -13975,7 +13850,7 @@
           },
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/app__models__agent_io__TimelineEntry"
+              "$ref": "#/components/schemas/TimelineEntry"
             },
             "type": "array",
             "title": "Entries"
@@ -14152,18 +14027,95 @@
         ],
         "title": "TargetWritebackStatus"
       },
+      "TaskMode": {
+        "type": "string",
+        "enum": [
+          "background",
+          "celery"
+        ],
+        "title": "TaskMode",
+        "description": "Investigation execution mode; volatile mode is non-production only."
+      },
       "TaskResponse": {
         "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "intent_id": {
+            "type": "string",
+            "title": "Intent Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
           "task_id": {
             "type": "string",
             "title": "Task Id"
           },
+          "task_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "受理时冻结的运行模式，历史未记录时为 null"
+          },
           "state": {
             "type": "string",
-            "title": "State",
-            "description": "Celery task state. RETRY/REVOKED are surfaced as UNKNOWN — poll event investigation status via event_id."
+            "enum": [
+              "PENDING",
+              "STARTED",
+              "RETRY",
+              "SUCCESS",
+              "FAILURE",
+              "SKIPPED",
+              "UNKNOWN"
+            ],
+            "title": "State"
           },
-          "event_id": {
+          "intent_status": {
+            "$ref": "#/components/schemas/InvestigationIntentStatus"
+          },
+          "event_status": {
+            "$ref": "#/components/schemas/EventStatus"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "intent_id",
+          "revision",
+          "task_id",
+          "task_mode",
+          "state",
+          "intent_status",
+          "event_status"
+        ],
+        "title": "TaskResponse",
+        "description": "state 是调查任务的执行进度，event_status 单独反映事件的业务状态。"
+      },
+      "TimelineEntry": {
+        "properties": {
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "evidence_id": {
+            "type": "string",
+            "title": "Evidence Id"
+          },
+          "technique_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -14172,15 +14124,27 @@
                 "type": "null"
               }
             ],
-            "title": "Event Id"
+            "title": "Technique Id"
+          },
+          "severity_hint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Severity"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
-          "task_id",
-          "state"
+          "timestamp",
+          "description",
+          "evidence_id"
         ],
-        "title": "TaskResponse"
+        "title": "TimelineEntry"
       },
       "ToolCallItem": {
         "properties": {
@@ -14722,405 +14686,6 @@
         ],
         "title": "WritebackStatus",
         "description": "Only valid once a writeback command exists; null otherwise."
-      },
-      "app__adapters__mock_xdr__timeline__TimelineEntry": {
-        "properties": {
-          "source_event_id": {
-            "type": "string",
-            "title": "Source Event Id"
-          },
-          "capture_mono_ms": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Capture Mono Ms"
-          },
-          "clock_segment": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Clock Segment"
-          },
-          "clock_reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Clock Reason"
-          },
-          "stage_reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Stage Reason"
-          },
-          "stage_outcome": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Stage Outcome"
-          },
-          "occurred_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Occurred At"
-          },
-          "event_type": {
-            "type": "string",
-            "title": "Event Type"
-          },
-          "event_name": {
-            "type": "string",
-            "title": "Event Name"
-          },
-          "relationship": {
-            "type": "string",
-            "title": "Relationship"
-          },
-          "matched_dimensions": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Matched Dimensions"
-          },
-          "subject_observation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Subject Observation"
-          },
-          "boot_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Boot Id"
-          },
-          "pid": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pid"
-          },
-          "process_start_ticks": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Process Start Ticks"
-          },
-          "process_observer_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Process Observer Id"
-          },
-          "process_exec_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Process Exec Generation"
-          },
-          "process_identity_timing": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Process Identity Timing"
-          },
-          "context": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object",
-            "title": "Context"
-          },
-          "installation_certificate": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Installation Certificate"
-          },
-          "executable_integrity": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Executable Integrity"
-          },
-          "writer_audit_state": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Writer Audit State"
-          },
-          "writer_audit_serial": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Writer Audit Serial"
-          },
-          "writer_audit_operation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Writer Audit Operation"
-          },
-          "writer_open_age_ms": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Writer Open Age Ms"
-          },
-          "writer_evidence_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Writer Evidence Id"
-          },
-          "source_revision": {
-            "type": "integer",
-            "title": "Source Revision",
-            "default": 1
-          },
-          "ransomware": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Evidence"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "signature_evidence": {
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array",
-            "title": "Signature Evidence"
-          },
-          "independent_process": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Independent Process"
-          },
-          "source_layer": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Layer"
-          },
-          "source_domain": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Domain"
-          },
-          "process_identity_trusted": {
-            "type": "boolean",
-            "title": "Process Identity Trusted",
-            "default": false
-          },
-          "ppid": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Ppid"
-          },
-          "parent_start_ticks": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Parent Start Ticks"
-          }
-        },
-        "type": "object",
-        "required": [
-          "source_event_id",
-          "occurred_at",
-          "event_type",
-          "event_name",
-          "relationship",
-          "matched_dimensions",
-          "subject_observation",
-          "boot_id",
-          "pid",
-          "process_start_ticks",
-          "process_observer_id",
-          "process_exec_generation",
-          "process_identity_timing",
-          "context",
-          "installation_certificate",
-          "executable_integrity"
-        ],
-        "title": "TimelineEntry"
-      },
-      "app__models__agent_io__TimelineEntry": {
-        "properties": {
-          "timestamp": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Timestamp"
-          },
-          "description": {
-            "type": "string",
-            "title": "Description"
-          },
-          "evidence_id": {
-            "type": "string",
-            "title": "Evidence Id"
-          },
-          "technique_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Technique Id"
-          },
-          "severity_hint": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Severity"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "timestamp",
-          "description",
-          "evidence_id"
-        ],
-        "title": "TimelineEntry"
       }
     }
   }

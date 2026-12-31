@@ -775,41 +775,41 @@ export interface EventCloseResponse extends SideEffectConvergenceProjection {
   external_unsynced?: boolean;
 }
 
-export interface InvestigationHealthConfig {
-  orchestration_mode: string;
-  full_loop_available: boolean;
-  task_mode?: string;
-  auto_investigate_enabled?: boolean;
-  auto_response_enabled?: boolean;
-  approval_policy_version?: string;
-}
+export type InvestigationMode = "background" | "celery";
+export type InvestigationState = "PENDING" | "STARTED" | "RETRY" | "SUCCESS" | "FAILURE" | "SKIPPED" | "UNKNOWN";
 
-/** POST /events/{event_id}/investigate — aligned with OpenAPI InvestigateResponse. */
 export interface InvestigateResponse {
-  event_id: string;
-  task_id: string;
-  intent_id?: string | null;
-  status: EventStatus;
-  include_response_execution?: boolean;
-  generate_report?: boolean;
-  full_loop_available?: boolean;
-}
-
-/** GET /tasks/{task_id} — Celery task state when TASK_MODE=celery. */
-export interface TaskResponse {
-  task_id: string;
-  /** Public Celery state (RETRY/REVOKED surfaced as UNKNOWN). */
-  state: string;
-  event_id?: string | null;
-}
-
-/** UI track for a durable investigation dispatched via celery. */
-export interface CeleryInvestigationTrack {
+  task_mode: InvestigationMode | null;
   event_id: string;
   task_id: string;
   intent_id: string | null;
+  revision: number;
+  status: EventStatus;
+  include_response_execution: boolean;
+  generate_report: boolean;
+  full_loop_available: boolean;
+}
+
+/** 任务轮次和事件状态独立，重试会更换任务编号。 */
+export interface TaskResponse {
+  task_id: string;
+  event_id: string;
+  intent_id: string;
+  revision: number;
+  task_mode: InvestigationMode | null;
+  intent_status: "pending" | "claimed" | "enqueued" | "started" | "retry" | "terminal" | "dead" | "skipped";
+  state: InvestigationState;
+  event_status: EventStatus;
+}
+
+export interface InvestigationTrack {
+  event_id: string;
+  task_id: string;
+  intent_id: string | null;
+  task_mode: InvestigationMode;
+  revision: number;
   state: string;
-  /** Transient poll failures — not a backend terminal UNKNOWN. */
+  event_status?: EventStatus;
   poll_interrupted?: boolean;
 }
 
@@ -869,6 +869,10 @@ export interface ExecutionJobResponse {
 
 export interface ConnectorPublic {
   connector_id: string;
+  configured?: boolean;
+  online?: boolean;
+  simulated?: boolean;
+  health?: string | null;
   source_product: string;
   display_name: string;
   device_type?: string | null;

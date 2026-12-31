@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -33,7 +33,7 @@ from app.detection.sequences.releases import (
     execution_policy,
 )
 from app.detection.sequences.volume import windows
-from app.ingestion.audit_sources import AUDIT_PRODUCTS
+from app.ingestion.audit_sources import AUDIT_PRODUCTS, local_user
 from app.models.detection_rule import (
     CandidateDetectionProvenance,
     DetectionRuleDefinition,
@@ -169,20 +169,65 @@ async def _write_baselines(
     affected: set[tuple[str, str]] | None = None,
     sessions: set[tuple[str, str, str]] | None = None,
 ) -> None:
-    slice_row = orm.AuditSessionBaseline
-    accounts = set(affected or ())
-    if not accounts:
+    # _cases 已在同一事务内按租户和账号顺序取得发布锁，不能扩大到未锁定账号。
+    if not affected:
         return
+    accounts = sorted(affected)
+    slice_row = orm.AuditSessionBaseline
     buckets: dict[tuple[str, str, str, str, str], tuple[int, datetime, datetime]] = {}
-    # 升级时一次性补全已有账号的切片，避免第一批新消息把未回放的基线误删。
+
+    def observe(observation: Any) -> None:
+        if observation.source_ref.source_product not in AUDIT_PRODUCTS:
+            return
+        attrs = observation.normalized_attributes
+        account = attrs.get("account_id")
+        tenant = observation.source_tenant_id
+        if not isinstance(account, str) or (tenant, account) not in affected:
+            return
+        session_id = attrs.get("session_id") or ""
+        moment = observation.observed_at
+
+        def add(kind: str, fingerprint: str) -> None:
+            key = tenant, account, session_id, kind, fingerprint
+            count, first, last = buckets.get(key, (0, moment, moment))
+            buckets[key] = count + 1, min(first, moment), max(last, moment)
+
+        if attrs.get("audit_exception"):
+            add("exception", str(attrs["audit_exception"]))
+            return
+        # 失败的登录或外发仅表示尝试，不写成已成功使用的基线。
+        if observation.action is not None and (
+            observation.source_ref.source_product != "upload_audit"
+            or _current_evidence(observation).action == "egress"
+        ):
+            for kind, field in (
+                ("device", "trusted_device_fingerprint"),
+                ("location", "location_fingerprint"),
+                ("destination", "destination_fingerprint"),
+            ):
+                fingerprint = attrs.get(field)
+                if isinstance(fingerprint, str) and fingerprint:
+                    add(kind, fingerprint)
+        if isinstance(attrs.get("quantity"), int) and observation.action in {
+            "sensitive_access",
+            "bulk_read",
+        }:
+            add("read_scale", _read_bucket(attrs["quantity"]))
+
+    for item in observations:
+        observe(item)
+    # 先补齐升级前未切片的历史，避免第一批新消息抹掉其他会话。历史按页读取。
     if sessions is not None:
         legacy = orm.AuditAccountBaseline
-        missing = (
-            await session.execute(
+        obs = orm.BehaviorObservation
+        for start in range(0, len(accounts), 4000):
+            missing = (
                 select(legacy.source_tenant_id, legacy.account_id)
                 .distinct()
                 .where(
-                    tuple_(legacy.source_tenant_id, legacy.account_id).in_(sorted(accounts)),
+                    tuple_(legacy.source_tenant_id, legacy.account_id).in_(
+                        accounts[start : start + 4000]
+                    ),
                     ~select(1)
                     .select_from(slice_row)
                     .where(
@@ -192,238 +237,172 @@ async def _write_baselines(
                     .exists(),
                 )
             )
-        ).all()
-        if missing:
-            obs = orm.BehaviorObservation
-            extra = await session.scalars(
-                _active_audit().where(
+            keys = (await session.execute(missing)).all()
+            if keys:
+                history = _active_audit().where(
                     tuple_(
                         obs.source_tenant_id, obs.normalized_attributes["account_id"].astext
-                    ).in_(missing)
+                    ).in_(keys)
                 )
-            )
-            observations = [
-                *observations,
-                *(
-                    row_to_behavior_observation(row)
-                    for row in extra
+                rows = await session.stream_scalars(history.execution_options(yield_per=256))
+                async for row in rows:
                     if (
                         row.source_tenant_id,
                         row.normalized_attributes.get("account_id"),
                         row.normalized_attributes.get("session_id") or "",
-                    )
-                    not in sessions
-                ),
-            ]
+                    ) not in sessions:
+                        observe(row_to_behavior_observation(row))
 
-    def _add(tenant: str, account: str, kind: str, fingerprint: str, moment: datetime) -> None:
-        key = tenant, account, session_id, kind, fingerprint
-        count, first, last = buckets.get(key, (0, moment, moment))
-        buckets[key] = count + 1, min(first, moment), max(last, moment)
-        accounts.add((tenant, account))
-
-    for observation in observations:
-        if observation.source_ref.source_product not in AUDIT_PRODUCTS:
-            continue
-        attrs = observation.normalized_attributes
-        account = attrs.get("account_id")
-        if not isinstance(account, str):
-            continue
-        session_id = attrs.get("session_id") or ""
-        accounts.add((observation.source_tenant_id, account))
-        moment = observation.observed_at
-        if attrs.get("audit_exception"):
-            _add(
-                observation.source_tenant_id,
-                account,
-                "exception",
-                str(attrs["audit_exception"]),
-                moment,
-            )
-            continue
-        for kind, key in (
-            ("device", "trusted_device_fingerprint"),
-            ("location", "location_fingerprint"),
-            ("destination", "destination_fingerprint"),
-        ):
-            fingerprint = attrs.get(key)
-            # 失败的登录或外发只说明尝试，不写成已成功使用的基线。
-            if observation.action is None:
-                continue
-            if observation.source_ref.source_product == "upload_audit" and (
-                _current_evidence(observation).action != "egress"
-            ):
-                continue
-            if isinstance(fingerprint, str) and fingerprint:
-                _add(observation.source_tenant_id, account, kind, fingerprint, moment)
-        if isinstance(attrs.get("quantity"), int) and observation.action in {
-            "sensitive_access",
-            "bulk_read",
-        }:
-            _add(
-                observation.source_tenant_id,
-                account,
-                "read_scale",
-                _read_bucket(attrs["quantity"]),
-                moment,
-            )
-    scope = tuple_(slice_row.source_tenant_id, slice_row.account_id)
+    # 复合键每页最多 12000 个绑定参数。全量与增量都在一个发布事务内替换切片。
     if sessions is not None:
         target = tuple_(slice_row.source_tenant_id, slice_row.account_id, slice_row.session_id)
-        await session.execute(delete(slice_row).where(target.in_(sorted(sessions))))
+        session_keys = sorted(key for key in sessions if key[:2] in affected)
+        for start in range(0, len(session_keys), 4000):
+            await session.execute(
+                delete(slice_row).where(target.in_(session_keys[start : start + 4000]))
+            )
     else:
-        await session.execute(delete(slice_row).where(scope.in_(sorted(accounts))))
-    if buckets:
-        await session.execute(
-            insert(slice_row),
-            [
-                dict(
-                    source_tenant_id=t,
-                    account_id=a,
-                    session_id=s,
-                    kind=k,
-                    fingerprint=f,
-                    observation_count=n,
-                    first_seen=first,
-                    last_seen=last,
-                )
-                for (t, a, s, k, f), (n, first, last) in buckets.items()
-            ],
+        scope = tuple_(slice_row.source_tenant_id, slice_row.account_id)
+        for start in range(0, len(accounts), 4000):
+            await session.execute(
+                delete(slice_row).where(scope.in_(accounts[start : start + 4000]))
+            )
+    pending = []
+    for (tenant, account, sid, kind, fingerprint), (count, first, last) in buckets.items():
+        pending.append(
+            {
+                "source_tenant_id": tenant,
+                "account_id": account,
+                "session_id": sid,
+                "kind": kind,
+                "fingerprint": fingerprint,
+                "observation_count": count,
+                "first_seen": first,
+                "last_seen": last,
+            }
         )
-    # 仅返回每个账号各类最近的 32 个指纹。第 33 个在旧证据撤回之后仍能补位。
-    tenant_col, account_col = slice_row.source_tenant_id, slice_row.account_id
-    kind_col, fp = slice_row.kind, slice_row.fingerprint
-    top = (
+        if len(pending) == 1024:
+            await session.execute(insert(slice_row), pending)
+            pending = []
+    if pending:
+        await session.execute(insert(slice_row), pending)
+    # 每个账号各类只取最近 32 个，保留完整切片以便撤回后第 33 个补位。
+    for start in range(0, len(accounts), 128):
+        await _touch(session, accounts[start : start + 128])
+
+
+async def _touch(session: AsyncSession, accounts: list[tuple[str, str]]) -> None:
+    source, current = orm.AuditSessionBaseline, orm.AuditAccountBaseline
+    tenant, account = source.source_tenant_id, source.account_id
+    kind, fp = source.kind, source.fingerprint
+    ranked = (
         select(
-            tenant_col,
-            account_col,
-            kind_col,
+            tenant,
+            account,
+            kind,
             fp,
-            func.sum(slice_row.observation_count).label("n"),
-            func.min(slice_row.first_seen).label("first"),
-            func.max(slice_row.last_seen).label("last"),
+            func.sum(source.observation_count).label("n"),
+            func.min(source.first_seen).label("first"),
+            func.max(source.last_seen).label("last"),
             func.row_number()
             .over(
-                partition_by=(tenant_col, account_col, kind_col),
-                order_by=(func.max(slice_row.last_seen).desc(), fp.desc()),
+                partition_by=(tenant, account, kind),
+                order_by=(func.max(source.last_seen).desc(), fp.desc()),
             )
             .label("position"),
         )
-        .where(scope.in_(sorted(accounts)))
-        .group_by(tenant_col, account_col, kind_col, fp)
+        .where(tuple_(tenant, account).in_(accounts))
+        .group_by(tenant, account, kind, fp)
         .subquery()
     )
-    kept_pairs = set()
-    for tenant, account, kind, fingerprint, n, first, last, _ in await session.execute(
-        select(top).where(top.c.position <= _BASELINE_LIMIT)
+    previous = {
+        (row.source_tenant_id, row.account_id, row.kind, row.fingerprint): row
+        for row in await session.scalars(
+            select(current).where(
+                tuple_(current.source_tenant_id, current.account_id).in_(accounts)
+            )
+        )
+    }
+    # 批量比较发布前快照。只为以前不存在的单次目标和位置生成首次提示。
+    unestablished = set(accounts)
+    changes = []
+    notes = []
+    for t, a, k, f, n, first, last, _ in await session.execute(
+        select(ranked).where(ranked.c.position <= _BASELINE_LIMIT)
     ):
-        kept_pairs.add((tenant, account, kind, fingerprint))
-        await _touch(session, tenant, account, kind, fingerprint, int(n), first, last)
-    for tenant, account in accounts:
-        stale = list(
-            await session.scalars(
-                select(orm.AuditAccountBaseline).where(
-                    orm.AuditAccountBaseline.source_tenant_id == tenant,
-                    orm.AuditAccountBaseline.account_id == account,
-                )
-            )
+        existing = previous.pop((t, a, k, f), None)
+        count = int(n)
+        established = k != "exception" and count >= 2
+        if established:
+            unestablished.discard((t, a))
+        if existing is None:
+            key = f"{t}|{a}|{k}|{f}"
+            baseline_id = "abl-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+            if count == 1 and k in {"location", "destination"}:
+                notes.append((t, a, "first_seen_signal", k, f))
+        else:
+            baseline_id = existing.baseline_id
+            if (count, first, last, established) == (
+                existing.observation_count,
+                existing.first_seen,
+                existing.last_seen,
+                existing.established,
+            ):
+                continue
+        changes.append(
+            {
+                "baseline_id": baseline_id,
+                "source_tenant_id": t,
+                "account_id": a,
+                "kind": k,
+                "fingerprint": f,
+                "observation_count": count,
+                "first_seen": first,
+                "last_seen": last,
+                "established": established,
+            }
         )
-        for row in stale:
-            if (tenant, account, row.kind, row.fingerprint) not in kept_pairs:
-                await session.delete(row)
-    await session.flush()
-    for tenant, account in accounts:
-        established = await session.scalar(
-            select(func.count())
-            .select_from(orm.AuditAccountBaseline)
-            .where(
-                orm.AuditAccountBaseline.source_tenant_id == tenant,
-                orm.AuditAccountBaseline.account_id == account,
-                orm.AuditAccountBaseline.established.is_(True),
-            )
+    stale = [row.baseline_id for row in previous.values()]
+    for start in range(0, len(stale), 4000):
+        await session.execute(
+            delete(current).where(current.baseline_id.in_(stale[start : start + 4000]))
         )
-        if not established:
-            await _note(session, tenant, account, "baseline_unavailable", "account", "account")
-
-
-async def _touch(
-    session: AsyncSession,
-    tenant: str,
-    account: str,
-    kind: str,
-    fingerprint: str,
-    count: int,
-    first: datetime,
-    last: datetime,
-) -> None:
-    existing = await session.scalar(
-        select(orm.AuditAccountBaseline).where(
-            orm.AuditAccountBaseline.source_tenant_id == tenant,
-            orm.AuditAccountBaseline.account_id == account,
-            orm.AuditAccountBaseline.kind == kind,
-            orm.AuditAccountBaseline.fingerprint == fingerprint,
+    for start in range(0, len(changes), 1024):
+        stmt = insert(current).values(changes[start : start + 1024])
+        update = stmt.on_conflict_do_update(
+            constraint="uq_audit_account_baseline_fingerprint",
+            set_={
+                field: stmt.excluded[field]
+                for field in ("observation_count", "first_seen", "last_seen", "established")
+            },
         )
+        # 同一事务中可能还会处理该账号的下一组会话，既有 ORM 实例也必须同步。
+        await session.execute(update.returning(current).execution_options(populate_existing=True))
+    notes.extend(
+        (t, a, "baseline_unavailable", "account", "account") for t, a in sorted(unestablished)
     )
-    established = kind != "exception" and count >= 2
-    if existing is None:
-        session.add(
-            orm.AuditAccountBaseline(
-                baseline_id="abl-"
-                + hashlib.sha256(f"{tenant}|{account}|{kind}|{fingerprint}".encode()).hexdigest()[
+    await _note(session, notes)
+
+
+async def _note(session: AsyncSession, notes: list[tuple[str, str, str, str, str]]) -> None:
+    # 提示历史不能因撤回、补位或重建被覆盖；沿用不含 kind 的原唯一键。
+    for start in range(0, len(notes), 1024):
+        rows = [
+            {
+                "note_id": "abn-"
+                + hashlib.sha256(f"{tenant}|{account}|{status}|{fingerprint}".encode()).hexdigest()[
                     :16
                 ],
-                source_tenant_id=tenant,
-                account_id=account,
-                kind=kind,
-                fingerprint=fingerprint,
-                observation_count=count,
-                established=established,
-                first_seen=first,
-                last_seen=last,
-            )
-        )
-        await session.flush()
-        if count == 1 and kind in {"location", "destination"}:
-            await _note(session, tenant, account, "first_seen_signal", kind, fingerprint)
-        return
-    existing.observation_count = count
-    existing.first_seen = first
-    existing.last_seen = last
-    existing.established = established
-
-
-async def _note(
-    session: AsyncSession,
-    tenant: str,
-    account: str,
-    status: str,
-    kind: str,
-    fingerprint: str,
-) -> None:
-    found = await session.scalar(
-        select(orm.AuditBaselineNote.note_id).where(
-            orm.AuditBaselineNote.source_tenant_id == tenant,
-            orm.AuditBaselineNote.account_id == account,
-            orm.AuditBaselineNote.status == status,
-            orm.AuditBaselineNote.fingerprint == fingerprint,
-        )
-    )
-    if found is not None:
-        return
-    session.add(
-        orm.AuditBaselineNote(
-            note_id="abn-"
-            + hashlib.sha256(f"{tenant}|{account}|{status}|{fingerprint}".encode()).hexdigest()[
-                :16
-            ],
-            source_tenant_id=tenant,
-            account_id=account,
-            status=status,
-            kind=kind,
-            fingerprint=fingerprint,
-        )
-    )
-    await session.flush()
+                "source_tenant_id": tenant,
+                "account_id": account,
+                "status": status,
+                "kind": kind,
+                "fingerprint": fingerprint,
+            }
+            for tenant, account, status, kind, fingerprint in notes[start : start + 1024]
+        ]
+        stmt = insert(orm.AuditBaselineNote).values(rows)
+        await session.execute(stmt.on_conflict_do_nothing(constraint="uq_audit_baseline_note"))
 
 
 def _matches(observations: list[Any]) -> list[dict[str, Any]]:
@@ -441,7 +420,7 @@ def _matches(observations: list[Any]) -> list[dict[str, Any]]:
         if attrs.get("audit_issuer") and not partition[-1]:
             continue
         grouped.setdefault((*subject, partition), []).append(observation)
-    found = []
+    found: list[dict[str, Any]] = []
     for (tenant, account, session, partition), rows, episode in _episodes(grouped):
         first_index = len(found)
         for release in _RELEASES:
@@ -544,7 +523,7 @@ def _episodes(grouped: dict[_CaseKey, list[Any]]) -> Iterator[tuple[_CaseKey, li
             start, left = end, right
 
 
-async def _counterevidence(db, observations):
+async def _counterevidence(db: AsyncSession, observations: Iterable[Any]) -> set[str]:
     # 失败原因更正仍是背景。只有同一审计对象曾经报告成功或待核，失败修订才是反证。
     ids = sorted(
         {
@@ -576,7 +555,7 @@ async def _counterevidence(db, observations):
         .correlate(current)
         .exists()
     )
-    corrected = set()
+    corrected: set[str] = set()
     for i in range(0, len(ids), 1024):
         corrected.update(
             await db.scalars(
@@ -588,7 +567,7 @@ async def _counterevidence(db, observations):
     return corrected
 
 
-def _exception_subject(item):
+def _exception_subject(item: Any) -> tuple[str, str, str] | None:
     attrs = item.normalized_attributes
     if (
         attrs.get("audit_exception")
@@ -601,7 +580,7 @@ def _exception_subject(item):
     return None
 
 
-def _reading_scope(item):
+def _reading_scope(item: Any) -> tuple[Any, ...]:
     attrs = item.normalized_attributes
     return (
         item.action,
@@ -612,7 +591,7 @@ def _reading_scope(item):
     )
 
 
-def _passive(item, large_reads=()):
+def _passive(item: Any, large_reads: Collection[Any] = ()) -> bool:
     attrs = item.normalized_attributes
     size = attrs.get("upload_bytes")
     count = attrs.get("object_count", 0)
@@ -646,7 +625,7 @@ def _passive(item, large_reads=()):
         or (
             item.action == "login"
             and not attrs.get("binding_key")
-            and attrs.get("ohos_user_id") is None
+            and local_user(attrs) is None
             and attrs.get("new_device") is not True
         )
     )
@@ -675,13 +654,7 @@ def _identity_scope(match: dict[str, Any], observations: list[Any]) -> dict[str,
     """冻结案件身份分区，供工作台展示和二次授权校验。只保存指纹。"""
     partition = tuple(match["partition"])
     trusted = partition[-1] if len(partition) >= 4 else ""
-    probe_devices = sorted(
-        {
-            value
-            for item in observations
-            if (value := _probe_device(item))
-        }
-    )
+    probe_devices = sorted({value for item in observations if (value := _probe_device(item))})
     audit_devices = {
         o.normalized_attributes.get("trusted_device_fingerprint")
         for o in observations
@@ -701,7 +674,7 @@ def _identity_scope(match: dict[str, Any], observations: list[Any]) -> dict[str,
     }
 
 
-async def _bind_published(session, matches):
+async def _bind_published(session: AsyncSession, matches: list[dict[str, Any]]) -> None:
     # 只在旧签发源的同租户、账号、会话、签发域及设备内匹配。不跨分区借用案号。
     # 使用发布前读取的范围时钟，竞争写入时 reserve 会要求重新计算整个计划。
     groups = defaultdict(list)
@@ -751,7 +724,7 @@ async def _bind_published(session, matches):
                 )
             ):
                 continue
-            overlaps = defaultdict(int)
+            overlaps: defaultdict[tuple[Any, ...], int] = defaultdict(int)
             for oid in row.observation_ids:
                 for key in inverted.get(oid, ()):
                     if (
@@ -787,7 +760,9 @@ async def _bind_published(session, matches):
             item["identity"] = identity
 
 
-async def _save_background(db, row, passive, new):
+async def _save_background(
+    db: AsyncSession, row: orm.CrossDomainIncident, passive: set[str], new: bool
+) -> None:
     ids = sorted(passive)
     digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest() if ids else ""
     if (row.context_hash or "") == digest:
@@ -815,7 +790,13 @@ async def _save_background(db, row, passive, new):
         )
 
 
-async def background_page(db, row, page, size, devices):
+async def background_page(
+    db: AsyncSession,
+    row: orm.CrossDomainIncident,
+    page: int,
+    size: int,
+    devices: frozenset[str] | None,
+) -> dict[str, Any]:
     obs, bg = orm.BehaviorObservation, orm.IncidentBackground
     q = (
         select(obs)
@@ -969,7 +950,7 @@ async def _cases(
         tenant, account, session_id, _ = key
         identity = items[0].get("identity") or _identity(key)
         live.add(identity)
-        passive = set()
+        passive: set[str] = set()
         chosen = _business_steps(
             items[0]["context"], items, tenant, account, session_id, passive, corrections
         )
@@ -1037,7 +1018,7 @@ async def _cases(
             step["source_id"] for step in steps
         }:
             raise _StaleSnapshot()
-        body = {
+        body: dict[str, Any] = {
             "incident_id": "cdinc-" + identity[:16],
             "source_tenant_id": tenant,
             "account_id": account,
@@ -1317,6 +1298,8 @@ def _business_steps(
             )
             and (subject or _exception_subject(observation)) == (tenant, account, session)
             and sequence_subject(observation)[2:] == partition
+            and span_start is not None
+            and span_end is not None
             and span_start <= observation.observed_at <= span_end
         ):
             if passive is not None:
@@ -1331,26 +1314,27 @@ def _business_steps(
                 or observation.normalized_attributes.get("binding_key")
                 or observation.normalized_attributes.get("trusted_device_fingerprint")
                 not in login_devices
-                or observation.normalized_attributes.get("ohos_user_id") is not None
+                or local_user(observation.normalized_attributes) is not None
             )
             and observation.action in _STATEMENTS
             and span_start is not None
+            and span_end is not None
             and span_start <= observation.observed_at <= span_end
         ):
             chosen.setdefault(observation.observation_id, observation)
     return list(chosen.values())
 
 
-def _same_remaining_steps(old, new, retained):
+def _same_remaining_steps(old: list[Any], new: list[Any], retained: set[str]) -> bool:
     # 排除背景后重新编号，同毫秒标注需重新计算。禁止顺带吞掉其他步骤的修订。
-    def step(item):
+    def step(item: dict[str, Any]) -> dict[str, Any]:
         evidence = {k: v for k, v in item["evidence"].items() if k != "time_order"}
         return {**item, "index": 0, "evidence": evidence}
 
     return [step(x) for x in old if x.get("source_id") in retained] == [step(x) for x in new]
 
 
-def _decision_baseline(baseline):
+def _decision_baseline(baseline: dict[str, Any]) -> dict[str, Any]:
     # 只排除解释性统计，计分引用、来源版本、规则和窗口仍参与判定。
     return {
         k: v
@@ -1359,7 +1343,7 @@ def _decision_baseline(baseline):
     }
 
 
-def _background_only_change(existing, body) -> bool:
+def _background_only_change(existing: orm.CrossDomainIncident, body: dict[str, Any]) -> bool:
     return _decision_baseline(existing.baseline_state) == _decision_baseline(
         body["baseline_state"]
     ) and all(
@@ -1369,7 +1353,7 @@ def _background_only_change(existing, body) -> bool:
     )
 
 
-def _metadata_upgrade(existing, body):
+def _metadata_upgrade(existing: orm.CrossDomainIncident, body: dict[str, Any]) -> bool:
     previous = existing.baseline_state or {}
     if (
         previous.get("policy_version") != 2

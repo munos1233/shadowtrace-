@@ -51,7 +51,7 @@ SOCKETIO_SCHEMA_IMAGE_PATH = "/contracts/socketio/events.schema.json"
 # Exercises the same import path and jsonschema gate used by SocketIOManager._dispatch.
 _SOCKETIO_SCHEMA_SMOKE_PY = """
 import jsonschema
-from app.core.socketio_manager import _events_schema
+from app.core.socketio_manager import _events_schema, _events_schema_registry
 
 schema = _events_schema()
 envelope = {
@@ -65,7 +65,7 @@ envelope = {
         "operator": "system",
     },
 }
-jsonschema.validate(instance=envelope, schema=schema)
+jsonschema.validate(instance=envelope, schema=schema, registry=_events_schema_registry())
 print("socketio-schema-smoke OK")
 """.strip()
 
@@ -496,6 +496,8 @@ def probe_socketio_schema_in_image(image_ref: str) -> int:
         [
             "docker",
             "run",
+            "--network=none",
+            "--pull=never",
             "--rm",
             "--entrypoint",
             "sh",
@@ -524,6 +526,8 @@ def probe_socketio_schema_in_image(image_ref: str) -> int:
         [
             "docker",
             "run",
+            "--network=none",
+            "--pull=never",
             "--rm",
             "--entrypoint",
             "python",
@@ -573,7 +577,10 @@ def inspect_backend_image(image_ref: str, *, max_bytes: int) -> int:
 
     for forbidden in FORBIDDEN_BACKEND_IMAGE_PATHS:
         probe = subprocess.run(
-            ["docker", "run", "--rm", "--entrypoint", "sh", image_ref, "-c", f"test ! -e {forbidden}"],
+            [
+                "docker", "run", "--network=none", "--pull=never", "--rm",
+                "--entrypoint", "sh", image_ref, "-c", f"test ! -e {forbidden}",
+            ],
             capture_output=True,
             text=True,
             check=False,

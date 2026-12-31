@@ -1,5 +1,8 @@
 name: ci
 
+permissions:
+  contents: read
+
 on:
   push:
   pull_request:
@@ -37,15 +40,20 @@ jobs:
 
       - name: Contract drift gate (ISSUE-112)
         working-directory: backend
-        run: uv run --frozen python ../scripts/check_contract_drift.py
+        run: uv run --frozen --extra dev python ../scripts/check_contract_drift.py
 
       - name: Alembic revision length gate (ISSUE-214)
         working-directory: backend
-        run: uv run --frozen python ../scripts/check_migration_revisions.py
+        run: uv run --frozen --extra dev python ../scripts/check_migration_revisions.py
 
-      - name: Deterministic export smoke (ISSUE-112)
+      - name: Validate test paths and release checks
         working-directory: backend
-        run: uv run --frozen pytest tests/test_contracts/test_drift.py -q
+        run: |
+          uv run --frozen --extra dev python ../scripts/check_core_ci.py
+          uv run --frozen --extra dev python -B ../scripts/release_baseline.py --verify-head
+          uv run --frozen --extra dev python ../scripts/test_dynamic_eval_approve.py
+          uv run --frozen --extra dev python -m app.db.release_migration --check
+          uv run --frozen --extra dev pytest tests/unit/test_core_ci.py tests/unit/test_release_migration.py -q
 
   backend-lint:
     name: backend-lint
@@ -73,13 +81,13 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Ruff check
-        run: uv run --frozen ruff check app tests
+        run: uv run --frozen --extra dev ruff check app tests
 
       - name: Ruff format check
-        run: uv run --frozen ruff format --check app tests
+        run: uv run --frozen --extra dev ruff format --check app tests
 
       - name: Mypy
-        run: uv run --frozen mypy app
+        run: uv run --frozen --extra dev mypy app
 
   backend-closure-gates:
     # ISSUE-350: Checks display name must read as Mock plumbing, not product capability.
@@ -97,26 +105,30 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_PROBE_TIMELINE_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_OBSERVATION_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
       # ISSUE-350: pin Mock LLM. Live glm is a separate reasoning card (nightly/manual).
       LLM_MODE: mock
       # ISSUE-347: adversarial closure profile — scorecard visibility, not P0 blocking.
@@ -140,34 +152,34 @@ jobs:
       - name: Install backend (frozen dev)
         run: uv sync --frozen --extra dev
 
-      - name: ISSUE-261 production and adversarial closure gates (Mock LLM plumbing)
-        # ISSUE-350: green here is Mock plumbing + golden/scripted paths, not Live
-        # reasoning and not EntitySet containment-coverage proof (ISSUE-328 / Live card).
+      - name: Core mock response, rejection and independent verification
         run: |
-          production_rc=0
-          adversarial_rc=0
-          uv run --frozen pytest \
-            tests/integration/test_production_full_loop_disposition.py \
-            -m integration -v --tb=short -o addopts= \
-            --junitxml=issue-261-production.xml || production_rc=$?
-          uv run --frozen pytest \
-            tests/adversarial/test_agent_adversarial_full_loop.py \
-            -m adversarial_audit -v --tb=short -o addopts= \
-            --junitxml=issue-261-adversarial.xml || adversarial_rc=$?
-          if [ "${production_rc}" -ne 0 ] || [ "${adversarial_rc}" -ne 0 ]; then
-            exit 1
-          fi
+          uv run --frozen --extra dev python -m app.db.release_migration --upgrade
+          uv run --frozen --extra dev pytest -o addopts= --tb=short \
+            tests/integration/test_tool_system.py \
+            tests/test_tools/test_response_tools.py \
+            tests/test_tools/test_rollback_tools.py \
+            tests/test_tools/test_verify_tools.py \
+            tests/test_orchestration/test_workflow_graph.py \
+            tests/test_orchestration/test_writeback_recovery.py \
+            tests/unit/test_core_release.py \
+            tests/unit/test_execution_recovery.py \
+            tests/unit/test_demo_seed.py \
+            tests/unit/test_adapter_sdk.py \
+            tests/unit/test_auto_admission.py \
+            tests/unit/test_production_adapter.py \
+            tests/unit/test_sdk_correlation.py \
+            tests/unit/test_sdk_outbound.py \
+            tests/unit/test_platform_identity.py \
+            --junitxml=junit-closure.xml
+          uv run --frozen --extra dev python ../scripts/check_core_ci.py --junit junit-closure.xml
 
-      - name: Upload ISSUE-261 closure diagnostics
+      - name: Upload Core closure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: issue-261-closure-diagnostics
-          path: |
-            backend/issue-261-production.xml
-            backend/issue-261-adversarial.xml
-            backend/tests/integration/artifacts/latest_production_disposition_audit.json
-            backend/tests/adversarial/artifacts/latest_full_loop_audit.json
+          name: backend-core-closure
+          path: backend/junit-closure.xml
           if-no-files-found: error
 
   backend-test:
@@ -186,26 +198,30 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_PROBE_TIMELINE_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_OBSERVATION_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
       # Non-hidden data file: upload-artifact@v4 drops .* unless include-hidden-files.
       COVERAGE_FILE: coverage-data
     steps:
@@ -226,19 +242,20 @@ jobs:
       - name: Install backend (frozen dev)
         run: uv sync --frozen --extra dev
 
-      # ISSUE-371 / #1043: non-eager Celery worker smoke lives in nightly only
-      # (pyproject addopts excludes ``nightly``; see test_celery_redelivery_matrix).
-      - name: Pytest with coverage (ISSUE-267)
-        run: >
-          uv run --frozen pytest --cov=app --cov-report=term
-          --cov-report=xml:coverage.xml
-          --junitxml=junit-default.xml
-          --durations=25 --durations-min=0.5
+      - name: Apply and read back the release migration
+        run: uv run --frozen --extra dev python -m app.db.release_migration --upgrade
+
+      - name: Full Core suite with coverage (including PostgreSQL, Redis and worker)
+        run: |
+          uv run --frozen --extra dev pytest tests -o addopts= --cov=app --cov-report=term \
+            --cov-report=xml:coverage.xml --junitxml=junit-default.xml \
+            --durations=25 --durations-min=0.5
+          uv run --frozen --extra dev python ../scripts/check_core_ci.py --junit junit-default.xml
 
       - name: Classify default-suite JUnit failures
         if: always()
         run: >
-          uv run --frozen python scripts/summarize_pytest_junit.py
+          uv run --frozen --extra dev python scripts/summarize_pytest_junit.py
           junit-default.xml --github-summary
 
       - name: Upload JUnit report
@@ -276,26 +293,30 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_PROBE_TIMELINE_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_OBSERVATION_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
       COVERAGE_FILE: coverage-data
     steps:
       - uses: actions/checkout@v4
@@ -326,7 +347,7 @@ jobs:
 
       - name: ISSUE-055 orchestration coverage gate
         run: >
-          uv run --frozen coverage report
+          uv run --frozen --extra dev coverage report
           --include='app/orchestration/*,app/agents/super_agent.py'
           --fail-under=75
 
@@ -334,7 +355,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             echo "Timing test pass ${attempt}/3"
-            uv run --frozen pytest \
+            uv run --frozen --extra dev pytest \
               tests/test_tools/test_verify_tools.py::test_verification_waits_for_job_and_delayed_projection \
               tests/test_tools/test_verify_tools.py::test_pending_projection_timeout_is_not_reported_as_effect_failure \
               tests/test_tools/test_verify_tools.py::test_delayed_projection_becomes_visible_after_clock_advance \
@@ -363,40 +384,17 @@ jobs:
           path: backend/coverage.xml
           if-no-files-found: error
 
-      - name: Clean-service random-order retest (ISSUE-267)
+      # 此 job 的数据库和 Redis 与上个 job 物理隔离，不复用业务实例或清空已有数据。
+      - name: Clean-service random-order retest
         env:
           SHADOWTRACE_TEST_SHUFFLE_SEED: "267"
         run: |
-          uv run --frozen python - <<'PY'
-          import asyncio
-          import os
-          from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-          from sqlalchemy.pool import NullPool
-          from app.core.redis_client import RedisClient
-          from tests.test_support.db_isolation import (
-              clear_shadowtrace_redis_keys,
-              truncate_business_tables,
-          )
-
-          async def _reset() -> None:
-              engine = create_async_engine(os.environ["DATABASE_URL"], poolclass=NullPool)
-              factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
-              redis = RedisClient(url=os.environ["REDIS_URL"])
-              try:
-                  await truncate_business_tables(factory)
-                  await clear_shadowtrace_redis_keys(redis)
-              finally:
-                  await redis.aclose()
-                  await engine.dispose()
-
-          asyncio.run(_reset())
-          PY
-          uv run --frozen pytest \
-            tests/test_services/test_detection_scope_service.py \
-            tests/test_services/test_event_disposition_service.py \
-            tests/test_services/test_context_store.py \
-            tests/test_contracts/test_event_context_schema_export.py \
+          uv run --frozen --extra dev python -m app.db.release_migration --upgrade
+          uv run --frozen --extra dev pytest -o addopts= tests/unit \
+            tests/test_tasks/test_investigation_tasks.py \
+            tests/test_api/test_celery_investigation.py \
             -q --tb=short --junitxml=junit-random-retest.xml
+          uv run --frozen --extra dev python ../scripts/check_core_ci.py --junit junit-random-retest.xml
 
       - name: Upload random-retest JUnit report
         if: always()
@@ -419,26 +417,30 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_PROBE_TIMELINE_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_OBSERVATION_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
     steps:
       - uses: actions/checkout@v4
 
@@ -457,8 +459,12 @@ jobs:
       - name: Install backend (frozen dev)
         run: uv sync --frozen --extra dev
 
-      - name: ISSUE-086 system quality gate
-        run: uv run --frozen pytest tests/system/ -m system -v --tb=short -o addopts=
+      - name: System gate for task delivery, leases and checkpoint recovery
+        run: |
+          uv run --frozen --extra dev python -m app.db.release_migration --upgrade
+          uv run --frozen --extra dev pytest -o addopts= --tb=short tests/test_api tests/test_tasks \
+            tests/test_orchestration/test_checkpointer_event_loop.py \
+            tests/test_orchestration/test_graph_resume.py
 
   backend-regression-test:
     name: backend-regression-test
@@ -473,26 +479,30 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_PROBE_TIMELINE_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_OBSERVATION_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
     steps:
       - uses: actions/checkout@v4
 
@@ -511,8 +521,12 @@ jobs:
       - name: Install backend (frozen dev)
         run: uv sync --frozen --extra dev
 
-      - name: ISSUE-087 regression golden-path gate
-        run: uv run --frozen pytest tests/regression/ -m regression -v --tb=short -o addopts=
+      - name: Core regression gate for evidence, retraction and case history
+        run: |
+          uv run --frozen --extra dev python -m app.db.release_migration --upgrade
+          uv run --frozen --extra dev pytest -o addopts= --tb=short \
+            tests/unit/test_core_main_sync.py tests/unit/test_p1_4_case_workbench.py \
+            tests/unit/test_cross_session_regression.py tests/unit/test_business_audit_export.py
 
   backend-evaluation:
     name: backend-evaluation
@@ -527,11 +541,11 @@ jobs:
         env:
           POSTGRES_USER: shadowtrace
           POSTGRES_PASSWORD: shadowtrace
-          POSTGRES_DB: shadowtrace
+          POSTGRES_DB: shadowtrace_ci
         ports:
-          - 5432:5432
+          - 55432:5432
         options: >-
-          --health-cmd "pg_isready -U shadowtrace -d shadowtrace"
+          --health-cmd "pg_isready -U shadowtrace -d shadowtrace_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -541,15 +555,19 @@ jobs:
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - 56379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@localhost:5432/shadowtrace
-      REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_PROBE_TIMELINE_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      EDR_OBSERVATION_PG_URL: postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:55432/shadowtrace_ci
+      REDIS_URL: redis://127.0.0.1:56379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:56379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:56379/1
     steps:
       - uses: actions/checkout@v4
 
@@ -569,14 +587,15 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Apply migrations
-        run: uv run --frozen python -m alembic upgrade head
+        run: uv run --frozen --extra dev python -m app.db.release_migration --upgrade
 
       - name: ISSUE-105 evaluation pipeline tests
-        run: uv run --frozen pytest tests/evaluation/ -m evaluation -v --tb=short -o addopts=
+        run: uv run --frozen --extra dev pytest tests/evaluation/ -v --tb=short -o addopts=
 
       - name: Run mock evaluation (artifact-only)
         run: |
-          uv run --frozen python -m scripts.run_evaluation \
+          uv run --frozen --extra dev python -m scripts.run_evaluation \
+            --database-url "$DATABASE_URL" \
             --output "${GITHUB_WORKSPACE}/artifacts/evaluation/ci_run.json" \
             --code-sha "${GITHUB_SHA}" \
             --seed 42 \
@@ -585,7 +604,8 @@ jobs:
 
       - name: Run security/knowledge evaluation (report-only baseline)
         run: |
-          uv run --frozen python -m scripts.run_evaluation \
+          uv run --frozen --extra dev python -m scripts.run_evaluation \
+            --database-url "$DATABASE_URL" \
             --dataset-dir "${GITHUB_WORKSPACE}/data/evaluation/security_knowledge_v1" \
             --output "${GITHUB_WORKSPACE}/artifacts/evaluation/security_knowledge_ci_run.json" \
             --code-sha "${GITHUB_SHA}" \
@@ -595,7 +615,8 @@ jobs:
 
       - name: Run agentic/coordination evaluation (report-only baseline)
         run: |
-          uv run --frozen python -m scripts.run_evaluation \
+          uv run --frozen --extra dev python -m scripts.run_evaluation \
+            --database-url "$DATABASE_URL" \
             --dataset-dir "${GITHUB_WORKSPACE}/data/evaluation/agentic_coordination_v1" \
             --output "${GITHUB_WORKSPACE}/artifacts/evaluation/agentic_coordination_ci_run.json" \
             --code-sha "${GITHUB_SHA}" \
@@ -605,7 +626,8 @@ jobs:
 
       - name: Run mock detection evaluation (required gate)
         run: |
-          uv run --frozen python -m scripts.run_detection_evaluation \
+          uv run --frozen --extra dev python -m scripts.run_detection_evaluation \
+            --database-url "$DATABASE_URL" \
             --dataset-dir "${GITHUB_WORKSPACE}/data/evaluation/detection_shadow_v1" \
             --output "${GITHUB_WORKSPACE}/artifacts/evaluation/detection_ci_run.json" \
             --code-sha "${GITHUB_SHA}" \
@@ -616,7 +638,8 @@ jobs:
       - name: Run mock detection fail-closed evaluation (observe gate)
         if: success() || failure()
         run: |
-          uv run --frozen python -m scripts.run_detection_evaluation \
+          uv run --frozen --extra dev python -m scripts.run_detection_evaluation \
+            --database-url "$DATABASE_URL" \
             --dataset-dir "${GITHUB_WORKSPACE}/data/evaluation/detection_shadow_v1_fail_closed" \
             --output "${GITHUB_WORKSPACE}/artifacts/evaluation/detection_fail_closed_ci_run.json" \
             --code-sha "${GITHUB_SHA}" \
@@ -624,6 +647,8 @@ jobs:
             --threshold-manifest "${GITHUB_WORKSPACE}/data/evaluation/detection_shadow_v1_fail_closed/threshold_manifest.json" \
             --compare-baseline "${GITHUB_WORKSPACE}/data/evaluation/detection_shadow_v1_fail_closed/baseline_artifact.json" \
             --allow-gate-fail
+          uv run --frozen --extra dev python ../scripts/check_core_ci.py \
+            --fail-closed "../artifacts/evaluation/detection_fail_closed_ci_run.json"
 
       - name: Upload non-detection evaluation artifacts
         if: always()
@@ -721,6 +746,41 @@ jobs:
         with:
           python-version: "3.11"
 
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install pinned release checks
+        working-directory: backend
+        run: uv lock --check && uv sync --frozen --extra dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare isolated release dependencies
+        run: |
+          docker pull pgvector/pgvector:pg16
+          docker pull redis:7
+
+      - name: Validate production release from a clean snapshot
+        run: |
+          set -euo pipefail
+          bash scripts/check_release_image.sh --build | tee "$RUNNER_TEMP/core-release.log"
+          grep '^SOC_IMAGE_PASS ' "$RUNNER_TEMP/core-release.log"
+          grep '^SOC_RELEASE_RECORD ' "$RUNNER_TEMP/core-release.log" | cut -d' ' -f2- > "$RUNNER_TEMP/release-record.json"
+
+      - name: Archive validated release identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-release-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/release-record.json
+            infra/release-manifest.json
+            infra/release-baseline.sha256
+
       - name: Docker build context guards (ISSUE-278)
         run: |
           set -euo pipefail
@@ -786,10 +846,9 @@ jobs:
           curl --fail --show-error --silent \
             "http://127.0.0.1:${MOCK_XDR_PORT}/mock-xdr/v1/health" >/dev/null
 
-  # ISSUE-077: optional Playwright e2e — manual only, does not block main pipeline.
+  # 全栈回放必须覆盖真实 API、按事件审批、独立作业和报告读回。
   frontend-e2e:
     name: frontend-e2e
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -799,8 +858,8 @@ jobs:
       BACKEND_PORT: "8000"
       FRONTEND_PORT: "5173"
       MOCK_XDR_PORT: "8100"
-      VITE_API_BASE_URL: http://localhost:8000/api/v1
-      VITE_SOCKET_URL: http://localhost:8000
+      VITE_API_BASE_URL: /api/v1
+      VITE_SOCKET_URL: ""
       VITE_DEV_AUTH_TOKEN: e2e-token
       VITE_AUTH_SUBJECT: e2e-operator
       VITE_APPROVER_DISPLAY: E2E Operator
@@ -830,7 +889,7 @@ jobs:
           docker compose \
             --project-name "${COMPOSE_PROJECT_NAME}" \
             -f "${GITHUB_WORKSPACE}/infra/docker-compose.yml" \
-            exec -T backend python -m alembic upgrade head
+            exec -T backend python -m app.db.release_migration --upgrade
           curl --fail --show-error --silent \
             "http://127.0.0.1:${BACKEND_PORT}/api/v1/health" >/dev/null
           curl --fail --show-error --silent \

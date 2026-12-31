@@ -10,29 +10,11 @@ COMPOSE_FILE="${ROOT}/infra/docker-compose.yml"
 OBS_COMPOSE_FILE="${OBS_COMPOSE_FILE:-}"
 COMPOSE_PROFILE="${COMPOSE_PROFILE:-}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
-PYTHON="${PYTHON:-}"
+AUTH_TOKEN="${BOOTSTRAP_AUTH_TOKEN:-bootstrap-token}"
 
-if [[ -z "${PYTHON}" ]]; then
-  if [[ -x "${ROOT}/backend/.venv/bin/python" ]]; then
-    PYTHON="${ROOT}/backend/.venv/bin/python"
-  else
-    PYTHON="python3"
-  fi
-fi
-
+# 由当前项目容器提交任务，始终使用与该 worker 一致的 broker 和结果库。
 run_backend_python() {
-  cd "${ROOT}/backend"
-  if [[ "${PYTHON}" == *" "* ]]; then
-    # Makefile may pass multi-word interpreters (e.g. "uv run --frozen python").
-    # shellcheck disable=SC2086
-    TASK_MODE=celery REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}" \
-      CELERY_BROKER_URL="${CELERY_BROKER_URL:-redis://127.0.0.1:6379/0}" \
-      ${PYTHON} -
-  else
-    TASK_MODE=celery REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}" \
-      CELERY_BROKER_URL="${CELERY_BROKER_URL:-redis://127.0.0.1:6379/0}" \
-      "${PYTHON}" -
-  fi
+  docker exec -i "${worker_id}" python -
 }
 
 compose_ps_worker() {
@@ -52,7 +34,14 @@ compose_ps_worker() {
 }
 
 echo "==> health (expect celery.worker ok when worker profile is up)"
-curl -sf "${BASE}/health" | python3 -m json.tool | grep -A6 '"celery"'
+curl -fsS -H "Authorization: Bearer ${AUTH_TOKEN}" "${BASE}/ops/health" | python3 -c "
+import json, sys
+celery = json.load(sys.stdin)['celery']
+if (celery['task_mode'] != 'celery' or celery['broker'] != 'ok'
+        or celery['worker']['status'] != 'ok' or celery['worker']['workers'] < 1):
+    raise SystemExit(f'worker or broker unhealthy: {celery}')
+print('  ok: celery worker and broker')
+"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker is required for worker smoke (inspect + enqueue need a running worker)"
@@ -76,29 +65,23 @@ if ! docker exec "${worker_id}" python -m celery -A app.core.celery_app inspect 
   exit 1
 fi
 
-echo "==> enqueue worker_ping (requires redis broker reachable from host)"
+echo "==> enqueue worker_ping inside the worker project"
 run_backend_python <<'PY'
 from app.tasks.worker_tasks import worker_ping
 
 async_result = worker_ping.apply_async(queue="investigation")
 print("task_id", async_result.id)
-print("state", async_result.get(timeout=30))
+receipt = async_result.get(timeout=30)
+if receipt != {"status": "ok", "task": "shadowtrace.worker_ping"}:
+    raise SystemExit(f"unexpected worker receipt: {receipt}")
+print("state", receipt)
 PY
 
 if [[ -n "${SMOKE_EVENT_ID:-}" ]]; then
-  echo "==> optional run_investigation smoke for event ${SMOKE_EVENT_ID}"
-  export SMOKE_EVENT_ID
-  run_backend_python <<'PY'
-import os
-
-from app.tasks.investigation_tasks import run_investigation
-
-event_id = os.environ["SMOKE_EVENT_ID"]
-async_result = run_investigation.apply_async(args=[event_id], queue="investigation")
-print("task_id", async_result.id)
-print("state", async_result.get(timeout=120))
-print("result", async_result.result)
-PY
+  echo "==> checking authorized investigation from preview through event readback"
+  # 走分析员入口生成持久意图。无意图直接派发会被 worker 跳过，不能据此判定成功。
+  BACKEND_PORT="$BACKEND_PORT" SMOKE_ANALYST_TOKEN="${SMOKE_ANALYST_TOKEN:-$AUTH_TOKEN}" \
+    python3 -B "${ROOT}/scripts/check_celery_investigation.py"
 fi
 
 echo "OK: celery worker smoke completed"

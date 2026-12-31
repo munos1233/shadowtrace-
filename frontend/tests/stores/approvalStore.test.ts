@@ -194,6 +194,59 @@ describe("server-paged approval queue", () => {
     expect(get).toHaveBeenCalledTimes(2);
   });
 
+  const decision = { approval_id: "a-1", decision_id: "dec" };
+  const receipt = { action_id: "a", decision_id: "dec", status: "approved", message: "approved" };
+
+  it.each([
+    undefined,
+    { ...receipt, action_id: "b" },
+    { ...receipt, decision_id: null },
+    { ...receipt, decision_id: "old" },
+    { ...receipt, status: "rejected" },
+    { ...receipt, status: "executed" },
+    { ...receipt, resume_status: "unexpected" },
+    { ...receipt, degraded: "false" },
+  ])("keeps pending rows for an unmatched receipt %#", async (data) => {
+    get.mockResolvedValueOnce(response([action("a")]));
+    await state().loadPendingApprovals();
+    vi.mocked(approveAction).mockResolvedValueOnce({ status: 200, data } as never);
+    await expect(state().approve("a", decision)).rejects.toThrow(/未确认/);
+    expect(state().globalQueue).toMatchObject({ total: 1, items: [action("a")] });
+  });
+
+  it("does not consume an approval as a rejection or post a missing round", async () => {
+    vi.mocked(rejectAction).mockResolvedValueOnce({ status: 200, data: receipt } as never);
+    await expect(state().reject("a", { ...decision, approval_id: " ", comment: "no" })).rejects.toThrow();
+    expect(rejectAction).not.toHaveBeenCalled();
+    await expect(state().reject("a", { ...decision, comment: "no" })).rejects.toThrow(/未确认/);
+  });
+
+  it("keeps a newer round when a manual draft receipt arrives late", async () => {
+    let resolve!: (value: never) => void;
+    vi.mocked(approveAction).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const pending = state().approve("a", decision);
+    const next = { ...action("a"), approval_id: "a-2" };
+    get.mockResolvedValueOnce(response([next]));
+    await state().loadPendingApprovals();
+    const data = { ...receipt, resume_status: null, degraded: null };
+    resolve({ status: 200, data } as never);
+    expect(await pending).toEqual(data);
+    expect(state().globalQueue).toMatchObject({ total: 1, items: [next] });
+  });
+
+  it.each([null, "e"])("requires a fresh page for an unversioned socket echo in scope %s", async (scope) => {
+    state().setEventScope(scope);
+    const queue = scope ? "eventQueue" : "globalQueue";
+    const next = { ...action("a"), approval_id: "a-2" };
+    get.mockResolvedValueOnce(response([next])).mockResolvedValueOnce(response([next]));
+    await state().loadPendingApprovals();
+    state()._applySocketEvent({ type: "approval_updated", event_id: "e", payload: { action_id: "a" } });
+    expect(state()[queue]).toMatchObject({ total: 1, items: [next], invalidated: true });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(state()[queue]).toMatchObject({ total: 1, items: [next], invalidated: false });
+  });
+
   it.each(["approve", "reject", "socket"] as const)(
     "%s prevents late global and scoped polls from restoring a decision",
     async (mode) => {
@@ -211,8 +264,8 @@ describe("server-paged approval queue", () => {
       } else {
         const api = mode === "approve" ? approveAction : rejectAction;
         const status = mode === "approve" ? "approved" : "rejected";
-        const data = { action_id: "a", status, resume_status: "skipped", degraded: true };
-        vi.mocked(api).mockResolvedValueOnce({ data } as never);
+        const data = { action_id: "a", decision_id: "dec", status, message: status, resume_status: "skipped", degraded: true };
+        vi.mocked(api).mockResolvedValueOnce({ status: 200, data } as never);
         const body = { approval_id: "a-1", decision_id: "dec", comment: "reviewed" };
         expect(await state()[mode]("a", body)).toEqual(data);
         expect(api).toHaveBeenCalledWith("a", body);

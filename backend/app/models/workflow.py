@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -93,9 +93,22 @@ GLOBAL_TOKEN_BUDGET = 1_000_000
 EVENT_TOKEN_BUDGET = 100_000
 EVENT_COST_BUDGET_USD = 5.0
 PER_AGENT_TOKEN_CAP = 20_000
+
+
 # Per-model (prompt_per_1k_tokens, completion_per_1k_tokens) USD prices.
 # Catalog entries also record provider, aliases, version, currency and billing mode.
-MODEL_PRICE_CATALOG: dict[str, dict[str, object]] = {
+class ModelPrice(TypedDict):
+    provider: str
+    aliases: tuple[str, ...]
+    price_version: str
+    currency: str
+    prompt_per_1k: float
+    completion_per_1k: float
+    unit: str
+    billing: str
+
+
+MODEL_PRICE_CATALOG: dict[str, ModelPrice] = {
     "mock-model": {
         "provider": "local",
         "aliases": ("mock", "mock-model"),

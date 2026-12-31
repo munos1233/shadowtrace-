@@ -10,6 +10,8 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, text
 
+from app.db.investigation_schema import EVIDENCE_CLOCK
+
 
 def release_target(config: Config) -> str:
     script = ScriptDirectory.from_config(config)
@@ -45,14 +47,22 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
     """)
     )
     for columns, table in (
+        (
+            "review_id, source_tenant_id, incident_id, publication_version, evidence_fingerprint, "
+            "dedupe_key, actor, reason, evidence, simulated, state, error_code, result, "
+            "created_at, lease_until, finished_at",
+            "incident_model_review",
+        ),
         ("shadow_cursor_id, retry_at, resolved_at", "detection_rule_runtime_error"),
         ("last_success, weak_windows", "sequence_shadow_cursor"),
         ("reference_count, first_seen, last_seen", "sequence_weak_context"),
         ("cursor_id, note_id, observation_id, observed_at, user_key", "sequence_weak_member"),
-        ("observation_id, queued_at, rebuild", "correlation_entry"),
+        ("observation_id, queued_at, rebuild, covered_revision", "correlation_entry"),
         ("source_tenant_id, sampled_at, completed_at, stats", "correlation_progress"),
         ("observation_id, source_tenant_id, queued_at", "shadow_retry"),
         ("investigation_version", "security_event"),
+        ("admission_fingerprint, task_mode, requested_tenant_id", "investigation_intent"),
+        ("auto_checked_at", "source_event_link"),
         ("incident_id, observation_id", "incident_background"),
         (
             "token, actor, scope, expires_at, ordered_ids, family_counts, signature",
@@ -62,6 +72,10 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         connection.execute(text(f"SELECT {columns} FROM {table} LIMIT 0"))
     for table, name in (
         ("detection_rule_runtime_error", "ix_shadow_gap_due"),
+        ("investigation_intent", "uq_investigation_intent_broker_task_id"),
+        ("investigation_intent", "ix_investigation_inline_due"),
+        ("source_event_link", "ix_provisional_auto_due"),
+        ("incident_model_review", "ix_incident_review_history"),
         ("sequence_weak_member", "ix_weak_page"),
         ("sequence_weak_member", "ix_weak_changed"),
         ("source_object", "ix_ops_source_object"),
@@ -77,6 +91,17 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ):
             raise ValueError(f"历史关联索引缺失或无效 {name}")
 
+    if not connection.scalar(
+        text("""
+        SELECT indisvalid AND indisready AND indisunique AND indnkeyatts=1
+            AND pg_get_indexdef(indexrelid,1,true)='dedupe_key'
+            AND pg_get_expr(indpred,indrelid) = '(state <> ''failed''::text)'
+        FROM pg_index WHERE indrelid='incident_model_review'::regclass
+          AND indexrelid=to_regclass('uq_incident_review_active')
+    """)
+    ):
+        raise ValueError("案件研判去重索引缺失或无效")
+
     for name in (
         "ix_audit_session_window",
         "ix_audit_read_history",
@@ -91,6 +116,20 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
             {"idx": name},
         ):
             raise ValueError(f"历史关联索引缺失或无效 {name}")
+
+    if not connection.scalar(
+        text("""
+        SELECT EXISTS (
+            SELECT FROM pg_trigger JOIN pg_proc ON pg_proc.oid=tgfoid
+            WHERE tgrelid='security_event'::regclass AND tgname='soc_evidence_version'
+              AND tgenabled IN ('O','A') AND NOT tgisinternal
+              AND tgfoid='soc_evidence_clock()'::regprocedure
+              AND tgtype=19 AND prosrc=:clock
+        )
+    """),
+        {"clock": EVIDENCE_CLOCK.split("$$")[1]},
+    ):
+        raise ValueError("调查证据版本触发器缺失、停用或未升级")
 
 
 def main() -> None:

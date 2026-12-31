@@ -35,16 +35,14 @@ def _label(status: str | None) -> str:
 
 async def snapshot(
     db: AsyncSession,
-    policy=None,
+    policy: Any = None,
     *,
     tenant_id: str | None = None,
     devices: frozenset[str] | None = None,
     device_id: str | None = None,
 ) -> dict[str, Any]:
     tenant = tenant_id or getattr(policy, "tenant_id", None)
-    health = await source_health(
-        db, policy, device_id=device_id, tenant_id=tenant, devices=devices
-    )
+    health = await source_health(db, policy, device_id=device_id, tenant_id=tenant, devices=devices)
     sources = health.get("sources") or {}
     settings = get_settings()
     if settings.llm_mode == "mock":
@@ -56,13 +54,9 @@ async def snapshot(
     else:
         model_status = "unconfigured"
         model_detail = "未接入"
-    shadow = (
-        await shadow_governance.snapshot(db, tenant)
-        if tenant
-        else {"status": "unconfigured"}
-    )
+    shadow = await shadow_governance.snapshot(db, tenant) if tenant else {"status": "unconfigured"}
     shadow_status = shadow.get("status") or "unconfigured"
-    items = {
+    items: dict[str, dict[str, Any]] = {
         "account_audit": sources.get("account_audit") or {"status": health.get("status")},
         "business_audit": sources.get("business_audit") or {"status": health.get("status")},
         "upload_audit": sources.get("upload_audit") or {"status": health.get("status")},
@@ -83,8 +77,7 @@ async def snapshot(
         "transfer_judgment": "当前无法判断成功外传",
         "proven_exfil": False,
         "items": {
-            key: {**value, "label": _label(value.get("status"))}
-            for key, value in items.items()
+            key: {**value, "label": _label(value.get("status"))} for key, value in items.items()
         },
         "device_id": device_id,
         "source_details": {

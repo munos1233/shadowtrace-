@@ -1,0 +1,249 @@
+{
+  "health": {
+    "status": "ok"
+  },
+  "background": {
+    "capability": {
+      "event_id": "evt-mode-background",
+      "connector_id": "lab-source",
+      "configured": true,
+      "online": false,
+      "simulated": true,
+      "response_operations": [
+        {
+          "operation_code": "block_domain",
+          "target_type": "domain",
+          "display_name": "Block a domain.",
+          "action_level": "l2"
+        },
+        {
+          "operation_code": "block_ip",
+          "target_type": "ip",
+          "display_name": "Block an IP address.",
+          "action_level": "l2"
+        },
+        {
+          "operation_code": "block_process",
+          "target_type": "process",
+          "display_name": "Block a process hash/name. Rollback only if Provider declares it.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "disable_account",
+          "target_type": "account",
+          "display_name": "Disable an account.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "force_logout",
+          "target_type": "account",
+          "display_name": "Force logout of an account session.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "isolate_host",
+          "target_type": "host",
+          "display_name": "Isolate a host from the network.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "quarantine_file",
+          "target_type": "file",
+          "display_name": "Quarantine a suspicious file.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "reset_password",
+          "target_type": "account",
+          "display_name": "Reset an account password.",
+          "action_level": "l4"
+        },
+        {
+          "operation_code": "revoke_token",
+          "target_type": "account",
+          "display_name": "Revoke an account token / session credential.",
+          "action_level": "l4"
+        },
+        {
+          "operation_code": "scan_host_for_virus",
+          "target_type": "host",
+          "display_name": "Trigger a host virus scan. Rollback only if Provider declares it.",
+          "action_level": "l3"
+        }
+      ],
+      "can_analyze": true,
+      "can_review_evidence": true,
+      "can_propose_response": false,
+      "analysis_mode": "analysis_only",
+      "model_state": "simulated",
+      "task_mode": "background",
+      "orchestration_mode": "analysis_only",
+      "approval_policy_version": "issue109_v1",
+      "auto_response_enabled": false,
+      "disabled_reasons": [
+        "部署仅允许分析"
+      ],
+      "evidence_version": 1,
+      "policy_version": "59f64b3df8c9465e1008199eae29e0a98a43bb81975184f862582871ee1284fc",
+      "active_task": null
+    },
+    "accepted": {
+      "revision": 1,
+      "task_mode": "background",
+      "event_id": "evt-mode-background",
+      "task_id": "9bf52b311261347aeb7a26f84621cebb6ce10e037680d8969230e7320f11f8bc",
+      "intent_id": "iin-fixture-background",
+      "status": "new",
+      "include_response_execution": false,
+      "generate_report": false,
+      "full_loop_available": false
+    },
+    "started": {
+      "event_id": "evt-mode-background",
+      "intent_id": "iin-fixture-background",
+      "revision": 1,
+      "task_id": "9bf52b311261347aeb7a26f84621cebb6ce10e037680d8969230e7320f11f8bc",
+      "task_mode": "background",
+      "state": "STARTED",
+      "intent_status": "started",
+      "event_status": "triaging"
+    },
+    "terminal": {
+      "event_id": "evt-mode-background",
+      "intent_id": "iin-fixture-background",
+      "revision": 1,
+      "task_id": "9bf52b311261347aeb7a26f84621cebb6ce10e037680d8969230e7320f11f8bc",
+      "task_mode": "background",
+      "state": "SUCCESS",
+      "intent_status": "terminal",
+      "event_status": "reporting"
+    }
+  },
+  "celery": {
+    "capability": {
+      "event_id": "evt-mode-celery",
+      "connector_id": "lab-source",
+      "configured": true,
+      "online": false,
+      "simulated": true,
+      "response_operations": [
+        {
+          "operation_code": "block_domain",
+          "target_type": "domain",
+          "display_name": "Block a domain.",
+          "action_level": "l2"
+        },
+        {
+          "operation_code": "block_ip",
+          "target_type": "ip",
+          "display_name": "Block an IP address.",
+          "action_level": "l2"
+        },
+        {
+          "operation_code": "block_process",
+          "target_type": "process",
+          "display_name": "Block a process hash/name. Rollback only if Provider declares it.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "disable_account",
+          "target_type": "account",
+          "display_name": "Disable an account.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "force_logout",
+          "target_type": "account",
+          "display_name": "Force logout of an account session.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "isolate_host",
+          "target_type": "host",
+          "display_name": "Isolate a host from the network.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "quarantine_file",
+          "target_type": "file",
+          "display_name": "Quarantine a suspicious file.",
+          "action_level": "l3"
+        },
+        {
+          "operation_code": "reset_password",
+          "target_type": "account",
+          "display_name": "Reset an account password.",
+          "action_level": "l4"
+        },
+        {
+          "operation_code": "revoke_token",
+          "target_type": "account",
+          "display_name": "Revoke an account token / session credential.",
+          "action_level": "l4"
+        },
+        {
+          "operation_code": "scan_host_for_virus",
+          "target_type": "host",
+          "display_name": "Trigger a host virus scan. Rollback only if Provider declares it.",
+          "action_level": "l3"
+        }
+      ],
+      "can_analyze": true,
+      "can_review_evidence": true,
+      "can_propose_response": false,
+      "analysis_mode": "analysis_only",
+      "model_state": "simulated",
+      "task_mode": "celery",
+      "orchestration_mode": "analysis_only",
+      "approval_policy_version": "issue109_v1",
+      "auto_response_enabled": false,
+      "disabled_reasons": [
+        "部署仅允许分析"
+      ],
+      "evidence_version": 1,
+      "policy_version": "526f7f3afbcd024b8078b72b41d7c1c13e32a18437a4ac831af24784df11c1f8",
+      "active_task": null
+    },
+    "accepted": {
+      "revision": 1,
+      "task_mode": "celery",
+      "event_id": "evt-mode-celery",
+      "task_id": "1f41bda2b1ed97260627cc086cae38b2d6e8f6a55be2da79b90198b11f40ab18",
+      "intent_id": "iin-fixture-celery",
+      "status": "new",
+      "include_response_execution": false,
+      "generate_report": false,
+      "full_loop_available": false
+    },
+    "started": {
+      "event_id": "evt-mode-celery",
+      "intent_id": "iin-fixture-celery",
+      "revision": 1,
+      "task_id": "1f41bda2b1ed97260627cc086cae38b2d6e8f6a55be2da79b90198b11f40ab18",
+      "task_mode": "celery",
+      "state": "STARTED",
+      "intent_status": "started",
+      "event_status": "triaging"
+    },
+    "retry": {
+      "event_id": "evt-mode-celery",
+      "intent_id": "iin-fixture-celery",
+      "revision": 2,
+      "task_id": "d28fd8a9579aff21de5ebceb9b8d55db6a5e04f5f413f56f91551478e566f52e",
+      "task_mode": "celery",
+      "state": "RETRY",
+      "intent_status": "retry",
+      "event_status": "triaging"
+    },
+    "terminal": {
+      "event_id": "evt-mode-celery",
+      "intent_id": "iin-fixture-celery",
+      "revision": 2,
+      "task_id": "d28fd8a9579aff21de5ebceb9b8d55db6a5e04f5f413f56f91551478e566f52e",
+      "task_mode": "celery",
+      "state": "SUCCESS",
+      "intent_status": "terminal",
+      "event_status": "reporting"
+    }
+  }
+}

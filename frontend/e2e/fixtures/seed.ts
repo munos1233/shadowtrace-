@@ -1,6 +1,6 @@
 /**
  * ISSUE-077 global setup: ingest ISSUE-011 demo data via REST API, trigger
- * investigation, and wait until report / timeline / graph / L4 approval are ready.
+ * investigation, and wait until report / timeline / graph / approval are ready.
  *
  * Writes `frontend/e2e/.seed.json` for specs to consume.
  *
@@ -18,6 +18,8 @@ const SEED_STATE_PATH = path.join(__dirname, "..", ".seed.json");
 const BACKEND_BASE_URL =
   process.env.E2E_BACKEND_URL ?? "http://127.0.0.1:8000/api/v1";
 const AUTH_TOKEN = process.env.E2E_AUTH_TOKEN ?? "e2e-token";
+// 与 Compose 演示身份同组织，覆盖场景包里所有原始引用。
+export const E2E_TENANT_ID = process.env.E2E_TENANT_ID ?? "tenant-demo";
 
 export interface SeedState {
   analysisEventId: string;
@@ -126,8 +128,8 @@ function buildTelemetryReference(record: ScenarioRecord): Json {
   return {
     source_kind: isAsset ? "asset" : "log",
     source_product: "mock_xdr",
-    source_tenant_id: "tenant-demo",
-    connector_id: "conn-disposition",
+    source_tenant_id: E2E_TENANT_ID,
+    connector_id: `conn-disposition-e2e-${E2E_TENANT_ID}`,
     source_object_type: channel,
     source_object_id: recordId,
     parent_source_object_id: null,
@@ -210,6 +212,8 @@ function suffixReference(reference: Json, stamp: string): Json {
   const sourceObjectId = String(reference.source_object_id ?? "object");
   return {
     ...reference,
+    connector_id: `${String(reference.connector_id)}-e2e-${E2E_TENANT_ID}`,
+    source_tenant_id: E2E_TENANT_ID,
     source_object_id: `${sourceObjectId}-e2e-${stamp}`,
   };
 }
@@ -309,14 +313,14 @@ async function ingestScenarioPackVariant(options: {
 }
 
 async function ingestScenarioPack(): Promise<string> {
-  return ingestScenarioPackVariant({ stamp: "analysis" });
+  return ingestScenarioPackVariant({ stamp: `analysis-${Date.now()}` });
 }
 
 async function createApprovalEvent(): Promise<string> {
   const stamp = String(Date.now());
   return ingestScenarioPackVariant({
     stamp: `approval-${stamp}`,
-    incidentTitle: `E2E L4 approval insider_data_exfiltration ${stamp}`,
+    incidentTitle: `E2E approval insider_data_exfiltration ${stamp}`,
   });
 }
 
@@ -325,23 +329,31 @@ async function triggerInvestigate(
   options: { includeResponseExecution?: boolean } = {},
 ): Promise<void> {
   const includeResponseExecution = options.includeResponseExecution ?? false;
+  const preview = await api<{
+    event_id: string;
+    can_analyze: boolean;
+    can_propose_response: boolean;
+    evidence_version: number;
+    policy_version: string;
+    disabled_reasons: string[];
+  }>("GET", `/events/${eventId}/investigation-capability`);
+  const view = preview.data;
+  if (preview.status !== 200 || view?.event_id !== eventId ||
+      view.can_analyze !== true || (includeResponseExecution && view.can_propose_response !== true) ||
+      !Number.isSafeInteger(view.evidence_version) || view.evidence_version < 1 || !view.policy_version) {
+    throw new Error(`investigation preview failed (${preview.status}) for ${eventId}: ${JSON.stringify(view).slice(0, 400)}`);
+  }
   const { status, data } = await api("POST", `/events/${eventId}/investigate`, {
     force_replan: false,
     include_response_execution: includeResponseExecution,
+    evidence_version: view.evidence_version,
+    policy_version: view.policy_version,
+    generate_report: true,
   });
-  if (status !== 202 && status !== 200) {
-    const code =
-      data && typeof data === "object" && "error_code" in data
-        ? String((data as Json).error_code)
-        : "";
-    if (
-      code !== "investigation_in_progress" &&
-      code !== "invalid_state_transition"
-    ) {
-      throw new Error(
-        `investigate ${eventId} failed (${status}): ${JSON.stringify(data).slice(0, 400)}`,
-      );
-    }
+  if ((status !== 202 && status !== 200) || data.event_id !== eventId || !data.task_id) {
+    throw new Error(
+      `investigate ${eventId} failed (${status}): ${JSON.stringify(data).slice(0, 400)}`,
+    );
   }
 }
 
@@ -401,27 +413,93 @@ async function waitAnalysisReady(eventId: string): Promise<void> {
   });
 }
 
+type PendingAction = {
+  action_id: string;
+  action_level: string;
+  status: string;
+  tool_name: string;
+  target: string;
+};
+
+async function pendingActions(eventId: string) {
+  const actions = await api<{items: PendingAction[]}>(
+    "GET", `/events/${eventId}/actions?status=waiting_approval&page_size=50`,
+  );
+  if (actions.status !== 200) throw new Error(`actions failed (${actions.status})`);
+  return actions.data.items.filter(item => item.status === "waiting_approval");
+}
+
 async function waitApprovalReady(eventId: string): Promise<string> {
-  return waitFor(`L4 waiting_approval for ${eventId}`, async () => {
-    const detail = await api<{ event: { status: string } }>(
-      "GET",
-      `/events/${eventId}`,
-    );
-    const eventStatus = detail.data.event?.status;
-    if (eventStatus === "failed") {
-      throw new Error(`approval event ${eventId} failed`);
-    }
-    const actions = await api<{
-      items: Array<{ action_id: string; action_level: string; status: string }>;
-    }>("GET", `/events/${eventId}/actions?status=waiting_approval&page_size=50`);
-    if (actions.status !== 200) return null;
-    const l4 = (actions.data.items ?? []).find(
-      (item) =>
-        item.status === "waiting_approval" &&
-        String(item.action_level).toLowerCase() === "l4",
-    );
-    return l4?.action_id ?? null;
+  // 同账号重复处置按策略只保留禁用账号。完整自动方案还应隔离主机并阻断异常 IP。
+  return waitFor(`response plan waiting_approval for ${eventId}`, async () => {
+    const detail = await api<{ event: { status: string } }>("GET", `/events/${eventId}`);
+    if (detail.data.event?.status !== "waiting_approval") return null;
+    const actions = await pendingActions(eventId);
+    const account = actions.find(item => item.action_level === "l3" && item.tool_name === "disable_account");
+    const host = actions.some(item => item.action_level === "l3" && item.tool_name === "isolate_host");
+    const block = actions.some(item => item.action_level === "l2" && item.tool_name === "block_ip");
+    return account && host && block ? account.action_id : null;
   });
+}
+
+export async function createManualL4() {
+  // 独立模拟账号走预览、确认、审批，不能为验证 L4 让模型对同一对象重复处置。
+  const stamp = Date.now().toString(36);
+  const target = `e2e-account-${stamp}`;
+  const incident = loadScenarioPack().incidents?.[0];
+  if (!incident) throw new Error("missing demo incident reference");
+  const reference = suffixReference(incident.reference, `manual-${stamp}`);
+  const { event_id: eventId } = await ingestSourceRecord({
+    reference,
+    normalized: {
+      title: `E2E manual review ${stamp}`,
+      event_type: "account_anomaly",
+      account: target,
+      severity: "low",
+    },
+  });
+  if (!eventId) throw new Error("manual L4 incident did not create an event");
+  const view = await api("GET", `/events/${eventId}/investigation-capability`);
+  if (view.status !== 200 || view.data.event_id !== eventId ||
+      view.data.model_state !== "simulated" || view.data.can_propose_response !== true) {
+    throw new Error("manual L4 fixture requires a simulated response-capable event");
+  }
+  const route = `/events/${eventId}/action-drafts`;
+  const request = {
+    request_id: `manual-e2e-${stamp}`,
+    device_id: reference.connector_id,
+    operation_code: "revoke_token",
+    target_type: "account",
+    target,
+    reason: "E2E 模拟账号的独立 L4 审批验证",
+  };
+  type Draft = {action_id: string; preview: {preview_hash: string; target: string}};
+  const preview = await api<Draft>("POST", route, { ...request, preview_only: true });
+  if (preview.status !== 200 || !preview.data.action_id ||
+      preview.data.preview.target !== target || !preview.data.preview.preview_hash) {
+    throw new Error(`manual preview failed (${preview.status})`);
+  }
+  const confirm = await api<Draft>("POST", route, {
+    ...request, preview_only: false, preview_hash: preview.data.preview.preview_hash,
+  });
+  if (confirm.status !== 200 || confirm.data.action_id !== preview.data.action_id) {
+    throw new Error(`manual confirmation failed (${confirm.status})`);
+  }
+  const action = (await pendingActions(eventId)).find(item => item.action_id === confirm.data.action_id);
+  if (!action || action.action_level !== "l4" || action.tool_name !== "revoke_token" ||
+      action.target !== target) throw new Error("L4 action missing from approval queue");
+  return { manualEventId: eventId, manualActionId: action.action_id };
+}
+
+export async function createApprovalPlan() {
+  console.log("[e2e seed] creating full-loop approval event…");
+  const approvalEventId = await createApprovalEvent();
+  await triggerInvestigate(approvalEventId, { includeResponseExecution: true });
+  const approvalActionId = await waitApprovalReady(approvalEventId);
+  console.log(
+    `[e2e seed] approval event=${approvalEventId} action=${approvalActionId}`,
+  );
+  return { approvalEventId, approvalActionId };
 }
 
 export default async function globalSetup(): Promise<void> {
@@ -441,13 +519,7 @@ export default async function globalSetup(): Promise<void> {
   await waitAnalysisReady(analysisEventId);
   console.log("[e2e seed] analysis artifacts ready");
 
-  console.log("[e2e seed] creating L4 approval event…");
-  const approvalEventId = await createApprovalEvent();
-  await triggerInvestigate(approvalEventId, { includeResponseExecution: true });
-  const approvalActionId = await waitApprovalReady(approvalEventId);
-  console.log(
-    `[e2e seed] approval event=${approvalEventId} action=${approvalActionId}`,
-  );
+  const { approvalEventId, approvalActionId } = await createApprovalPlan();
 
   const state: SeedState = {
     analysisEventId,

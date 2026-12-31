@@ -10,6 +10,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from scripts.evaluation_targets import evaluation_database_url
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
 DEFAULT_DATASET = REPO_ROOT / "data" / "evaluation" / "detection_shadow_v1"
@@ -376,7 +378,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--database-url",
-        default="postgresql+asyncpg://shadowtrace:shadowtrace@127.0.0.1:5432/shadowtrace",
+        type=evaluation_database_url,
+        required=True,
         help="PostgreSQL URL for canonical truth persistence",
     )
     parser.add_argument(

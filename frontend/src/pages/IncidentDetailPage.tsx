@@ -1,6 +1,7 @@
+import IncidentModelReviewPanel from "../components/IncidentModelReviewPanel";
 import PrivilegeEvidence from "../components/PrivilegeEvidence";
 import IncidentWorkPanel, { EventReferences } from "../components/IncidentWorkPanel";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Alert, Button, Card, Tag, Typography } from "antd";
 import { riskReasons, getCaseCoverage, getCrossDomainIncident, type AuditCoverage, type BusinessStep, type CrossDomainCase } from "../services/incidentApi";
@@ -162,6 +163,10 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
       });
     return () => controller.abort();
   }, [incidentId, attempt, after, background]);
+  const reviewUnavailable = useCallback(() => {
+    setDetail(null);
+    setFailed("当前案件或研判权限已变化，请重新核对。");
+  }, []);
   const reload = () => {
     setAfter(undefined);
     setBackground(undefined);
@@ -206,7 +211,7 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
           : "缺少可核验的端侧会话绑定或匹配记录，无法确认本地行为人"}
         description={detail.sequence_ids?.includes("sensitive-new-upload-v1")
           ? "审计记录显示异常登录后访问敏感对象，随后向新目的地上传成功。上传内容与读取对象是否一致仍需核实。"
-          : "按步骤核实上传结果。连接和软总线阶段记录不能证明上传完成。"} />
+          : "按步骤核实上传结果。连接和会话建立记录不能证明上传完成。"} />
       <Typography.Paragraph style={{ marginTop: 12 }}>
         跨域线索供人工研判。此规则不下发处置，不自动关单。
       </Typography.Paragraph>
@@ -214,6 +219,12 @@ function CrossDomainView({ incidentId }: { incidentId: string }) {
         <AuditStep key={step.source_id ?? `${step.relation}-${index}`} step={step}
           scored={!!step.source_id && !!detail.baseline_state?.scored_observation_ids?.includes(step.source_id)} />
       ))}
+      {detail.publication_version && (
+        <IncidentModelReviewPanel key={`${incidentId}-${detail.publication_version}`} lazy
+          incidentId={incidentId} version={String(detail.publication_version)}
+          publication={detail.publication_version} refresh={reload}
+          unavailable={reviewUnavailable} />
+      )}
       {bg && bg.total > 0 && <Card size="small" style={{ marginTop: 16 }}
         title={`同会话背景 · ${bg.total} 条 · 背景版本 ${bg.version}`}>
         <Typography.Paragraph type="secondary">仅供调查参考，未计入命中或风险评分。</Typography.Paragraph>

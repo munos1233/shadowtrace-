@@ -135,6 +135,19 @@ describe("eventApi", () => {
     });
   });
 
+  it("binds the per-event policy and evidence versions to the investigation request", async () => {
+    await eventApi.getInvestigationCapability("evt-1");
+    expect(mockGet).toHaveBeenCalledWith("/events/evt-1/investigation-capability", {
+      skipGlobalErrorToast: true,
+    });
+    await eventApi.triggerInvestigation("evt-1", { evidenceVersion: 7, policyVersion: "scope-v1" });
+    expect(mockPost).toHaveBeenCalledWith(
+      "/events/evt-1/investigate",
+      { include_response_execution: false, generate_report: true, evidence_version: 7, policy_version: "scope-v1" },
+      { skipGlobalErrorToast: true },
+    );
+  });
+
   it("triggerInvestigation skips global error toast for page-local handling", async () => {
     await eventApi.triggerInvestigation("evt-1", { includeResponseExecution: true });
     expect(mockPost).toHaveBeenCalledWith(

@@ -1,14 +1,14 @@
 #!/bin/sh
 # Apply schema before serving traffic so Compose/e2e never hit an empty DB.
 # Set SKIP_DB_MIGRATE=true for services that must not run alembic (ISSUE-238):
-# mock-xdr (stateless), Celery worker / beat / scheduler-worker (backend owns migrate).
+# mock-xdr (stateless), Celery worker / beat (backend owns migrate).
 # Set SEED_PLAYBOOK_RELEASE=true on the backend (demo/dev Compose) so
-# /health.playbook_resources is ready before the process accepts traffic (ISSUE-245).
+# /ops/health.playbook_resources is ready before the process accepts traffic (ISSUE-245).
 # Workers/schedulers must leave SEED_PLAYBOOK_RELEASE unset/false (backend owns seed).
 set -eu
 if [ "${SKIP_DB_MIGRATE:-}" != "true" ]; then
-  echo "Running alembic upgrade head ..."
-  python -m alembic upgrade head
+  echo "Verifying and applying release migration ..."
+  python -m app.db.release_migration --upgrade
   echo "Migrations applied."
 fi
 if [ "${SEED_PLAYBOOK_RELEASE:-}" = "true" ]; then

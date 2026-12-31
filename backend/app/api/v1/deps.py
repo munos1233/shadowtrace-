@@ -19,16 +19,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.core.redis_client import RedisClient
 from app.db.session_provider import get_session_provider, reset_session_provider
+from app.playbook.resources import LoadedPlaybookResources
 
 if TYPE_CHECKING:
     from app.orchestration.graph_resume_observability import ResumeStatus
     from app.services.execution_job_query_service import ExecutionJobQueryService
 
 logger = logging.getLogger(__name__)
-_PLAYBOOK_NOTICE: dict[str, object] = {"key": None, "count": 0}
+_PLAYBOOK_NOTICE: dict[str, Any] = {"key": None, "count": 0}
 
 
-def note_playbook_resources(resources) -> None:
+def note_playbook_resources(resources: LoadedPlaybookResources) -> None:
     if resources.status == "ready":
         return
     notice = (resources.status, tuple(resources.reasons), resources.active_release_id)
@@ -45,6 +46,7 @@ def note_playbook_resources(resources) -> None:
                 "repeat_count": _PLAYBOOK_NOTICE["count"],
             },
         )
+
 
 # --------------------------------------------------------------------------- #
 # Lazy singletons (session factory owned by SessionProvider — ISSUE-118)
@@ -207,16 +209,10 @@ def _get_event_bus() -> Any:
 async def get_event_service() -> Any:
     global _event_service
     if _event_service is None:
-        from app.services.auto_investigate_policy import AutoInvestigatePolicyService
         from app.services.event_service import EventService
-        from app.services.investigation_intent_service import InvestigationIntentService
 
         state_machine = await get_state_machine()
-        intent_service = InvestigationIntentService(
-            _get_session_factory(),
-            policy=AutoInvestigatePolicyService(),
-            degraded_flags=_get_degraded_flags(),
-        )
+        intent_service = await get_investigation_intent_service()
         _event_service = EventService(
             _get_session_factory(),
             _get_context_store(),
@@ -287,11 +283,11 @@ async def get_approval_engine() -> Any:
         from app.services.approval_engine import ApprovalEngine
 
         state_machine = await get_state_machine()
-        from app.agents.response_agent import build_mock_capability_manifest
+        from app.adapters.factory import response_manifest
 
         _approval_engine = ApprovalEngine(
             _get_session_factory(),
-            capability_manifest=build_mock_capability_manifest(),
+            capability_manifest=response_manifest(get_settings()),
             event_bus=_get_event_bus(),
             state_machine=state_machine,
             context_store=_get_context_store(),
@@ -626,16 +622,31 @@ async def _build_production_investigation_graph(
     # P0-03: fail closed with a named ConfigurationError (not a raw KeyError)
     # when any investigation DI is missing, so production miswiring is explicit.
     for _key in (
-        "wm", "llm_client", "budget_service", "output_guard", "trace_service",
-        "event_service", "session_factory", "memory", "tool_executor",
-        "triage", "evidence", "risk", "report", "rag", "graph_agent",
-        "state_machine", "degraded_flags", "context_store",
+        "wm",
+        "llm_client",
+        "budget_service",
+        "output_guard",
+        "trace_service",
+        "event_service",
+        "session_factory",
+        "memory",
+        "tool_executor",
+        "triage",
+        "evidence",
+        "risk",
+        "report",
+        "rag",
+        "graph_agent",
+        "state_machine",
+        "degraded_flags",
+        "context_store",
     ):
         _require_stack_dep(stack, _key, _key)
     wm = stack["wm"]
     event_bus = _get_event_bus()
     memory_agent = _require_stack_dep(stack, "memory", "memory_agent")
-    from app.agents.response_agent import build_mock_capability_manifest
+    from app.adapters.factory import response_manifest
+    from app.models.tool_meta import CapabilityManifest
 
     response_agent = ResponseAgent(
         llm_client=stack["llm_client"],
@@ -648,7 +659,12 @@ async def _build_production_investigation_graph(
         session_factory=stack["session_factory"],
         playbook_kb_service=stack.get("playbook_kb_service"),
         playbook_release_service=stack.get("playbook_release_service"),
-        capability_manifest=build_mock_capability_manifest(),
+        capability_manifest=response_manifest(get_settings()),
+        capability_resolver=lambda ref: (
+            response_manifest(get_settings(), ref)
+            if ref is not None
+            else CapabilityManifest(provider_name="unbound")
+        ),
     )
     verify_agent = VerifyAgent(
         tool_executor=stack["tool_executor"],
@@ -927,6 +943,7 @@ async def _build_investigation_agents() -> dict[str, Any]:
     budget_service = BudgetService(
         redis=_get_redis(),
         settings=settings,
+        require_redis_reservation=settings.llm_mode.strip().lower() != "mock",
         attempt_redis_recovery=settings.budget_attempt_redis_recovery,
         recovery_interval_seconds=settings.budget_redis_recovery_interval_seconds,
     )
@@ -954,10 +971,7 @@ async def _build_investigation_agents() -> dict[str, Any]:
     llm_client = get_llm_client(
         settings=settings,
         budget_service=budget_service,
-        # ConvergenceGuardHook declares a sync record_step while ConvergenceGuard
-        # is async — BaseLLMClient._check_convergence dispatches via
-        # _is_async_callable, so the mismatch is runtime-compatible.
-        convergence_guard=convergence_guard,  # type: ignore[arg-type]
+        convergence_guard=convergence_guard,
     )
     tool_executor = get_tool_executor()
     tool_executor.budget_service = budget_service

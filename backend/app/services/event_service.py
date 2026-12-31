@@ -354,7 +354,7 @@ def _normalized_baseline_from_dict(
 ) -> dict[str, Any] | None:
     """Project immutable source baseline fields for ISSUE-102 risk floor."""
     baseline: dict[str, Any] = {}
-    normalized = parameter_view.safe_fields(normalized)
+    normalized = parameter_view.safe_fields(normalized) if normalized is not None else None
     if isinstance(normalized, dict):
         if parameter_view.is_parameter(normalized):
             baseline.update(normalized)
@@ -454,11 +454,17 @@ def _source_snapshot_from_row(row: orm.SecurityEvent) -> dict[str, Any]:
 
 
 def _attributes_from_event_row(row: orm.SecurityEvent, creation: SourceReference) -> dict[str, Any]:
-    """Project device identity from the frozen snapshot. The event table has no attributes column."""
+    """事件表无 attributes 列，设备标识取自冻结快照。"""
     attributes: dict[str, Any] = {}
-    raw = parameter_view.safe_snapshot(row.raw_alert_snapshot) if isinstance(row.raw_alert_snapshot, dict) else {}
-    normalized = raw.get("normalized") if isinstance(raw.get("normalized"), dict) else {}
-    nested = normalized.get("attributes") if isinstance(normalized.get("attributes"), dict) else {}
+    raw = (
+        parameter_view.safe_snapshot(row.raw_alert_snapshot)
+        if isinstance(row.raw_alert_snapshot, dict)
+        else {}
+    )
+    norm = raw.get("normalized")
+    normalized = norm if isinstance(norm, dict) else {}
+    attrs = normalized.get("attributes")
+    nested = attrs if isinstance(attrs, dict) else {}
     device_id = ""
     for candidate in (normalized.get("device_id"), nested.get("device_id"), creation.connector_id):
         if isinstance(candidate, str) and candidate.strip():
@@ -518,7 +524,9 @@ def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
         disposition_source_ref=disposition,
         disposition_policy=DispositionPolicy(row.disposition_policy),
         raw_alert_ids=list(row.raw_alert_ids or []),
-        raw_alert_snapshot=parameter_view.safe_snapshot(row.raw_alert_snapshot),
+        raw_alert_snapshot=parameter_view.safe_snapshot(row.raw_alert_snapshot)
+        if row.raw_alert_snapshot is not None
+        else None,
         source_type=row.source_type,
         occurred_at=row.occurred_at,
         created_at=row.created_at,
@@ -528,7 +536,9 @@ def _security_event_from_row(row: orm.SecurityEvent) -> SecurityEvent:
         degraded_flags=[str(f) for f in (row.degraded_flags or [])],
         escalated=bool(row.escalated),
         external_unsynced=bool(row.external_unsynced),
-        event_context_snapshot=parameter_view.safe_context(row.event_context_snapshot),
+        event_context_snapshot=parameter_view.safe_context(row.event_context_snapshot)
+        if row.event_context_snapshot is not None
+        else None,
         attributes=_attributes_from_event_row(row, creation),
         row_version=int(row.row_version or 1),
         classification_source=derive_classification_source(
@@ -636,6 +646,8 @@ class EventService:
         """Create (or idempotently return) an event for a primary source reference."""
         ingest = IngestableSource(reference=primary_ref, **kwargs)
         bundle = await self._ingest_with_unique_retry(ingest)
+        if bundle.event is None:
+            raise ValueError("Primary source produced no security event")
         await self._post_create_side_effects(
             bundle.event,
             force_context_refresh=not bundle.idempotent,
@@ -661,14 +673,44 @@ class EventService:
         severity: Severity = Severity.LOW,
         occurred_at: datetime | None = None,
         primary_entity: str | None = None,
+        manual_reference: SourceReference | None = None,
     ) -> SecurityEvent:
-        """File / manual fallback create path (no stable external source ID)."""
+        """本地文件和人工登记。人工声明仅绑定来源身份，不授予写回或签发权限。"""
         now = occurred_at or datetime.now(UTC)
         payload_hash = hashlib.sha256(
             orjson.dumps(raw_alert, option=orjson.OPT_SORT_KEYS)
         ).hexdigest()
         entity_key = primary_entity or str(raw_alert.get("entity") or "unknown")
-        identity = f"file|{entity_key}|{payload_hash}"
+        reference = None
+        if manual_reference is not None:
+            if source_type != "manual":
+                raise ValidationError("仅人工登记可传入来源声明")
+            reference = SourceReference(
+                source_kind=manual_reference.source_kind,
+                source_product=manual_reference.source_product,
+                source_tenant_id=manual_reference.source_tenant_id,
+                connector_id=manual_reference.connector_id,
+                source_object_id=manual_reference.source_object_id,
+                source_object_type=manual_reference.source_object_type,
+                ingested_at=now,
+                raw_payload_hash=payload_hash,
+            )
+            # 身份、类别和等级进入去重键。客户端时间、状态、令牌不作为授权事实。
+            entity_key = hashlib.sha256(
+                orjson.dumps(
+                    [
+                        reference.source_tenant_id,
+                        reference.connector_id,
+                        reference.source_product,
+                        reference.source_kind,
+                        reference.source_object_id,
+                        event_type,
+                        severity,
+                        entity_key,
+                    ]
+                )
+            ).hexdigest()
+        identity = f"{source_type}|{entity_key}|{payload_hash}"
         event_id = new_event_id(identity, now)
 
         lock_material = f"{source_type}|{entity_key}|{payload_hash}".encode()
@@ -689,29 +731,23 @@ class EventService:
                 if row is None:
                     # Soft dedup: same payload_hash + primary entity within 1h.
                     window_start = now - FILE_DEDUP_WINDOW
-                    candidates = (
-                        await session.scalars(
-                            select(orm.SecurityEvent).where(
-                                orm.SecurityEvent.source_type == source_type,
-                                orm.SecurityEvent.occurred_at >= window_start,
-                                orm.SecurityEvent.occurred_at <= now + timedelta(seconds=1),
-                            )
+                    row = await session.scalar(
+                        select(orm.SecurityEvent)
+                        .where(
+                            orm.SecurityEvent.source_type == source_type,
+                            orm.SecurityEvent.occurred_at >= window_start,
+                            orm.SecurityEvent.occurred_at <= now + timedelta(seconds=1),
+                            orm.SecurityEvent.raw_alert_snapshot["payload_hash"].astext
+                            == payload_hash,
+                            orm.SecurityEvent.raw_alert_snapshot["primary_entity"].astext
+                            == entity_key,
                         )
-                    ).all()
-                    row = next(
-                        (
-                            candidate
-                            for candidate in candidates
-                            if (candidate.raw_alert_snapshot or {}).get("payload_hash")
-                            == payload_hash
-                            and (candidate.raw_alert_snapshot or {}).get("primary_entity")
-                            == entity_key
-                        ),
-                        None,
+                        .order_by(orm.SecurityEvent.occurred_at.desc(), orm.SecurityEvent.event_id)
+                        .limit(1)
                     )
 
                 if row is None:
-                    creation_ref = SourceReference(
+                    creation_ref = reference or SourceReference(
                         source_kind=SourceObjectKind.ALERT,
                         source_product="file",
                         source_tenant_id="local",
@@ -1031,12 +1067,17 @@ class EventService:
         page_size: int = 20,
         sort_by: str | None = None,
         sort_order: str | None = None,
-        probe_scope: tuple[str, frozenset[str]] | None = None,
+        source_scope: tuple[str, frozenset[str]] | None = None,
     ) -> EventListResult:
-        _ = probe_scope
         page = max(1, page)
         page_size = min(max(1, page_size), 200)
         filters: list[Any] = []
+        if source_scope is not None:
+            tenant, connectors = source_scope
+            ref = orm.SecurityEvent.creation_source_ref
+            filters.append(ref["source_tenant_id"].astext == tenant)
+            if connectors:
+                filters.append(ref["connector_id"].astext.in_(connectors))
         if status is not None:
             filters.append(
                 orm.SecurityEvent.status
@@ -1292,9 +1333,7 @@ class EventService:
         )
         next_snapshot = current_snapshot
         if isinstance(risk_assessment, dict) and risk_assessment:
-            next_snapshot = merge_risk_assessment_into_snapshot(
-                current_snapshot, risk_assessment
-            )
+            next_snapshot = merge_risk_assessment_into_snapshot(current_snapshot, risk_assessment)
         # 同一份风险结论是幂等刷新。它不能推进事件证据版本。
         unchanged = (
             row.risk_score == risk_score
@@ -1665,6 +1704,8 @@ class EventService:
         reason: str,
         operator: str,
         reinvestigate: bool = False,
+        source_tenant_id: str | None = None,
+        expected_row_version: int | None = None,
     ) -> SecurityEvent:
         """Persist analyst event_type override with audit + human marker (ISSUE-209).
 
@@ -1702,6 +1743,15 @@ class EventService:
                     raise EventNotFoundError(
                         f"event {event_id} not found",
                         details={"event_id": event_id},
+                    )
+                if (
+                    source_tenant_id
+                    and (row.creation_source_ref or {}).get("source_tenant_id") != source_tenant_id
+                ):
+                    raise EventNotFoundError("事件不存在", details={"event_id": event_id})
+                if expected_row_version is not None and row.row_version != expected_row_version:
+                    raise ClassificationConflictError(
+                        "事件已更新，请刷新后重新分类", details={"event_id": event_id}
                     )
                 current_status = EventStatus(row.status)
                 if current_status in _CLASSIFICATION_LOCKED_STATUSES:
@@ -2178,7 +2228,9 @@ class EventService:
             from app.services.report_quality import report_quality_from_row
 
             frozen = await session.scalar(
-                select(orm.SecurityEvent.raw_alert_snapshot).where(orm.SecurityEvent.event_id == row.event_id)
+                select(orm.SecurityEvent.raw_alert_snapshot).where(
+                    orm.SecurityEvent.event_id == row.event_id
+                )
             )
             sections = [ReportSection.model_validate(item) for item in (row.sections or [])]
             title, summary = row.title, row.summary
@@ -2641,7 +2693,9 @@ class EventService:
         async with self._session_factory() as session:
             async with session.begin():
                 await self._ensure_connector(session, source)
-                obj, source_state = await self._upsert_source_object(session, source, source_record_id)
+                obj, source_state = await self._upsert_source_object(
+                    session, source, source_record_id
+                )
 
                 # Idempotent: same source object already linked.
                 existing_link = await session.scalar(
@@ -2665,7 +2719,8 @@ class EventService:
                         created=False,
                         # 已绑定告警仍可收到新的执行反证。只刷新证据，不重复建警或派任务。
                         idempotent=not (
-                            source_state == "update" and (source.normalized or {}).get("exec_revision")
+                            source_state == "update"
+                            and (source.normalized or {}).get("exec_revision")
                         ),
                         source_object_id=ref.source_object_id,
                         source_revision=int(obj.current_state_version),
@@ -3298,11 +3353,16 @@ class EventService:
                     )
                 )
             await session.flush()
+            # 旧告警各自保留调查状态，新创建的主事件仍需独立进行准入判断。
+            intent_id = await self._attach_auto_investigate_intent(
+                session, created, source, link_role=LINK_ROLE_PRIMARY, created_or_promoted=True
+            )
             return _CreateBundle(
                 event=created,
                 source_record_id=incident_record_id,
                 created=True,
                 related_only=True,
+                intent_ids=(intent_id,) if intent_id else (),
             )
 
         merged_event_ids: list[str] = []
@@ -3480,7 +3540,9 @@ class EventService:
         resolved: list[tuple[SourceReference, dict[str, Any]]] = []
         for obj in children:
             if obj.normalized:
-                resolved.append((_ref_from_source_object(obj), parameter_view.safe_fields(dict(obj.normalized))))
+                resolved.append(
+                    (_ref_from_source_object(obj), parameter_view.safe_fields(dict(obj.normalized)))
+                )
         return resolved
 
     @staticmethod

@@ -145,12 +145,28 @@ def lookup_model_price(model_name: str) -> dict[str, Any]:
     }
 
 
+def site_quote(settings: Settings, model_name: str) -> dict[str, Any]:
+    price = settings.llm_model_prices.get(model_name.strip())
+    if price is not None:
+        return {
+            "known": True,
+            "provider": "site",
+            "currency": "USD",
+            "billing": "paid",
+            "model_name": model_name,
+            **price.model_dump(),
+        }
+    return lookup_model_price(model_name)
+
+
 def paid_models_priced(settings: Settings) -> bool:
     mode = (settings.llm_mode or "mock").strip().lower()
     if mode == "mock":
         return True
     names = [settings.llm_primary_model, *(settings.llm_fallback_models or "").split(",")]
-    return all(lookup_model_price(name)["known"] for name in names if name.strip())
+    return bool(names[0].strip()) and all(
+        site_quote(settings, name)["known"] for name in names if name.strip()
+    )
 
 
 def compute_llm_cost_usd(
@@ -219,7 +235,7 @@ class BudgetService:
         return self._enabled
 
     def _quote(self, model_name: str) -> dict[str, Any]:
-        quote = lookup_model_price(model_name)
+        quote = site_quote(self._settings, model_name)
         if not quote["known"] and self._local_price and self._local_price.model == model_name:
             return {"known": True, "currency": "USD", **self._local_price.model_dump()}
         return quote
@@ -249,7 +265,11 @@ class BudgetService:
         total_tokens = prompt_tokens + completion_tokens
         force_zero = self._settings.llm_mode.strip().lower() == "mock"
         # A provider can return a versioned model ID for the reserved deployment alias.
-        if self._local_price and attempt_id and attempt_id in self._reservations:
+        if (
+            (self._local_price or self._settings.llm_model_prices)
+            and attempt_id
+            and attempt_id in self._reservations
+        ):
             model_name = self._reservations[attempt_id]["model_name"]
         quote = self._quote(model_name)
         if force_zero:
@@ -322,8 +342,11 @@ class BudgetService:
                 usage = persisted
             else:
                 usage = await self.get_usage(event_id)
-            reserved = sum(int(item["tokens"]) for item in self._reservations.values()
-                           if item["event_id"] == event_id)
+            reserved = sum(
+                int(item["tokens"])
+                for item in self._reservations.values()
+                if item["event_id"] == event_id
+            )
             event_budget = int(self._settings.event_token_budget or EVENT_TOKEN_BUDGET)
             agent_cap = int(self._settings.per_agent_token_cap or PER_AGENT_TOKEN_CAP)
             global_budget = int(self._settings.global_token_budget or GLOBAL_TOKEN_BUDGET)
@@ -332,16 +355,27 @@ class BudgetService:
             manual_hold = int(getattr(self._settings, "manual_review_reserve_tokens", 20_000))
             agent_tokens = int(usage.per_agent.get(agent_name, {}).get("tokens", 0))
             auto_limit = event_budget - manual_hold if purpose == "auto" else event_budget
-            if self._local_price and self._local_price.model == model_name:
+            if (self._local_price and self._local_price.model == model_name) or quote.get(
+                "provider"
+            ) == "site":
                 expected = _quoted_cost_usd(quote, prompt_tokens, max_completion_tokens)
-                if usage.event_cost_usd + expected > self._settings.event_cost_budget_usd:
+                held = sum(
+                    item.get("cost", 0.0)
+                    for item in self._reservations.values()
+                    if item["event_id"] == event_id
+                )
+                if usage.event_cost_usd + held + expected > self._settings.event_cost_budget_usd:
                     raise BudgetExceededError("event cost budget exceeded")
             if usage.event_tokens + reserved + estimate > auto_limit:
                 raise BudgetExceededError(
                     "event token budget exceeded",
                     error_code="budget_exceeded",
-                    details={"scope": "event", "current": usage.event_tokens + reserved,
-                             "limit": event_budget, "metric": "tokens"},
+                    details={
+                        "scope": "event",
+                        "current": usage.event_tokens + reserved,
+                        "limit": event_budget,
+                        "metric": "tokens",
+                    },
                 )
             if agent_tokens + estimate > agent_cap:
                 raise BudgetExceededError(
@@ -353,8 +387,11 @@ class BudgetService:
                 raise BudgetExceededError(
                     "system token budget exceeded",
                     error_code="budget_exceeded",
-                    details={"scope": "system", "current": usage.system_tokens + reserved,
-                             "limit": global_budget},
+                    details={
+                        "scope": "system",
+                        "current": usage.system_tokens + reserved,
+                        "limit": global_budget,
+                    },
                 )
             if self._tenant_tokens + estimate > tenant_budget:
                 raise BudgetExceededError(
@@ -373,6 +410,9 @@ class BudgetService:
                 "event_id": event_id,
                 "agent_name": agent_name,
                 "tokens": estimate,
+                "cost": _quoted_cost_usd(quote, prompt_tokens, max_completion_tokens)
+                if quote["known"]
+                else 0.0,
                 "model_name": model_name,
                 "device_id": device_key,
             }

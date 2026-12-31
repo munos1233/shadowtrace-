@@ -351,6 +351,7 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
             event_id=event_id,
             actions=actions,
             jobs_map=jobs_map,
+            outbox_map=outbox_map,
         )
         # EventDispositionService.after_effect_resolution_ready reads
         # verification_result from EventContext.  Persist phase-1 outcome
@@ -499,6 +500,7 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
         event_id: str,
         actions: list[Action],
         jobs_map: dict[str, ActionExecutionJob],
+        outbox_map: dict[str, list[Any]] | None = None,
     ) -> tuple[
         list[VerificationActionResult],
         set[str],
@@ -506,6 +508,8 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
         bool,
     ]:
         """Verify IMMEDIATE entity effects. Returns (results, failed_ids, replan, manual)."""
+        from app.services.disposition_sync_service import verified_sdk_effect
+
         results: list[VerificationActionResult] = []
         failed_action_ids: set[str] = set()
         need_replan = False
@@ -656,6 +660,39 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
                 ActionCategory.SYSTEM,
             ):
                 results.append(_make_self_verifying_result(action))
+                continue
+
+            # SDK 的执行效果来自独立读回，不能从受理状态推断，亦不调用模拟观察工具。
+            observed = verified_sdk_effect(
+                action,
+                jobs_map.get(action.action_id),
+                (outbox_map or {}).get(action.action_id, []),
+            )
+            if observed is not None:
+                if observed and action.event_id == event_id:
+                    effect = EffectStatus.VERIFIED
+                    reason = "independent_entity_readback_verified"
+                elif action.status is ActionStatus.FAILED and action.event_id == event_id:
+                    effect = EffectStatus.FAILED
+                    reason = "entity_execution_failed"
+                    failed_action_ids.add(action.action_id)
+                    need_replan = True
+                else:
+                    effect = EffectStatus.UNVERIFIABLE
+                    reason = "independent_entity_readback_missing_or_mismatched"
+                    need_manual = True
+                results.append(
+                    VerificationActionResult(
+                        action_id=action.action_id,
+                        effect_status=effect,
+                        writeback_required=action.writeback_required
+                        and action.writeback_applicable,
+                        writeback_readiness=action.writeback_readiness,
+                        writeback_status=action.writeback_status,
+                        detail=reason,
+                        verification_phase=VerificationPhase.EFFECT,
+                    )
+                )
                 continue
 
             # Determine the verification tool.
@@ -1920,11 +1957,14 @@ class VerifyAgent(BaseAgent[VerifyAgentInput, VerificationResult]):
                         persisted_id = await session.scalar(
                             select(orm.Action.action_id).where(
                                 orm.Action.event_id == event_id,
-                                orm.Action.action_fingerprint == verification_action.action_fingerprint,
+                                orm.Action.action_fingerprint
+                                == verification_action.action_fingerprint,
                             )
                         )
                         if persisted_id is not None:
-                            return verification_action.model_copy(update={"action_id": persisted_id})
+                            return verification_action.model_copy(
+                                update={"action_id": persisted_id}
+                            )
                         row = orm.Action(
                             action_id=verification_action.action_id,
                             event_id=verification_action.event_id,

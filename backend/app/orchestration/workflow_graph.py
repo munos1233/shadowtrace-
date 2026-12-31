@@ -295,19 +295,19 @@ class _EventServiceLike(Protocol):
 
 
 def route_after_triage(state: InvestigationState) -> str:
-    """Mirror the locked TRIAGING gates without broadening them.
-
-    ISSUE-204: when ``generate_report`` is False, do not fast-path into
-    ``close_node`` (CLOSED still requires a report). Route to ``report_node``
-    so the skip path can persist ``report_generated=false`` and halt at
-    REPORTING.
-    """
+    """免报告的调查必须先完成取证和评分，状态机没有 TRIAGING 到 REPORTING 的边。"""
     policy = DispositionPolicy(
         state.get("disposition_policy", DispositionPolicy.NOT_REQUIRED.value)
     )
-    if policy is DispositionPolicy.NOT_REQUIRED and state.get("need_investigation") is False:
-        if not state.get("generate_report", True):
-            return ROUTE_REPORT
+    if (
+        policy is DispositionPolicy.NOT_REQUIRED
+        and state.get("need_investigation") is False
+        and state.get("generate_report", True)
+        and (
+            state.get("severity") == Severity.LOW.value
+            or state.get("final_verdict") == FinalVerdict.FALSE_POSITIVE.value
+        )
+    ):
         return ROUTE_CLOSE
     return ROUTE_INVESTIGATE
 

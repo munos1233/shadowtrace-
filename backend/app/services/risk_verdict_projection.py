@@ -33,11 +33,13 @@ def detection_severity(snapshot: Any) -> str | None:
     return None
 
 
-def assessment_values(assessment, score, confidence):
+def assessment_values(
+    assessment: Any, score: float | None, confidence: float | None
+) -> dict[str, float | None]:
     """默认零表示缺值。仅有明确数值来源时才展示零分或零置信度。"""
     evidence = assessment if isinstance(assessment, dict) else {}
 
-    def value(key, stored):
+    def value(key: str, stored: float | None) -> float | None:
         if type(stored) not in (float, int):
             return None
         if stored != 0:

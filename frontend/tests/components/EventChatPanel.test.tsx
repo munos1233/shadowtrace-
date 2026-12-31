@@ -109,10 +109,13 @@ describe("EventChatPanel", () => {
     });
     renderPanel();
 
+    const question = screen.getByLabelText("事件问题");
+    const send = screen.getByRole("button", { name: /发送/ });
     for (let index = 0; index < 6; index += 1) {
-      await user.type(screen.getByLabelText("事件问题"), `问题 ${index}`);
-      await user.click(screen.getByRole("button", { name: /发送/ }));
-      await screen.findAllByText("收到");
+      await user.click(question);
+      await user.paste(`问题 ${index}`);
+      await user.click(send);
+      await waitFor(() => expect(screen.getAllByText("收到")).toHaveLength(index + 1));
     }
 
     const lastCall =

@@ -68,6 +68,16 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             except Exception:
                 logger.exception("approval timeout scan failed")
 
+    async def _inline_recovery_loop() -> None:
+        from app.api.v1.events import recover_background_once
+
+        while True:
+            try:
+                await recover_background_once()
+            except Exception:
+                logger.exception("background investigation recovery failed")
+            await asyncio.sleep(settings.auto_investigate_reconcile_interval_s)
+
     scan_task = asyncio.create_task(_approval_timeout_scan_loop())
 
     if settings.opensearch_enabled:
@@ -90,9 +100,13 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     correlation = CorrelationWorker(settings.database_url)
     correlation.start()
+    recovery_task = asyncio.create_task(_inline_recovery_loop())
     try:
         yield
     finally:
+        recovery_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await recovery_task
         await correlation.stop()
         scan_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -118,9 +132,15 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             logger.warning("Neo4j client shutdown failed", exc_info=True)
 
 
-app = FastAPI(title="ShadowTrace", version="0.1.0", lifespan=_lifespan,
-              **({"docs_url": None, "redoc_url": None, "openapi_url": None}
-                 if get_settings().is_production() else {}))
+_production = get_settings().is_production()
+app = FastAPI(
+    title="ShadowTrace",
+    version="0.1.0",
+    lifespan=_lifespan,
+    docs_url=None if _production else "/docs",
+    redoc_url=None if _production else "/redoc",
+    openapi_url=None if _production else "/openapi.json",
+)
 register_exception_handlers(app)
 
 # Compose / local dev serves the Vite frontend on a different origin than the API.

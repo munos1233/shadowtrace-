@@ -1,13 +1,16 @@
 """可回放的调查优先级。所有分数仅用于排序，不能生成处置或批准模型调用。"""
 
-from datetime import timedelta
+from collections.abc import Iterator, Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as orm
 from app.detection.sequences.releases import ACCOUNT_EXFIL_SEQUENCE_V1, GEO_SENSITIVE_SEQUENCE_V1
-from app.detection.sequences.risk import HISTORY_DAYS, score_chain
+from app.detection.sequences.risk import HISTORY_DAYS as HISTORY_DAYS
+from app.detection.sequences.risk import score_chain
 from app.detection.sequences.selection import paired_paths
 from app.detection.sequences.volume import expand, windows
 from app.services import cross_context
@@ -15,7 +18,7 @@ from app.services import cross_context
 HISTORY_LIMIT = 32
 
 
-async def historical_reads(db, match, first):
+async def historical_reads(db: AsyncSession, match: dict[str, Any], first: datetime) -> list[int]:
     """只看本案之前同域、同账号、同设备的其他会话。无可信分区时不借用历史。"""
     kind, authority, instance, device = match["partition"]
     if kind != "trusted" or not device:
@@ -62,16 +65,16 @@ async def historical_reads(db, match, first):
         )
         .subquery()
     )
-    query = (
+    amounts = (
         select(query.c.amount)
         .where(query.c.position == 1)
         .order_by(query.c.observed_at.desc(), query.c.observation_id.desc())
         .limit(HISTORY_LIMIT)
     )
-    return [n for n in await db.scalars(query) if type(n) is int and n > 0]
+    return [n for n in await db.scalars(amounts) if type(n) is int and n > 0]
 
 
-def _chains(matches):
+def _chains(matches: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any], Any]]:
     # 两条短规则可共享同一次异常登录。保留原先的有序组合能力，即便目的地并非
     # 新地址，也不能遗漏读后外发。分别发生在不同会话或读晚于上传的不能拼接。
     geo = None
@@ -84,15 +87,16 @@ def _chains(matches):
             account = item
     if geo and account:
         # 发布端传入同一已校验分区，直接单测或无分区上下文时只用原有完整链。
-        if geo.get("context") is not None and geo["context"] is account.get("context"):
-            for path in paired_paths(geo["context"]):
+        context = geo.get("context")
+        if context is account.get("context") and isinstance(context, list):
+            for path in paired_paths(context):
                 yield account, path
 
 
 def project(
-    matches: list[dict[str, Any]], *, prior=(), bound=False
+    matches: list[dict[str, Any]], *, prior: Sequence[int] = (), bound: bool = False
 ) -> tuple[int, str, list[str], dict[str, Any]]:
-    def scored():
+    def scored() -> Iterator[tuple[Any, Any, tuple[int, str, list[str], dict[str, Any]]]]:
         for item, steps in _chains(matches):
             score, level, reasons, baseline = score_chain(
                 steps,

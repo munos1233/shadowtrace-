@@ -1,10 +1,13 @@
 """弱线索以 UTC 日和主机分桶，每个观察只追加一次。强匹配独立选证。"""
 
 import hashlib
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import String, any_, column, delete, func, literal, select, true, values
 from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
 
@@ -15,15 +18,17 @@ Member = m.SequenceWeakMember
 Note = m.SequenceWeakContext
 
 
-def _ids(values):
+def _ids(values: Iterable[str]) -> Any:
     return any_(literal(sorted(values), type_=ARRAY(String)))
 
 
-def _digest(value):
+def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def add_members(target, cursor, page, changed):
+def add_members(
+    target: dict[tuple[str, str], dict[str, Any]], cursor: Any, page: list[Any], changed: set[str]
+) -> None:
     for host, obs_id, at, user in page:
         if obs_id not in changed:
             continue
@@ -38,10 +43,12 @@ def add_members(target, cursor, page, changed):
         )
 
 
-async def persist(db, cursor, rows, replaced):
+async def persist(
+    db: AsyncSession, cursor: Any, rows: dict[tuple[str, str], dict[str, Any]], replaced: set[str]
+) -> int:
     scope = Member.cursor_id == cursor.cursor_id
     windows = dict(cursor.weak_windows or {})
-    touched = set()
+    touched: set[str] = set()
     if replaced:
         touched.update(
             await db.scalars(
@@ -136,7 +143,7 @@ async def persist(db, cursor, rows, replaced):
         .correlate(buckets)
         .lateral()
     )
-    preview = {key: [] for key in visible}
+    preview: dict[str, list[str]] = {key: [] for key in visible}
     for key, obs_id in await db.execute(
         select(buckets.c.key, page.c.observation_id)
         .select_from(buckets.join(page, true()))

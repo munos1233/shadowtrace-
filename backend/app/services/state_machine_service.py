@@ -472,9 +472,11 @@ class StateMachineService:
                 current = EventStatus(row.status)
 
                 # 2. Build authoritative TransitionContext from DB state.
-                reference = row.creation_source_ref or {}
                 authoritative_ctx = await _build_authoritative_context(
-                    session, event_id, row, context,
+                    session,
+                    event_id,
+                    row,
+                    context,
                 )
 
                 # 3. Validate the edge.

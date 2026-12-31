@@ -50,7 +50,7 @@ export default function RansomwareEvidence({ evidence }: { evidence: ActivityEvi
         <div>{clock(w.first_ms)} 至 {clock(w.last_ms)}</div>
         <div>去重改名 {c.renameCount} / 24，关闭写 {c.writeCount} / 8，高熵样本 {c.highEntropySamples} / 3。
           实测 {c.sampleCount}，待采样 {c.samplePending}，采样缺口 {c.sampleMissed}，识别对象 {w.evidence_truncated ? "至少 " : ""}{c.distinctObjects}，
-          缺身份 {c.missingIdentity}。同版本对象交集 {c.overlapObjects}，探针支持组合 {c.supportedObjects}，
+          缺身份 {c.missingIdentity}。同版本对象交集 {c.overlapObjects}，来源支持组合 {c.supportedObjects}，
           来源核对 {w.matched_objects}。</div>
         <div>扩展名保持 {c.extensionUnchanged}，替换 {c.extensionChanged}，新增 {c.extensionAdded}，移除 {c.extensionRemoved}。</div>
         <div>反证线索 · 暂存改名 {c.temporaryRenames}，常见高熵格式 {c.expectedFormats}，归档文件头 {c.archiveHeaders}。

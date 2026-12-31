@@ -4,22 +4,35 @@ import hashlib
 import json
 import secrets
 from datetime import timedelta
+from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import String, cast, delete, func, insert, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import Principal
 from app.db.models import QueueSnapshot as Snapshot
 
 TTL = timedelta(minutes=15)
 MAX_SNAPSHOTS = 12
 
 
-def digest(value):
+def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, default=str, sort_keys=True).encode()).hexdigest()
 
 
-async def page_of(db, combined, *, principal, devices, filters, page, size, token):
+async def page_of(
+    db: AsyncSession,
+    combined: Any,
+    *,
+    principal: Principal,
+    devices: frozenset[str] | None,
+    filters: list[object],
+    page: int,
+    size: int,
+    token: str | None,
+) -> tuple[list[str], tuple[int, int, int], str | None, bool]:
     # 短事务有多种授权子查询，避免为每次翻页重复编译执行计划。只影响本次只读业务查询。
     await db.execute(text("SET LOCAL jit=off"))
     actor = digest([principal.tenant_id, principal.subject])

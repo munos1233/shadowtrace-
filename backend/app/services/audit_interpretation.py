@@ -1,12 +1,15 @@
 """按当前检测口径解释旧签发记录。仅更新内存副本，保留原观察哈希和版本历史。"""
 
+from typing import Any
+
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as orm
 from app.ingestion.audit_sources import AUDIT_PRODUCTS, audit_entity_refs, project_audit_source
 
 
-async def interpret(db, observations):
+async def interpret(db: AsyncSession, observations: list[Any]) -> list[Any]:
     pending = [
         (i, o)
         for i, o in enumerate(observations)

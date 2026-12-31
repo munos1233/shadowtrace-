@@ -44,6 +44,7 @@ export interface DetailRefreshResult {
 }
 
 export interface EventWriteback extends WritebackResponse {
+  lookupFailed?: boolean;
   provider_job_id?: string | null;
   provider_message?: string | null;
   submitted_at?: string | null;
@@ -96,7 +97,7 @@ export function mergeWritebacks(
     merged.set(item.writeback_id, {
       ...existing,
       ...item,
-      simulated: item.simulated ?? existing?.simulated ?? false,
+      simulated: item.simulated ?? existing?.simulated,
     });
   }
   return [...merged.values()];
@@ -109,6 +110,8 @@ export function useEventDetail(eventId: string | undefined) {
   const [executionJobs, setExecutionJobs] = useState<ExecutionJobResponse[]>([]);
   const [dispositions, setDispositions] = useState<DispositionResponse[]>([]);
   const [writebacks, setWritebacks] = useState<EventWriteback[]>([]);
+  const [failedReadbacks, setFailedReadbacks] = useState<string[]>([]);
+  const receiptRequest = useRef(0);
   const [sourceRecord, setSourceRecord] = useState<SourceRecordResponse | null>(null);
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
   const [evidenceDetail, setEvidenceDetail] = useState<EventEvidenceResponse | null>(null);
@@ -128,6 +131,8 @@ export function useEventDetail(eventId: string | undefined) {
         return { actionsOk: false, eventOk: false };
       }
       const isAll = resource === "all";
+      const refreshReceipts = isAll || resource === "writebacks" || resource === "dispositions";
+      const request = refreshReceipts ? ++receiptRequest.current : 0;
       if (isAll) setLoading(true);
 
       const eventPromise =
@@ -175,11 +180,16 @@ export function useEventDetail(eventId: string | undefined) {
         setActions(nextActions);
         actionsOk = true;
       }
-      if (dispositionsResult.status === "fulfilled" && dispositionsResult.value) {
+      if (request === receiptRequest.current &&
+          dispositionsResult.status === "fulfilled" && dispositionsResult.value) {
         setDispositions(dispositionsResult.value.data.items);
+      } else if (request === receiptRequest.current && dispositionsResult.status === "rejected") {
+        setDispositions([]);
       }
       if (connectorsResult.status === "fulfilled" && connectorsResult.value) {
         setConnectors(connectorsResult.value.data.items);
+      } else if (isAll) {
+        setConnectors([]);
       }
 
       if ((isAll || resource === "event") && shouldFetchEventEvidence(nextEvent)) {
@@ -241,21 +251,32 @@ export function useEventDetail(eventId: string | undefined) {
         }
       }
 
-      if (isAll || resource === "writebacks" || resource === "dispositions") {
+      if (refreshReceipts && request === receiptRequest.current) {
         const snapshotWritebacks = contextWritebacks(nextEvent);
         const terminalId =
           nextEvent?.event.event_context_snapshot?.writeback_summary
             ?.terminal_event_writeback_id;
         const writebackIds = new Set(snapshotWritebacks.map((item) => item.writeback_id));
         if (terminalId) writebackIds.add(terminalId);
-        const fetched = await Promise.allSettled(
-          [...writebackIds].map((writebackId) => getWriteback(writebackId)),
-        );
-        if (mountedRef.current) {
-          const apiWritebacks = fetched.flatMap((result) =>
-            result.status === "fulfilled" ? [result.value.data] : [],
-          );
-          setWritebacks(mergeWritebacks(snapshotWritebacks, apiWritebacks));
+        const ids = [...writebackIds];
+        const fetched = await Promise.allSettled(ids.map((id) => getWriteback(id)));
+        if (mountedRef.current && request === receiptRequest.current) {
+          const snapshots = new Map(snapshotWritebacks.map(item => [item.writeback_id, item]));
+          const failed = new Set<string>();
+          const apiWritebacks = fetched.flatMap((result, index) => {
+            const id = ids[index];
+            const known = snapshots.get(id);
+            const item = result.status === "fulfilled" ? result.value.data : null;
+            if (!item || item.writeback_id !== id || !item.action_id || !item.disposition_id ||
+                (known && (known.action_id !== item.action_id || known.disposition_id !== item.disposition_id))) {
+              failed.add(id);
+              return [];
+            }
+            return [item];
+          });
+          setFailedReadbacks([...failed]);
+          setWritebacks(mergeWritebacks(snapshotWritebacks, apiWritebacks).map(item =>
+            failed.has(item.writeback_id) ? { ...item, lookupFailed: true } : item));
         }
       }
 
@@ -324,6 +345,7 @@ export function useEventDetail(eventId: string | undefined) {
     executionJobs,
     dispositions,
     writebacks,
+    failedReadbacks,
     sourceRecord,
     connectors,
     evidenceDetail,

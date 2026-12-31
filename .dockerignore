@@ -69,3 +69,13 @@ PR_BODY_*.md
 # --- Infra / local temp (not COPY'd by backend/Dockerfile) ---
 infra/
 tmp/
+
+# 演示媒体、工作站交付存档和现场配置不进入镜像。
+*.mov
+*.zip
+ShadowTrace_*_交付/
+shadowtrace_ppt_rebuild/
+本地存档/
+backend/coverage-data
+!THIRD_PARTY_NOTICES.md
+ShadowTrace_组件化交付/

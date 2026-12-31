@@ -2,7 +2,7 @@
 
 from alembic import op
 
-from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
+from app.db.investigation_schema import EVIDENCE_CLOCK_0075, EVIDENCE_TRIGGER
 
 revision = "0075_investigation"
 down_revision = "0074_soc_operations"
@@ -12,7 +12,7 @@ depends_on = None
 
 def upgrade():
     op.execute("ALTER TABLE security_event ADD investigation_version bigint NOT NULL DEFAULT 1")
-    op.execute(EVIDENCE_CLOCK)
+    op.execute(EVIDENCE_CLOCK_0075)
     op.execute(EVIDENCE_TRIGGER)
 
 
