@@ -754,7 +754,7 @@
   {"path":"backend/tests/test_agents/__init__.py","sha256":"ff9f910731f74fbd04ebeb505b5301a39e80a42b2a38e9ce4687e2f68f2f5967","mode":"0o644","group":"tests"},
   {"path":"backend/tests/test_agents/test_super_agent.py","sha256":"9b07c65a0663ff408cd70ea5613af7a337cfdfe10b1f03577b78c78fb1295744","mode":"0o644","group":"tests"},
   {"path":"backend/tests/test_api/__init__.py","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","mode":"0o644","group":"tests"},
-  {"path":"backend/tests/test_api/test_celery_investigation.py","sha256":"605deb341115118c64a0101528303d448bbd231c71b138f0e82de1719c747b5b","mode":"0o644","group":"tests"},
+  {"path":"backend/tests/test_api/test_celery_investigation.py","sha256":"1e87f6051024d6366325a8dbb2cb9b7680107b028891c09737bc4e95658ef8b3","mode":"0o644","group":"tests"},
   {"path":"backend/tests/test_core/__init__.py","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","mode":"0o644","group":"tests"},
   {"path":"backend/tests/test_core/test_celery_delivery.py","sha256":"c93f189b5c2b0770e34ea1e69b00b7041ade5189af4b067e867c1e2beec4711d","mode":"0o644","group":"tests"},
   {"path":"backend/tests/test_core/test_celery_health.py","sha256":"d0e830d980393809c37267055c338487cabbe738964e8c26ba6f548c8b9b8530","mode":"0o644","group":"tests"},

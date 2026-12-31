@@ -60,9 +60,15 @@ def _celery_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         from app.api.v1.deps import get_event_service
 
         event = await app.dependency_overrides[get_event_service]().get_event(event_id)
-        return SimpleNamespace(
+        # 只替代数据库 I/O。手工事件缺少有效主来源，可以只读调查，不能获得处置目录。
+        return orm.SecurityEvent(
             event_id=event.event_id,
-            creation_source_ref=event.creation_source_ref.model_dump(),
+            creation_source_ref=event.creation_source_ref.model_dump(mode="json"),
+            source_reference_snapshots=[
+                ref.model_dump(mode="json") for ref in event.source_reference_snapshots
+            ],
+            current_primary_source_record_id=event.current_primary_source_record_id,
+            primary_conflict=False,
             status=event.status.value,
             closed_at=event.closed_at,
             investigation_version=1,
