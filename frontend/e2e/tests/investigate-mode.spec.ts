@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { E2E_TENANT_ID } from "../fixtures/seed";
+import { createInvestigationIncident, E2E_TENANT_ID } from "../fixtures/seed";
 
 const BACKEND_BASE_URL =
   process.env.E2E_BACKEND_URL ?? "http://127.0.0.1:8000/api/v1";
@@ -39,7 +39,7 @@ async function createNewEvent(): Promise<string> {
 }
 
 async function startInvestigation(page: Page, withResponse: boolean) {
-  const eventId = await createNewEvent();
+  const eventId = await createInvestigationIncident();
   await page.goto("/events?status=new");
   await expect(page.getByTestId("event-table")).toBeVisible();
   await expect(page.getByTestId(`event-row-${eventId}`)).toBeVisible({ timeout: 60_000 });
@@ -86,6 +86,29 @@ async function startInvestigation(page: Page, withResponse: boolean) {
 }
 
 test.describe("ISSUE-103 · investigate mode modal", () => {
+  test("a manual source declaration cannot authorize response", async () => {
+    const eventId = await createNewEvent();
+    const url = `${BACKEND_BASE_URL}/events/${eventId}`;
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    const response = await fetch(`${url}/investigation-capability`, { headers });
+    expect(response.status).toBe(200);
+    const preview = await response.json();
+    expect(preview).toMatchObject({
+      event_id: eventId, can_analyze: true, can_propose_response: false,
+      response_operations: [], auto_response_enabled: false, analysis_mode: "analysis_only",
+    });
+    const attempt = await fetch(`${url}/investigate`, {
+      method: "POST", headers,
+      body: JSON.stringify({
+        include_response_execution: true,
+        evidence_version: preview.evidence_version,
+        policy_version: preview.policy_version,
+      }),
+    });
+    expect(attempt.status).toBe(422);
+    expect(await attempt.text()).toContain("full_loop_unavailable");
+  });
+
   test("defaults to analysis-only investigate request", async ({ page }) => {
     await startInvestigation(page, false);
   });

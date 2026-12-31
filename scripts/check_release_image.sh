@@ -290,6 +290,7 @@ url=$uri/release_test
   -v "$work/src/.github:/qa/.github:ro" -v "$work/src/Makefile:/qa/Makefile:ro" \
   -v "$work/src/infra:/qa/infra:ro" -v "$work/src/scripts:/qa/scripts:ro" \
   -v "$work/src/frontend/tests/fixtures/investigation.json:/qa/frontend/tests/fixtures/investigation.json:ro" \
+  -v "$work/src/data/mock/insider_data_exfiltration.scenario.json:/qa/data/mock/insider_data_exfiltration.scenario.json:ro" \
   -v "$work/src/data/evaluation:/qa/data/evaluation:ro" \
   "$backend" -B -m pytest --strict-markers -c /qa/backend/pyproject.toml --rootdir=/qa/backend -p no:cacheprovider --asyncio-mode=auto \
   -o addopts= -q -rs --tb=short /qa/backend/tests/unit | tee "$work/results"

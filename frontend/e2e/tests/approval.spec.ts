@@ -101,13 +101,26 @@ test.describe("path 5 · approval and recovery", () => {
         throw new Error(`actions fetch failed (${res.status})`);
       }
       const body = (await res.json()) as {
-        items?: Array<{ action_id?: string }>;
+        items?: Array<{ action_id: string; tool_name: string; target: string }>;
       };
+      // 关联日志和资产清单里的旁观者不能出现在处置方案中，批准前逐条核对。
+      const targets = (body.items ?? []).map(item => `${item.tool_name}:${item.target}`);
+      expect(new Set(targets).size).toBe(targets.length);
+      for (const item of body.items ?? []) {
+        expect(["ops-bot", "system", "PC-FIN-077", "PC-FIN-099", "192.0.2.53"]).not.toContain(item.target);
+      }
+      if (!checkedTargets) {
+        expect(targets).toEqual(expect.arrayContaining([
+          "disable_account:zhangsan", "isolate_host:PC-FIN-023", "block_ip:203.0.113.88",
+        ]));
+        checkedTargets = true;
+      }
       return (body.items ?? [])
         .map((item) => item.action_id)
         .filter((id): id is string => Boolean(id));
     }
 
+    let checkedTargets = false;
     await page.goto(`/approvals?event_id=${approvalEventId}`);
     expect(await fetchWaitingActionIds()).toContain(approvalActionId);
 

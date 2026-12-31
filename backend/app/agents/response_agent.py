@@ -78,6 +78,7 @@ from app.services.playbook_approval_binding import (
     manifest_supports_template_capabilities,
 )
 from app.services.playbook_release_resolver import build_action_template_snapshot
+from app.services.response_targets import response_entities
 from app.services.source_policy_resolver import SourcePolicyResolver
 from app.tools.inputs import TOOL_INPUT_MODELS
 from app.tools.specs import baseline_tool_index
@@ -297,7 +298,7 @@ class ResponsePolicyFilter:
         tool_index: Mapping[str, ToolMeta] | None = None,
     ) -> None:
         self.manifest = manifest
-        self.entities = entities
+        self.entities = response_entities(entities)
         self.disposition_policy = disposition_policy
         self.source_locator = source_locator
         self.policy_resolver = policy_resolver or SourcePolicyResolver()
@@ -501,6 +502,7 @@ def resolve_entity_targets(
     tool_index: Mapping[str, ToolMeta] | None = None,
 ) -> list[tuple[str, str]]:
     """Map a tool to zero or more (target_type, canonical_target) pairs."""
+    entities = response_entities(entities)
     meta = _tool_index_or_baseline(tool_index).get(tool_name)
     if meta is None:
         return []
@@ -822,7 +824,10 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             disposition_policy = DispositionPolicy(disposition_policy)
 
         triage = await self._load_triage(input, ctx)
-        entities = triage.entities if triage is not None else EntitySet()
+        # 规划、模型输出校验和覆盖补全只使用处置视图。调查原始实体保留在工作内存中。
+        entities = EntitySet()
+        if triage is not None:
+            entities = ctx.get("response_entities") or response_entities(triage.entities)
         severity = input.risk_assessment.severity
         if triage is not None:
             severity = max(severity, triage.severity, key=_severity_rank)
@@ -1453,13 +1458,17 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         if isinstance(event_summary, dict):
             ctx["disposition_policy"] = event_summary.get("disposition_policy")
             ctx["final_verdict"] = event_summary.get("final_verdict")
-            ref = event_summary.get("creation_source_ref") or event_summary.get(
-                "primary_source_ref"
+            ref = (
+                event_summary.get("disposition_source_ref")
+                or event_summary.get("primary_source_ref")
+                or event_summary.get("creation_source_ref")
             )
             ctx["source_locator"] = self._source_locator(ref)
 
         if self.event_service is not None:
             ctx.pop("source_locator", None)
+            # 查不到当前发布内容时不得退回陈旧的模型提取或旧快照。
+            ctx["response_entities"] = EntitySet()
             getter = getattr(self.event_service, "get_event", None)
             if getter is not None:
                 try:
@@ -1473,8 +1482,16 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                             ctx["final_verdict"] = FinalVerdict(verdict)
                         else:
                             ctx["final_verdict"] = verdict
-                        ref = getattr(event, "creation_source_ref", None)
-                        ctx["source_locator"] = self._source_locator(ref)
+                        ref = getattr(event, "disposition_source_ref", None) or getattr(
+                            event, "creation_source_ref", None
+                        )
+                        locator = self._source_locator(ref)
+                        ctx["source_locator"] = locator
+                        ctx["response_entities"] = response_entities(
+                            event.entities,
+                            locator=locator,
+                            snapshots=event.source_reference_snapshots,
+                        )
                 except Exception:
                     logger.debug("event_service.get_event failed", exc_info=True)
 

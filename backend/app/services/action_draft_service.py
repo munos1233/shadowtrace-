@@ -58,13 +58,37 @@ _TARGET_FIELDS = {
 
 
 def _target_linked(event: orm.SecurityEvent, kind: str, target: str) -> bool:
-    # 只标注实体字段精确命中，内部 entity_id 和任意原始载荷不作为业务目标。
+    from pydantic import ValidationError
+
+    from app.models.entities import EntitySet
+    from app.models.source import SourceReference
+    from app.services.event_evidence import current_reference
+    from app.services.response_targets import response_entities
+
+    # 仅在资产或日志出现的实体仍可手填，但须单独说明业务依据。
     if kind not in _TARGET_FIELDS or not isinstance(event.entities, dict):
         return False
+    ref = current_reference(event)
+    if not ref:
+        return False
+    try:
+        eligible = response_entities(
+            EntitySet.model_validate(event.entities),
+            locator=SourceObjectLocator.model_validate(
+                {key: ref.get(key) for key in (*IDENTITY, "source_object_type")}
+            ),
+            snapshots=[SourceReference.model_validate(s) for s in event.source_reference_snapshots],
+        )
+    except ValidationError:
+        return False
     group, field = _TARGET_FIELDS[kind]
-    items = event.entities.get(group)
-    return isinstance(items, list) and any(
-        isinstance(item, dict) and item.get(field) == target for item in items
+    fields = {
+        "host": ("hostname", "ip"),
+        "file": ("path", "name", "hash"),
+        "process": ("name", "hash"),
+    }.get(kind, (field,))
+    return any(
+        getattr(item, name) == target for item in getattr(eligible, group) for name in fields
     )
 
 

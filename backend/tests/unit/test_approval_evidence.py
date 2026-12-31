@@ -76,7 +76,7 @@ async def review(desk, monkeypatch):
             expected_approval_id=record.approval_id,
         )
 
-    async def correct():
+    async def correct(expected=(2, 1)):
         await desk.events.update_classification(
             event.event_id,
             event_type=EventType.OTHER,
@@ -88,7 +88,7 @@ async def review(desk, monkeypatch):
             changed = await db.get(m.SecurityEvent, event.event_id)
             primary = await db.get(m.SourceObject, changed.current_primary_source_record_id)
             assert changed.event_type == "other"
-            assert (changed.investigation_version, primary.current_state_version) == (2, 1)
+            assert (changed.investigation_version, primary.current_state_version) == expected
 
     return SimpleNamespace(
         **vars(desk),
@@ -226,7 +226,9 @@ async def test_real_linked_log_counterevidence_expires_review(review, when):
     await ingest._persist_supporting_object(log, source_type="portlab")
     review.fields["target"] = "alice"
     first = await review.confirm()
-    assert first["preview"]["target_evidence"] == "entity_match"
+    # 仅出现在日志中的账号可以人工申请，不能自动声明命中。
+    assert first["preview"]["target_evidence"] == "manual_unlinked"
+    assert review.fields["reason"]
     if when == "after":
         await review.approve()
     log.reference.source_updated_at += timedelta(seconds=1)
@@ -245,13 +247,21 @@ async def test_real_linked_log_counterevidence_expires_review(review, when):
         await review.drafts.create_draft(**review.fields, preview_only=True)
 
 
-async def test_model_proposal_rechecked_before_claim(review, monkeypatch):
+@pytest.mark.parametrize("attributed", [True, False])
+async def test_model_proposal_rechecked_before_claim(review, monkeypatch, attributed):
+    from datetime import timedelta
+
     from app.core.errors import ValidationError
     from app.services import action_execution_service
     from app.services.action_mapper import action_from_orm
     from app.services.event_evidence import IDENTITY
 
     monkeypatch.setattr(action_execution_service, "get_settings", lambda: review.settings)
+    if attributed:
+        review.item.normalized["account"] = "acct"
+        review.item.reference.source_updated_at += timedelta(seconds=2)
+        review.item.reference.source_concurrency_token = "direct-account"
+        await review.poll()
     ref = review.event.creation_source_ref
     async with review.db.begin() as db:
         row = m.Action(
@@ -277,9 +287,16 @@ async def test_model_proposal_rechecked_before_claim(review, monkeypatch):
         await db.flush()
         action = action_from_orm(row)
     engine = approval_engine.ApprovalEngine(review.db, disposition_sync=review.worker())
+    if not attributed:
+        with pytest.raises(ApprovalDecisionConflictError, match="未与当前事件证据对齐"):
+            await engine.evaluate(action, None, 1, advance_plan=False)
+        async with review.db() as db:
+            assert not await db.scalar(select(m.ApprovalRecordORM))
+            assert not await db.scalar(select(m.DispositionOutbox))
+        return
     await engine.evaluate(action, None, 1, advance_plan=False)
     await review.approve()
-    await review.correct()
+    await review.correct(expected=(3, 2))
     service = action_execution_service.ActionExecutionService(
         review.db,
         disposition_sync=review.worker(),

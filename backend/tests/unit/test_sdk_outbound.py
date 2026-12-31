@@ -545,6 +545,16 @@ async def test_sdk_command_uses_frozen_keys_at_delivery_and_readback(
         raw_alert_snapshot={},
         primary_conflict=False,
         published_source_version=1,
+        entities={
+            "accounts": [
+                {
+                    "entity_id": "account-acct",
+                    "username": live.target,
+                    "source_refs": [ref],
+                    "attributes": {"provenance": "source", "source_kind": ref["source_kind"]},
+                }
+            ]
+        },
         evidence_digest="published",
         investigation_version=1,
     )

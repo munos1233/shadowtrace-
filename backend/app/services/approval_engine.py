@@ -47,7 +47,7 @@ from app.services.action_approval_policy import (
     action_level_rank,
     resolve_runtime_max_auto_level,
 )
-from app.services.action_draft_service import approval_evidence, published_source
+from app.services.action_draft_service import _target_linked, approval_evidence, published_source
 from app.services.action_mapper import action_from_orm as _action_from_orm
 from app.services.playbook_approval_binding import (
     build_approval_binding_detail,
@@ -279,7 +279,9 @@ def approval_binding_current(action: Action, detail: dict[str, Any]) -> bool:
     )
 
 
-async def _current_evidence(session: AsyncSession, action: Action) -> dict[str, Any] | None:
+async def _current_evidence(
+    session: AsyncSession, action: Action, *, manual_unlinked: bool = False
+) -> dict[str, Any] | None:
     event = await session.get(
         orm.SecurityEvent, action.event_id, with_for_update=True, populate_existing=True
     )
@@ -287,6 +289,13 @@ async def _current_evidence(session: AsyncSession, action: Action) -> dict[str, 
         return None
     current = await published_source(session, event)
     if current is None or current[1] != action.disposition_source_ref:
+        return None
+    # 规划后重新核对发布事实，不能让模型或历史计划把旁观者升级成已命中的对象。
+    if (
+        action.tool_name != TERMINAL_DISPOSITION_TOOL
+        and not manual_unlinked
+        and not _target_linked(event, action.target_type or "", action.target or "")
+    ):
         return None
     return approval_evidence(event, current[0])
 
@@ -324,7 +333,16 @@ async def approval_evidence_issue(
         or detail.get("source_revision") != frozen.get("source_revision")
     ):
         return "approval_evidence_changed"
-    if frozen != await _current_evidence(session, action):
+    manual_unlinked = bool(
+        isinstance(preview, dict)
+        and preview.get("target_evidence") == "manual_unlinked"
+        and preview.get("target_type") == action.target_type
+        and preview.get("target") == action.target
+        and preview.get("operation_code") == action.tool_name
+        and str(action.idempotency_key or "").startswith("draft-")
+        and (action.reason or "").strip()
+    )
+    if frozen != await _current_evidence(session, action, manual_unlinked=manual_unlinked):
         return "approval_evidence_changed"
     return None
 

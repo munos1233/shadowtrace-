@@ -442,6 +442,25 @@ async function waitApprovalReady(eventId: string): Promise<string> {
   });
 }
 
+export async function createInvestigationIncident() {
+  // 有处置能力的用例必须通过来源接入生成真实主记录，人工登记只表示出处。
+  const stamp = Date.now().toString(36);
+  const incident = loadScenarioPack().incidents?.[0];
+  if (!incident) throw new Error("missing demo incident reference");
+  const reference = suffixReference(incident.reference, `mode-${stamp}`);
+  const { event_id } = await ingestSourceRecord({
+    reference: { ...reference, source_updated_at: new Date().toISOString() },
+    normalized: {
+      event_type: "insider_threat",
+      title: `E2E investigate mode ${stamp}`,
+      description: "ISSUE-103 modal startup test",
+      severity: "medium",
+    },
+  });
+  if (!event_id) throw new Error("mode preview requires a published incident");
+  return event_id;
+}
+
 export async function createManualL4() {
   // 独立模拟账号走预览、确认、审批，不能为验证 L4 让模型对同一对象重复处置。
   const stamp = Date.now().toString(36);
