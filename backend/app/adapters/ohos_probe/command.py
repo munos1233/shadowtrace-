@@ -7,10 +7,13 @@ import hmac
 import json
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.adapters.contracts import EndpointCommandValidationError
 from app.adapters.ohos_probe.protocol import normalize_ndjson_frame
+
+if TYPE_CHECKING:
+    from .command_contract import CommandContract
 
 IOC_UPDATE_OPERATION = "UPDATE_IOC_RULES"
 HOST_ISOLATION_OPERATIONS = frozenset({"ISOLATE_HOST", "RELEASE_HOST_ISOLATION", "GET_HOST_ISOLATION"})
@@ -751,6 +754,7 @@ def build_command_frame(
     ioc_update: dict[str, Any] | None = None,
     timestamp_ms: int | None = None,
     token: str | None = None,
+    contract: CommandContract | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Build and validate a single-line NDJSON ``COMMAND`` frame (Section 5 & 6.3).
 
@@ -759,6 +763,10 @@ def build_command_frame(
     if not isinstance(command_id, str) or not command_id.strip():
         raise ProbeCommandValidationError("commandId must be non-empty")
 
+    if len(command_id.strip().encode("utf-8")) > 128:
+        raise ProbeCommandValidationError("invalid_command_id")
+    if operations is not None and (not isinstance(operations, list) or len(operations) > 64):
+        raise ProbeCommandValidationError("invalid_operations")
     norm_ops: list[dict[str, Any]] = []
     for item in operations or []:
         if not isinstance(item, dict):
@@ -789,6 +797,12 @@ def build_command_frame(
     if not norm_ops and norm_ioc is None:
         raise ProbeCommandValidationError("COMMAND must contain non-empty operations or iocUpdate")
 
+    # 协商只限制许可的组合，不改 v1 业务对象、步骤次序、签名材料或线上字段。
+    from .command_contract import LEGACY, classify
+
+    (contract or LEGACY).check(classify(norm_ops, norm_ioc))
+    if contract and contract.mode == "single_plane" and not token:
+        raise ProbeCommandValidationError("probe_command_contract_unverified")
     ts = timestamp_ms if isinstance(timestamp_ms, int) and timestamp_ms > 0 else int(time.time() * 1000)
 
     cmd_obj: dict[str, Any] = {

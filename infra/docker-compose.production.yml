@@ -3,6 +3,7 @@ name: ohos-probe-soc
 x-soc-environment: &soc-environment
   APP_ENV: production
   SOURCE_MODE: ohos_probe
+  OHOS_PROBE_COMMAND_POLICIES: "${SOC_PROBE_COMMAND_POLICIES:-}"
   DISPOSITION_MODE: ohos_probe
   DISPOSITION_ADAPTER_KIND: ohos_probe
   TOOL_MODE: live

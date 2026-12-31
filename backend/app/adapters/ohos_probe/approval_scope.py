@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.ohos_probe.command_contract import LEGACY, negotiate
 from app.adapters.ohos_probe.operation_catalog import mapping
 from app.core.probe_access import policy_version
 from app.db import models as orm
@@ -74,6 +75,10 @@ async def target_version(
     if op == "COLLECT_EVIDENCE" and params.get("kind") == "file":
         family = "staged"
     state: list[Any] = [did, device.boot_id, op, params]
+    contract = negotiate(did, device)
+    if contract != LEGACY:
+        # 对旧审批保留原摘要。新策略的版本、最低授权及静态支持范围一并冻结。
+        state.append(contract.summary())
     if family:
         state.append((await _epochs(db, did)).state.get(family, 0))
     if family == "watch":

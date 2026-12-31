@@ -26,6 +26,7 @@ from app.adapters.ohos_probe.command import (
     build_command_frame,
     canonical_json,
 )
+from app.adapters.ohos_probe.command_contract import preflight
 from app.adapters.ohos_probe.dispatch_policy import (
     probe_dispatch_rejection,
     requires_device_capability,
@@ -368,6 +369,10 @@ class ProbeCommandDispatcher:
                 ioc = stored.get("iocUpdate")
                 previous = None
                 try:
+                    # 在 IOC 预留、推进目标代次和领取之前校验整单，不拆分冻结动作。
+                    contract = preflight(
+                        device_id, manager.get_session(device_id), stored.get("operations"), ioc
+                    )
                     if ioc is not None:
                         device = manager.get_session(device_id)
                         if device is None:
@@ -388,9 +393,13 @@ class ProbeCommandDispatcher:
                         operations=stored.get("operations"),
                         ioc_update=ioc,
                         token=token,
+                        contract=contract,
                     )
                 except ProbeCommandValidationError as error:
-                    code = str(error) if str(error).startswith("ioc_") else "probe_command_invalid"
+                    code = (
+                        str(error) if str(error).startswith(("ioc_", "probe_", "mixed_command_"))
+                        else "probe_command_invalid"
+                    )
                     await self._project(session, row, action, WritebackStatus.FAILED, code)
                     rejected = True
                 else:
@@ -430,12 +439,22 @@ class ProbeCommandDispatcher:
             or int(datetime.now(UTC).timestamp() * 1000) > freeze["business_expires_at_ms"]
         ):
             return
-        _, frame = build_command_frame(
-            command_id=command_id,
-            operations=body["operations"],
-            ioc_update=body.get("iocUpdate"),
-            token=token,
-        )
+        try:
+            # 提交过程中同一连接也可能收到新心跳，放行前复验同一策略和能力。
+            if contract != preflight(
+                device_id, manager.get_session(device_id), body["operations"], body.get("iocUpdate")
+            ):
+                return
+            _, frame = build_command_frame(
+                command_id=command_id,
+                operations=body["operations"],
+                ioc_update=body.get("iocUpdate"),
+                token=token,
+                contract=contract,
+            )
+        except ProbeCommandValidationError:
+            logger.warning("探针领取后能力变化，保留未决关联 command=%s", command_id)
+            return
         try:
             writer.write(frame.encode())
             await asyncio.wait_for(writer.drain(), timeout=2)

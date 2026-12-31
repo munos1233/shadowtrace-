@@ -283,6 +283,7 @@ async def probe_operations(device_id: str, principal: ReadPrincipal, event_id: s
         "endpoint_checks": catalog["endpoint_checks"], "evidence_inbox": catalog["evidence_inbox"],
         "app_user_source": catalog["app_user_source"], "privacy_targets": catalog["privacy_targets"],
         "operations": operations,
+        "command_contract": catalog["command_contract"],
         "entry_available": entry_available,
         "display_hint": "actionable" if entry_available else "device_prerequisites_met",
     }

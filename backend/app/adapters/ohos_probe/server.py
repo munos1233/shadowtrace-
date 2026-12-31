@@ -27,6 +27,7 @@ from app.adapters.ohos_probe.command import (
     build_command_frame,
     verify_uplink_device,
 )
+from app.adapters.ohos_probe.command_contract import negotiate, preflight
 from app.adapters.ohos_probe.coverage import epoch_ms
 from app.adapters.ohos_probe.evidence_transfer import EvidenceTransferError, EvidenceTransfers
 from app.adapters.ohos_probe.observations import (
@@ -184,6 +185,8 @@ class DeviceSessionRecord:
     collection_coverage_received_at_ms: int | None = None
     heartbeat_received_at: datetime | None = None
     process_observer_id: str = ""
+    # 仅当前连接内有效，禁止从磁盘还原此信任状态。
+    routing_authenticated: bool = False
     retired_instances: list[tuple[str, str]] = field(default_factory=list)
     last_inventory_scan_id: str = ""
     inventory_queue_deadline_ms: int = 0
@@ -435,7 +438,9 @@ class OhosProbeSessionManager:
         self._lock = asyncio.Lock()
         # F3：证据目录随主状态目录落盘（独立文件），重启保留保全/交接/登记。
         ledger_path = (self._state_path + ".evidence-ledger") if self._state_path else None
-        self._evidence_transfers = EvidenceTransfers(ledger_state_path=ledger_path)
+        self._evidence_transfers = EvidenceTransfers(
+            ledger_state_path=ledger_path, authorize=self._authorize_transfer
+        )
         # P1-11：心跳/连接变更只标脏，按间隔合并批写，避免每心跳全量序列化 O(N²) 写放大；
         # 关键状态（IOC/命令/回执）仍即时落盘。单写者文件锁防多实例并发覆盖。
         self._state_dirty = False
@@ -705,6 +710,7 @@ class OhosProbeSessionManager:
                 session.last_seen_at = now
                 if prev_token != conn_token:
                     session.heartbeat_received_at = None
+                    session.routing_authenticated = False
                 if peer_address:
                     session.peer_address = peer_address
         if self.on_session_event is not None and writer is not None:
@@ -810,8 +816,13 @@ class OhosProbeSessionManager:
                 return {"status": "rejected", "reason": "auth_required"}
             return {"status": "accepted" if self._evidence_transfers.accept(msg, conn_token) else "ignored"}
         if msg_type == "HEARTBEAT":
+            if replay_envelope:
+                return {"status": "rejected", "reason": "invalid_replay"}
             result = await self._handle_heartbeat(
                 msg,
+                authenticated=bool(
+                    token and writer and writer.get_extra_info("ssl_object") is not None
+                ),
                 writer=writer,
                 conn_token=conn_token,
                 peer_address=peer_address,
@@ -850,6 +861,16 @@ class OhosProbeSessionManager:
         """P1-13：已验证制品生命周期目录（交接/保全/回收/删除证明/签名清单）。"""
         return self._evidence_transfers.ledger
 
+    def _authorize_transfer(
+        self, device_id: str, conn: str, writer: asyncio.StreamWriter, op: str
+    ) -> None:
+        if (self._conn_tokens.get(device_id) != conn
+                or self.writable_connection(device_id) is not writer):
+            raise EvidenceTransferError("authenticated_probe_offline")
+        reason = negotiate(device_id, self.get_session(device_id)).denial(op)
+        if reason:
+            raise EvidenceTransferError(reason)
+
     async def reclaim_evidence(self, now_ms: int) -> None:
         ledger = self.evidence_ledger
         ledger.reclaim_expired(now_ms)
@@ -885,6 +906,7 @@ class OhosProbeSessionManager:
         self,
         msg: dict[str, Any],
         *,
+        authenticated: bool = False,
         writer: asyncio.StreamWriter | None,
         conn_token: str,
         peer_address: str | None,
@@ -944,6 +966,7 @@ class OhosProbeSessionManager:
                     session.retired_instances.append((session.boot_id, retired))
                     del session.retired_instances[:-_RETIRED_INSTANCES]
             session.heartbeat_received_at = now
+            session.routing_authenticated = authenticated and self._writers.get(device_id) is writer
             # 心跳为当前启动实例的权威自报，补传的历史事件不能覆盖它。
             for source, target in (("osVersion", "os_version"), ("probeBuildVersion", "probe_build_version")):
                 value = msg.get(source)
@@ -1468,6 +1491,7 @@ class OhosProbeSessionManager:
             raise ProbeCommandValidationError("commandId must not be empty")
 
         async with self._lock:
+            contract = preflight(device_id, self.get_session(device_id), operations, ioc_update)
             effective_ioc_update = ioc_update
             previous_ioc_update: dict[str, Any] | None = None
             if isinstance(ioc_update, dict):
@@ -1490,6 +1514,7 @@ class OhosProbeSessionManager:
                 operations=operations,
                 ioc_update=effective_ioc_update,
                 token=probe_token,
+                contract=contract,
             )
             if event_id:
                 existing_cmd_id = self._in_flight_by_event.get(event_id)
@@ -1501,6 +1526,10 @@ class OhosProbeSessionManager:
                         )
 
             writer = self._writers.get(device_id)
+            if contract.mode == "single_plane" and (
+                not probe_token or self.writable_connection(device_id) is None
+            ):
+                raise ProbeCommandValidationError("probe_command_contract_unverified")
             if require_active_writer and writer is None:
                 raise ProbeCommandValidationError(f"device {device_id!r} is not currently connected")
 

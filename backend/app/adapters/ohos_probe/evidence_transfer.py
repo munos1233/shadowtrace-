@@ -15,6 +15,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,11 @@ class EvidenceTransferError(Exception):
 
 
 class EvidenceTransfers:
-    def __init__(self, ledger_state_path: str | None = None) -> None:
+    def __init__(
+        self, ledger_state_path: str | None = None, *,
+        authorize: Callable[[str, str, asyncio.StreamWriter, str], None] | None = None,
+    ) -> None:
+        self._authorize = authorize
         self._devices: set[str] = set()
         self._pending: dict[str, tuple[str, str, asyncio.Future[dict[str, Any]]]] = {}
         # P1-13：已验证制品生命周期目录（交接/保全/回收/删除证明/签名清单）；F3 落盘持久化。
@@ -154,10 +159,13 @@ class EvidenceTransfers:
         *,
         reclaim_id: str = "",
     ) -> dict[str, Any]:
+        op = "RECLAIM_EVIDENCE" if reclaim_id else "READ_EVIDENCE_CHUNK"
+        if self._authorize is not None:
+            self._authorize(device_id, conn_token, writer, op)
         request_id = reclaim_id or "evidence-" + uuid.uuid4().hex
         now = time.time_ns() // 1_000_000
         ops = [
-            {"op": "RECLAIM_EVIDENCE" if reclaim_id else "READ_EVIDENCE_CHUNK", "params": params}
+            {"op": op, "params": params}
         ]
         frame = {
             "msgType": "COMMAND",

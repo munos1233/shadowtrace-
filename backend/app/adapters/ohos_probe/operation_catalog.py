@@ -10,6 +10,7 @@ from app.adapters.ohos_probe.command import (
     IOC_UPDATE_OPERATION,
 )
 
+from .command_contract import negotiate
 from .network_evidence import RECENT_SAMPLE_MS, network_snapshot
 
 OPERATIONS = ALLOWED_PROBE_OPERATIONS | {IOC_UPDATE_OPERATION}
@@ -144,9 +145,11 @@ def operation_catalog(device, *, now: datetime | None = None) -> dict:
     now = now or datetime.now(UTC)
     now_ms = int(now.timestamp() * 1000)
     reasons: dict[str, str | None] = {op: "probe_capability_unreported" for op in OPERATIONS}
+    contract = negotiate(getattr(device, "device_id", ""), device, now=now)
     heartbeat = device.heartbeat_received_at if device and device.connected else None
     if not heartbeat or not timedelta(0) <= now - heartbeat <= timedelta(seconds=90):
         return {
+            "command_contract": contract.summary(),
             "operations": dict.fromkeys(OPERATIONS, "probe_capability_heartbeat_stale"),
             "app_users": [],
             "app_user_source": "unknown",
@@ -252,7 +255,11 @@ def operation_catalog(device, *, now: datetime | None = None) -> dict:
     if privacy_targets:
         reasons["SET_DISABLE_POLICY"] = None
         reasons["SET_MUTE_POLICY"] = None
+    # 显式不支持优先，声明了支持仍需通过上面的实际读回检查。
+    for op in reasons:
+        reasons[op] = contract.denial(op) or reasons[op]
     return {
+        "command_contract": contract.summary(),
         "operations": reasons,
         "endpoint_checks": _directory_checks(endpoint) if recent_sample(endpoint, now_ms) else [],
         "staging_proof_v1": recent_sample(endpoint, now_ms)
