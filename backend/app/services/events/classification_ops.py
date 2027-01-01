@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -59,6 +59,12 @@ class EventClassificationOpsMixin:
     _bus: EventBus | None
     _state_machine: StateMachinePort | None
     _degraded: DegradedFlagService
+    _investigation_intent: Any
+
+    if TYPE_CHECKING:
+        async def _admit_publication(
+            self, session: AsyncSession, event: orm.SecurityEvent
+        ) -> tuple[str, ...]: ...
 
     async def set_final_verdict(
         self,
@@ -730,9 +736,22 @@ class EventClassificationOpsMixin:
                 )
                 await session.flush()
                 await session.refresh(row)
+                if previous_type != new_type:
+                    from app.services.approval_engine import expire_pending_reviews
+
+                    await expire_pending_reviews(session, event_id)
+                intent_ids = (
+                    await self._admit_publication(session, row)
+                    if previous_type != new_type and not reinvestigate
+                    else ()
+                )
                 result = _security_event_from_row(row)
                 summary = event_summary_from_security_event(row)
 
+        if intent_ids and self._investigation_intent is not None:
+            self._investigation_intent.schedule_dispatch(
+                event_id=event_id, intent_id=intent_ids[0], trigger="ingest"
+            )
         await self._sync_event_summary_after_mutation(
             event_id,
             committed_version=result.row_version,

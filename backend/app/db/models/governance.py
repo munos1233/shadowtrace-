@@ -469,6 +469,8 @@ class InvestigationIntent(Base):
     )
     intent_kind: Mapped[str] = mapped_column(String, nullable=False)
     intent_version: Mapped[str] = mapped_column(String, nullable=False)
+    admission_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    admission_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, index=True)
     revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     request_idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)

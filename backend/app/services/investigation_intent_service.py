@@ -113,23 +113,22 @@ async def _resolve_response_link_role(
     session: AsyncSession,
     event_id: str,
 ) -> str:
-    """Resolve source link role for auto-response gating (fail closed on provisional)."""
-    roles = (
-        await session.scalars(
-            select(orm.SourceEventLink.role).where(
-                orm.SourceEventLink.event_id == event_id,
-                orm.SourceEventLink.role.in_(
-                    (PROVISIONAL_LINK_ROLE, PRIMARY_LINK_ROLE),
-                ),
-            )
+    """旧晋升记录可能保留 provisional 关系，只有当前主指针可以决定角色。"""
+    link, event = orm.SourceEventLink, orm.SecurityEvent
+    role = await session.scalar(
+        select(link.role)
+        .join(event, event.event_id == link.event_id)
+        .where(
+            link.event_id == event_id,
+            event.primary_conflict.is_(False),
+            link.source_record_id == event.current_primary_source_record_id,
+            link.role.in_((PROVISIONAL_LINK_ROLE, PRIMARY_LINK_ROLE)),
         )
-    ).all()
-    role_set = {str(role) for role in roles}
-    if PROVISIONAL_LINK_ROLE in role_set:
-        return PROVISIONAL_LINK_ROLE
-    if PRIMARY_LINK_ROLE in role_set:
-        return PRIMARY_LINK_ROLE
-    return UNKNOWN_LINK_ROLE
+    )
+    return str(role) if role else UNKNOWN_LINK_ROLE
+
+
+resolve_response_link_role = _resolve_response_link_role
 
 
 class _EnqueuedPublishTarget(NamedTuple):
@@ -516,6 +515,30 @@ class InvestigationIntentService:
             row.generate_report = generate_report
         return self._http_intent_result(row, created=False)
 
+    async def admit_publication(
+        self,
+        session: AsyncSession,
+        event: orm.SecurityEvent,
+    ) -> str | None:
+        """调用方持有事件锁且已读回触发器生成的证据版本。"""
+        role = await session.scalar(
+            select(orm.SourceEventLink.role).where(
+                orm.SourceEventLink.event_id == event.event_id,
+                orm.SourceEventLink.source_record_id == event.current_primary_source_record_id,
+            )
+        )
+        source_product: str | None = None
+        creation = event.creation_source_ref
+        if isinstance(creation, dict) and isinstance(creation.get("source_product"), str):
+            source_product = creation["source_product"]
+        return await self.maybe_create_pending_in_session(
+            session,
+            event,
+            link_role=str(role) if role else UNKNOWN_LINK_ROLE,
+            source_product=source_product,
+            created_or_promoted=True,
+        )
+
     async def maybe_create_pending_in_session(
         self,
         session: AsyncSession,
@@ -526,46 +549,170 @@ class InvestigationIntentService:
         created_or_promoted: bool,
     ) -> str | None:
         """Insert a pending intent in the same transaction as event create/promote."""
-        if is_ohos_probe_event(event, source_product=source_product):
+        is_probe = is_ohos_probe_event(event, source_product=source_product)
+        if is_probe:
             from app.services.readonly_review import plan_readonly_review
 
             await plan_readonly_review(session, event)
         if not created_or_promoted:
             return None
-        decision = self._policy.evaluate(
-            event,
-            link_role=link_role,
-            source_product=source_product,
+        published = bool(event.current_primary_source_record_id and event.evidence_digest)
+        if published:
+            decision = await self._policy.evaluate_current(
+                session,
+                event,
+                link_role=link_role,
+                source_product=source_product,
+                allow_expired_provisional=(
+                    link_role == PROVISIONAL_LINK_ROLE
+                    and await self._policy.expired_provisional(session, event)
+                ),
+            )
+        else:
+            decision = self._policy.evaluate(
+                event,
+                link_role=link_role,
+                source_product=source_product,
+            )
+        intent = orm.InvestigationIntent
+        terminal_values = tuple(status.value for status in TERMINAL_INTENT_STATUSES)
+        active = await session.scalar(
+            select(intent)
+            .where(
+                intent.event_id == event.event_id,
+                intent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
+                intent.status.not_in(terminal_values),
+            )
+            .with_for_update()
         )
+        version = int(event.investigation_version or 1)
+        if published:
+            manual = await session.scalar(
+                select(intent)
+                .where(
+                    intent.event_id == event.event_id,
+                    intent.intent_kind == INTENT_KIND_HTTP_INVESTIGATE,
+                    intent.status.not_in(terminal_values),
+                )
+                .with_for_update()
+            )
+            for running in (active, manual):
+                if running is None or running.status != InvestigationIntentStatus.STARTED.value:
+                    continue
+                session.add(
+                    orm.EventAuditLog(
+                        event_id=event.event_id,
+                        from_status=event.status,
+                        to_status=event.status,
+                        operator="AutoInvestigatePolicyService",
+                        reason="auto_investigate:skipped_already_started",
+                    )
+                )
+                return None
         if not decision.eligible:
-            if is_ohos_probe_event(event, source_product=source_product):
-                session.add(orm.EventAuditLog(
-                    event_id=event.event_id, from_status=event.status, to_status=event.status,
-                    operator="AutoInvestigatePolicyService",
-                    reason=f"auto_investigate:skipped_{decision.reason}",
-                ))
+            if active is not None:
+                await self._set_status_in_session(
+                    active, InvestigationIntentStatus.SKIPPED, skip_reason=decision.reason
+                )
+            if is_probe or active is not None:
+                session.add(
+                    orm.EventAuditLog(
+                        event_id=event.event_id,
+                        from_status=event.status,
+                        to_status=event.status,
+                        operator="AutoInvestigatePolicyService",
+                        reason=f"auto_investigate:skipped_{decision.reason}",
+                    )
+                )
             return None
-        intent_id = new_intent_id()
+        if active is not None and (
+            (decision.fingerprint and active.admission_fingerprint == decision.fingerprint)
+            or (active.admission_version is not None and active.admission_version >= version)
+        ):
+            return None
         orchestration_mode = (
             str(getattr(self._settings, "orchestration_mode", None) or "graph").strip().lower()
             or "graph"
         )
-        created_id = await session.scalar(insert(orm.InvestigationIntent).values(
-            intent_id=intent_id,
-            event_id=event.event_id,
-            intent_kind=INTENT_KIND_AUTO_INVESTIGATE,
-            intent_version=INTENT_VERSION_ISSUE108_V1,
-            status=InvestigationIntentStatus.PENDING.value,
-            revision=1,
-            attempt=0,
-            include_response_execution=False,
-            generate_report=False,
-            orchestration_mode=orchestration_mode,
-        ).on_conflict_do_nothing(
-            constraint="uq_investigation_intent_event_kind_version"
-        ).returning(orm.InvestigationIntent.intent_id))
-        if created_id is None:
-            return None
+        created_id: str | None
+        promoted_link = (
+            active is not None
+            and link_role == PRIMARY_LINK_ROLE
+            and await session.scalar(
+                select(orm.SourceEventLink.id).where(
+                    orm.SourceEventLink.event_id == event.event_id,
+                    orm.SourceEventLink.source_record_id == event.current_primary_source_record_id,
+                    orm.SourceEventLink.role == PRIMARY_LINK_ROLE,
+                    orm.SourceEventLink.promotion_status == "promoted",
+                )
+            )
+            is not None
+        )
+        if promoted_link and active is not None:
+            if active.status in {
+                InvestigationIntentStatus.CLAIMED.value,
+                InvestigationIntentStatus.ENQUEUED.value,
+            }:
+                await self._set_status_in_session(active, InvestigationIntentStatus.RETRY)
+            active.revision = int(active.revision or 1) + 1
+            active.attempt = 0
+            active.broker_task_id = None
+            active.admission_fingerprint = decision.fingerprint
+            active.admission_version = version
+            active.intent_version = (
+                INTENT_VERSION_ISSUE108_V1
+                if version <= 1
+                else f"{INTENT_VERSION_ISSUE108_V1}:{version}"
+            )
+            active.orchestration_mode = orchestration_mode
+            active.include_response_execution = False
+            active.generate_report = False
+            active.last_error = None
+            created_id = active.intent_id
+        else:
+            if active is not None:
+                await self._set_status_in_session(
+                    active,
+                    InvestigationIntentStatus.SKIPPED,
+                    skip_reason="evidence_superseded",
+                )
+                session.add(
+                    orm.EventAuditLog(
+                        event_id=event.event_id,
+                        from_status=event.status,
+                        to_status=event.status,
+                        operator="AutoInvestigatePolicyService",
+                        reason="auto_investigate:skipped_evidence_superseded",
+                    )
+                )
+                await session.flush()
+            intent_id = new_intent_id()
+            key = (
+                INTENT_VERSION_ISSUE108_V1
+                if version <= 1
+                else f"{INTENT_VERSION_ISSUE108_V1}:{version}"
+            )
+            created_id = await session.scalar(
+                insert(intent)
+                .values(
+                    intent_id=intent_id,
+                    event_id=event.event_id,
+                    intent_kind=INTENT_KIND_AUTO_INVESTIGATE,
+                    intent_version=key,
+                    admission_version=version,
+                    admission_fingerprint=decision.fingerprint,
+                    status=InvestigationIntentStatus.PENDING.value,
+                    revision=1,
+                    attempt=0,
+                    include_response_execution=False,
+                    generate_report=False,
+                    orchestration_mode=orchestration_mode,
+                )
+                .on_conflict_do_nothing(constraint="uq_investigation_intent_event_kind_version")
+                .returning(intent.intent_id)
+            )
+            if created_id is None:
+                return None
         session.add(
             orm.EventAuditLog(
                 event_id=event.event_id,
@@ -985,7 +1132,6 @@ class InvestigationIntentService:
                 select(orm.InvestigationIntent).where(
                     orm.InvestigationIntent.event_id == event_id,
                     orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                    orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
                     orm.InvestigationIntent.status.not_in(
                         tuple(status.value for status in TERMINAL_INTENT_STATUSES)
                     ),
@@ -1280,10 +1426,8 @@ class InvestigationIntentService:
                     .where(
                         orm.InvestigationIntent.event_id == event_id,
                         orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                        orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
                     )
                     .order_by(orm.InvestigationIntent.created_at.desc())
-                    # Explicit limit aligns scalar() semantics; uq allows <=1 row anyway.
                     .limit(1)
                 ),
             )
@@ -1760,7 +1904,11 @@ class InvestigationIntentService:
             .where(
                 orm.InvestigationIntent.event_id == orm.SecurityEvent.event_id,
                 orm.InvestigationIntent.intent_kind == INTENT_KIND_AUTO_INVESTIGATE,
-                orm.InvestigationIntent.intent_version == INTENT_VERSION_ISSUE108_V1,
+                or_(
+                    orm.InvestigationIntent.admission_version.is_(None),
+                    orm.InvestigationIntent.admission_version
+                    == orm.SecurityEvent.investigation_version,
+                ),
             )
             .exists()
         )

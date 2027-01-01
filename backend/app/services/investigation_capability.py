@@ -61,9 +61,12 @@ def investigation_capability(
         reasons.append("当前账号没有该设备的调查授权")
     if closed:
         reasons.append("事件已结束，不能重新发起调查")
+    primary_conflict = bool(getattr(event, "primary_conflict", False))
+    if primary_conflict:
+        reasons.append("主来源存在冲突，需人工核对")
     if llm_mode not in {"mock", "live", "openai", "compatible"}:
         reasons.append("模型当前不可用")
-    can_analyze = bool(can_investigate and not closed)
+    can_analyze = bool(can_investigate and not closed and not primary_conflict)
     can_propose = bool(can_analyze and can_respond and loop)
     if can_analyze and not can_respond:
         reasons.append("可以分析，但不能提交处置方案")

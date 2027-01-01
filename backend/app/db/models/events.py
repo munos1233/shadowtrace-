@@ -23,7 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.investigation_schema import EVIDENCE_CLOCK, EVIDENCE_TRIGGER
+from app.db.investigation_schema import EVIDENCE_CLOCK_0089, EVIDENCE_TRIGGER
 from app.db.models.base import _TS, Base
 from app.db.telemetry_schema import TELEMETRY_TRIGGER_FUNCTIONS, TELEMETRY_TRIGGERS
 
@@ -87,6 +87,11 @@ class SecurityEvent(Base):
     # optimistic lock; atomically incremented on every controlled mutable update.
     row_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     investigation_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    published_source_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    evidence_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    primary_conflict: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
 
 
 class SourceObject(Base):
@@ -106,6 +111,14 @@ class SourceObject(Base):
             "created_at",
         ),
         Index("ix_ops_source_object", "source_tenant_id", "created_at"),
+        Index("ix_source_object_lookup", "source_product", "source_tenant_id", "source_object_id"),
+        Index(
+            "ix_supporting_parent",
+            "source_product",
+            "source_tenant_id",
+            "parent_source_object_id",
+            postgresql_where=text("parent_source_object_id IS NOT NULL"),
+        ),
         Index(
             "ix_probe_telemetry_board",
             "source_tenant_id",
@@ -342,6 +355,9 @@ class SourceEventLink(Base):
 
     __tablename__ = "source_event_link"
     __table_args__ = (
+        Index(
+            "uq_current_primary", "event_id", unique=True, postgresql_where=text("role='primary'")
+        ),
         UniqueConstraint("source_record_id", "event_id", name="uq_source_event_link_pair"),
     )
 
@@ -666,7 +682,7 @@ def _auto_stamp_source_board_update(_mapper: Any, _connection: Any, target: Sour
 
 
 # 同时覆盖 ORM、批量更新和其他进程。普通状态、同步水位、同级评分不改变调查依据。
-for _statement in (EVIDENCE_CLOCK, EVIDENCE_TRIGGER):
+for _statement in (EVIDENCE_CLOCK_0089, EVIDENCE_TRIGGER):
     event.listen(
         SecurityEvent.__table__,
         "after_create",

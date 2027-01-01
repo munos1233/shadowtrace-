@@ -550,6 +550,7 @@ class EvidenceProjection:
                     checkpoints.get((row.connector_id, row.source_kind)),
                 )
                 for row in objects
+                if (row.normalized or {}).get("withdrawn") is not True
             ]
             return [row for row in projected if row.channel in channels]
 
@@ -871,7 +872,11 @@ def _row_from_orm(
     connector: orm.SourceConnector | None,
     checkpoint: orm.SourceCheckpoint | None,
 ) -> _ProjectionRow:
-    payload = get_parameter_view_port().safe_fields({**(row.raw_payload or {}), **(row.normalized or {})})
+    # 首版原始载荷只用于原版。修订后不得把已清空的旧实体混回读源。
+    original = row.raw_payload if row.current_state_version == 1 else None
+    payload = get_parameter_view_port().safe_fields(
+        {**(original or {}), **(row.normalized or {})}
+    )
     channel = str(
         payload.get("channel")
         or row.source_object_type
@@ -879,6 +884,7 @@ def _row_from_orm(
         or row.source_kind
     ).lower()
     payload["channel"] = channel
+    revised = row.current_state_version > 1
     reference = SourceReference(
         source_kind=SourceObjectKind(row.source_kind),
         source_product=row.source_product,
@@ -887,13 +893,17 @@ def _row_from_orm(
         source_object_type=row.source_object_type,
         source_object_id=row.source_object_id,
         parent_source_object_id=row.parent_source_object_id,
-        source_status_raw=row.source_status_raw,
-        source_disposition=SourceDisposition(row.source_disposition),
-        source_concurrency_token=row.source_concurrency_token,
-        source_updated_at=row.source_updated_at,
+        source_status_raw=row.current_source_status_raw if revised else row.source_status_raw,
+        source_disposition=SourceDisposition(
+            row.current_source_disposition if revised else row.source_disposition
+        ),
+        source_concurrency_token=(
+            row.current_concurrency_token if revised else row.source_concurrency_token
+        ),
+        source_updated_at=row.current_source_updated_at if revised else row.source_updated_at,
         schema_version=row.schema_version,
         ingested_at=row.ingested_at,
-        raw_payload_hash=row.raw_payload_hash,
+        raw_payload_hash=None if revised else row.raw_payload_hash,
     )
     status = _connector_status(
         checkpoint.status

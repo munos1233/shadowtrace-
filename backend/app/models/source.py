@@ -157,7 +157,18 @@ class SourceLog(BaseModel):
 
     reference: SourceReference
     raw_payload: dict[str, Any] = Field(default_factory=dict)
-    normalized: dict[str, Any] = Field(default_factory=dict)
+    normalized: dict[str, Any] = Field(
+        default_factory=dict,
+        description="有序全量修订。withdrawn=true 仅撤回本日志贡献的实体和证据。",
+        json_schema_extra={"properties": {"withdrawn": {"type": "boolean"}}},
+    )
+
+    @field_validator("normalized")
+    @classmethod
+    def _withdrawal_flag(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if "withdrawn" in value and not isinstance(value["withdrawn"], bool):
+            raise ValueError("normalized.withdrawn 必须是布尔值")
+        return value
 
     device_source: str | None = None
     logged_at: datetime | None = None

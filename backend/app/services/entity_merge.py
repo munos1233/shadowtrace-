@@ -161,7 +161,8 @@ def _merge_accounts(
     layer_name: str,
 ) -> tuple[list[AccountEntity], list[EntityConflict]]:
     index = {_account_key(item): (item, _layer_of(item)) for item in existing}
-    primary = _primary_account_username(existing)
+    # 同一结构化来源层可以有多个真实主体。仅跨层提取才竞争主槽位。
+    primary = None if layer_name == "source" else _primary_account_username(existing)
     additions: list[AccountEntity] = []
     conflicts: list[EntityConflict] = []
     for item in incoming:
@@ -211,7 +212,7 @@ def _merge_hosts(
     layer_name: str,
 ) -> tuple[list[HostEntity], list[EntityConflict]]:
     index = {_host_key(item): (item, _layer_of(item)) for item in existing}
-    primary_hostname = _primary_host_hostname(existing)
+    primary_hostname = None if layer_name == "source" else _primary_host_hostname(existing)
     additions: list[HostEntity] = []
     conflicts: list[EntityConflict] = []
     for item in incoming:
@@ -320,7 +321,7 @@ def _merge_processes(
     layer_name: str,
 ) -> tuple[list[ProcessEntity], list[EntityConflict]]:
     index = {_process_key(item): (item, _layer_of(item)) for item in existing}
-    primary = _primary_process_name(existing)
+    primary = None if layer_name == "source" else _primary_process_name(existing)
     additions: list[ProcessEntity] = []
     conflicts: list[EntityConflict] = []
     for item in incoming:

@@ -64,7 +64,11 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("source_tenant_id, sampled_at, completed_at, stats", "correlation_progress"),
         ("observation_id, source_tenant_id, queued_at", "shadow_retry"),
         ("work_owner, work_due_at, work_floor, recheck_pending", "probe_incident"),
-        ("investigation_version", "security_event"),
+        (
+            "investigation_version, published_source_version, evidence_digest, primary_conflict",
+            "security_event",
+        ),
+        ("admission_version, admission_fingerprint", "investigation_intent"),
         (
             "source_tenant_id, command_id, event_id, incident_ids, binding, actor, pending",
             "incident_obligation",
@@ -120,6 +124,8 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("incident_work_log", "ix_work_other_responses"),
         ("incident_work_log", "ix_work_response_command"),
         ("source_object", "ix_ops_source_object"),
+        ("source_object", "ix_source_object_lookup"),
+        ("source_object", "ix_supporting_parent"),
         ("source_object", "ix_ops_probe_history"),
         ("source_object", "ix_probe_telemetry_board"),
         ("source_object", "ix_probe_telemetry_board_time"),
@@ -156,11 +162,26 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
             {"idx": name, "tbl": table},
         ):
             raise ValueError(f"历史关联索引缺失或无效 {name}")
+    from app.db.investigation_schema import EVIDENCE_CLOCK_0089
+
     if not connection.scalar(
         text("""
-        SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='security_event'::regclass
-        AND tgname='soc_evidence_version' AND tgenabled IN ('O','A'))
+        SELECT indisvalid AND indisready AND indisunique AND indnkeyatts=1
+            AND pg_get_indexdef(indexrelid,1,true)='event_id'
+            AND pg_get_expr(indpred,indrelid) = '((role)::text = ''primary''::text)'
+        FROM pg_index WHERE indrelid='source_event_link'::regclass
+          AND indexrelid=to_regclass('uq_current_primary')
     """)
+    ):
+        raise ValueError("事件当前主来源唯一索引缺失或无效")
+    if not connection.scalar(
+        text("""
+        SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+        WHERE tgrelid='security_event'::regclass
+        AND tgname='soc_evidence_version' AND tgenabled IN ('O','A')
+        AND tgtype=19 AND prosrc=:clock)
+    """),
+        {"clock": EVIDENCE_CLOCK_0089.split("$$")[1]},
     ):
         raise ValueError("调查证据版本触发器不可用")
     from app.db.telemetry_schema import TELEMETRY_TRIGGER_NAMES

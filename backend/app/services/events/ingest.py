@@ -31,6 +31,7 @@ from app.models.security_event import SecurityEvent
 from app.models.source import SourceReference
 from app.services.context_service import EventContextStore, event_summary_from_security_event
 from app.services.degraded_flag_service import DegradedFlagService
+from app.services.event_publication import lock_source_families, project_facts
 from app.services.events.serializers import (
     FILE_DEDUP_WINDOW,
     LINK_ROLE_PRIMARY,
@@ -41,7 +42,6 @@ from app.services.events.serializers import (
     IngestResult,
     StateMachinePort,
     _CreateBundle,
-    _entities_from_source_ref,
     _failed_ingest_result,
     _ingest_result_from_bundle,
     _normalized_baseline_from_dict,
@@ -201,6 +201,28 @@ class EventIngestMixin:
             occurred: datetime,
         ) -> _CreateBundle | None: ...
 
+        async def _admit_publication(
+            self, session: AsyncSession, event: orm.SecurityEvent
+        ) -> tuple[str, ...]: ...
+
+        async def republish_in_session(
+            self,
+            session: AsyncSession,
+            event: orm.SecurityEvent,
+            *,
+            incoming: IngestableSource | None = None,
+            primary_changed: bool = True,
+            preview: bool = False,
+        ) -> bool: ...
+
+        async def finish_supporting_publication(self, bundle: _CreateBundle | None) -> None: ...
+
+        @staticmethod
+        def _baseline(primary: orm.SourceObject, event_type: str) -> dict[str, Any]: ...
+
+        @staticmethod
+        async def _publish_context(session: AsyncSession, event: orm.SecurityEvent) -> None: ...
+
     async def _attach_auto_investigate_intent(
         self,
         session: AsyncSession,
@@ -250,6 +272,8 @@ class EventIngestMixin:
                     intent_id=bundle.intent_ids[0] if len(bundle.intent_ids) == 1 else None,
                     trigger="ingest",
                 )
+        for affected in bundle.affected:
+            await self.finish_supporting_publication(affected)
         for merged_event_id in bundle.merged_event_ids:
             await self._store.delete_cached_context(merged_event_id)
         result = _ingest_result_from_bundle(bundle)
@@ -280,6 +304,8 @@ class EventIngestMixin:
                 intent_id=bundle.intent_ids[0] if len(bundle.intent_ids) == 1 else None,
                 trigger="ingest",
             )
+        for affected in bundle.affected:
+            await self.finish_supporting_publication(affected)
         for merged_event_id in bundle.merged_event_ids:
             await self._store.delete_cached_context(merged_event_id)
         return _security_event_from_row(bundle.event)
@@ -414,19 +440,22 @@ class EventIngestMixin:
         ``event_created`` is published only for created/promoted paths — never for
         context-repair / idempotent losers — to avoid duplicate bus events.
         """
-        summary = event_summary_from_security_event(row)
-        init_result = await self._store.init_context(row.event_id, summary)
-        initialized_now = init_result.initialized
-        redis_ok = init_result.redis_ok
-        if not initialized_now and force_context_refresh:
-            set_result = await self._store.set(row.event_id, "event", summary)
-            redis_ok = redis_ok and set_result.redis_ok
+        if row.evidence_digest:
+            redis_ok = await self._store.sync_source_publication(row.event_id)
+        else:
+            summary = event_summary_from_security_event(row)
+            init_result = await self._store.init_context(row.event_id, summary)
+            initialized_now = init_result.initialized
+            redis_ok = init_result.redis_ok
+            if not initialized_now and force_context_refresh:
+                set_result = await self._store.set(row.event_id, "event", summary)
+                redis_ok = redis_ok and set_result.redis_ok
 
-        snapshot_result = await self._ensure_source_snapshot(
-            row,
-            overwrite=force_context_refresh,
-        )
-        redis_ok = redis_ok and snapshot_result
+            snapshot_result = await self._ensure_source_snapshot(
+                row,
+                overwrite=force_context_refresh,
+            )
+            redis_ok = redis_ok and snapshot_result
 
         if not redis_ok:
             logger.warning(
@@ -609,12 +638,15 @@ class EventIngestMixin:
 
         async with self._session_factory() as session:
             async with session.begin():
-                await self._ensure_connector(session, source)
-                obj, source_state = await self._upsert_source_object(
-                    session, source, source_record_id
+                await lock_source_families(
+                    session,
+                    ref,
+                    ref.source_object_id,
+                    source.incident_ref.source_object_id if source.incident_ref else "",
+                    *(a.source_object_id for a in source.related_alert_refs),
                 )
-
-                # Idempotent: same source object already linked.
+                await self._ensure_connector(session, source)
+                # 与审批、投递一致的锁序，避免先锁来源再等待事件。
                 existing_link = await session.scalar(
                     select(orm.SourceEventLink)
                     .where(orm.SourceEventLink.source_record_id == source_record_id)
@@ -627,88 +659,173 @@ class EventIngestMixin:
                         orm.SourceEventLink.id,
                     )
                 )
+                linked = (
+                    await session.get(
+                        orm.SecurityEvent, existing_link.event_id, with_for_update=True
+                    )
+                    if existing_link is not None
+                    else None
+                )
+                obj, source_state = await self._upsert_source_object(
+                    session, source, source_record_id
+                )
                 if existing_link is not None:
-                    event = await session.get(orm.SecurityEvent, existing_link.event_id)
-                    assert event is not None
+                    assert linked is not None
+                    changed = source_state == "update" and await self.republish_in_session(
+                        session,
+                        linked,
+                        incoming=source,
+                        primary_changed=(
+                            linked.current_primary_source_record_id == source_record_id
+                        ),
+                    )
+                    intent_ids = await self._admit_publication(session, linked) if changed else ()
                     return _CreateBundle(
-                        event=event,
+                        event=linked,
                         source_record_id=source_record_id,
                         created=False,
-                        # 已绑定告警仍可收到新的执行反证。只刷新证据，不重复建警或派任务。
-                        idempotent=not (
-                            source_state == "update"
-                            and (source.normalized or {}).get("exec_revision")
-                        ),
+                        idempotent=not changed,
+                        intent_ids=intent_ids,
                         source_object_id=ref.source_object_id,
                         source_revision=int(obj.current_state_version),
                         link_role=existing_link.role,
                     )
 
-                # Related Alert/Log/Asset with verified incident_ref → link to parent event.
-                if source.incident_ref is not None and ref.source_kind in (
-                    SourceObjectKind.ALERT,
-                    SourceObjectKind.LOG,
-                    SourceObjectKind.ASSET,
-                ):
-                    parent_bundle = await self._link_related_source_to_incident_event(
-                        session, source, obj, source_record_id
-                    )
-                    if parent_bundle is not None:
-                        return parent_bundle
-
-                # Incident with verified related alerts → promote provisional children.
-                if ref.source_kind is SourceObjectKind.INCIDENT and source.related_alert_refs:
-                    promoted = await self._promote_or_relate_alerts(
-                        session, source, obj, source_record_id, occurred
-                    )
-                    if promoted is not None:
-                        return promoted
-
-                # 探针遥测只保留来源。同一对象的后续版本出现告警条件时才提升一次。
-                from app.ingestion.probe_telemetry import is_probe_product, requires_security_event
-
-                if is_probe_product(ref.source_product, source.source_type):
-                    alert = requires_security_event(source.normalized or {})
-                    if not alert or source_state == "unchanged":
-                        return _CreateBundle(
-                            event=None,
-                            source_record_id=source_record_id,
-                            created=source_state == "insert" and not alert,
-                            idempotent=source_state == "unchanged",
-                            source_object_id=ref.source_object_id,
-                            source_revision=int(obj.current_state_version),
-                        )
-
-                # Fresh event (provisional for orphan alert; primary for incident/other).
-                event = await self._create_new_event(
+                bundle = await self._link_new_source(
                     session, source, obj, source_record_id, occurred
                 )
-                link_role = (
-                    LINK_ROLE_PROVISIONAL
-                    if ref.source_kind is SourceObjectKind.ALERT
-                    else LINK_ROLE_PRIMARY
+                if source_state == "insert" and ref.source_kind in (
+                    SourceObjectKind.ALERT,
+                    SourceObjectKind.INCIDENT,
+                ):
+                    bundle.affected = await self._recheck_other_owners(session, ref, bundle)
+                return bundle
+
+    async def _recheck_other_owners(
+        self,
+        session: AsyncSession,
+        ref: SourceReference,
+        bundle: _CreateBundle,
+    ) -> tuple[_CreateBundle, ...]:
+        """新到同名父对象可能消除原先唯一的跨连接器归属。"""
+        if bundle.event is None:
+            return ()
+        source, link = orm.SourceObject, orm.SourceEventLink
+        query = (
+            select(link.event_id)
+            .join(source, source.source_record_id == link.source_record_id)
+            .where(
+                source.source_product == ref.source_product,
+                source.source_tenant_id == ref.source_tenant_id,
+                source.source_object_id == ref.source_object_id,
+                source.source_kind.in_(
+                    [SourceObjectKind.INCIDENT.value, SourceObjectKind.ALERT.value]
+                ),
+                source.source_record_id != bundle.source_record_id,
+                link.event_id != bundle.event.event_id,
+            )
+            .distinct()
+            .order_by(link.event_id)
+        )
+        affected: list[_CreateBundle] = []
+        for event_id in await session.scalars(query):
+            event = await session.get(orm.SecurityEvent, event_id, with_for_update=True)
+            if event is not None and await self.republish_in_session(
+                session, event, primary_changed=False
+            ):
+                session.add(
+                    orm.DataQualityError(
+                        event_id=event_id,
+                        stage="event_publication",
+                        error_category="supporting_parent_conflict",
+                        field_name="parent_source_object_id",
+                        detail={"status": "pending_review", "incoming": bundle.source_record_id},
+                    )
                 )
-                intent_id = await self._attach_auto_investigate_intent(
-                    session,
-                    event,
-                    source,
-                    link_role=link_role,
-                    created_or_promoted=True,
+                affected.append(
+                    _CreateBundle(
+                        event=event,
+                        source_record_id=bundle.source_record_id,
+                        created=False,
+                        intent_ids=await self._admit_publication(session, event),
+                    )
                 )
-                probe_update = (
-                    is_probe_product(ref.source_product, source.source_type)
-                    and source_state == "update"
-                )
+        return tuple(affected)
+
+    async def _link_new_source(
+        self,
+        session: AsyncSession,
+        source: IngestableSource,
+        obj: orm.SourceObject,
+        source_record_id: str,
+        occurred: datetime,
+    ) -> _CreateBundle:
+        ref = source.reference
+        # Related Alert/Log/Asset with verified incident_ref → link to parent event.
+        if source.incident_ref is not None and ref.source_kind in (
+            SourceObjectKind.ALERT,
+            SourceObjectKind.LOG,
+            SourceObjectKind.ASSET,
+        ):
+            parent_bundle = await self._link_related_source_to_incident_event(
+                session, source, obj, source_record_id
+            )
+            if parent_bundle is not None:
+                return parent_bundle
+
+        # Incident with verified related alerts → promote provisional children.
+        if ref.source_kind is SourceObjectKind.INCIDENT and source.related_alert_refs:
+            promoted = await self._promote_or_relate_alerts(
+                session, source, obj, source_record_id, occurred
+            )
+            if promoted is not None:
+                return promoted
+
+        # 探针遥测只保留来源。同一对象的后续版本出现告警条件时才提升一次。
+        from app.ingestion.probe_telemetry import is_probe_product, requires_security_event
+
+        if is_probe_product(ref.source_product, source.source_type):
+            alert = requires_security_event(source.normalized or {})
+            if not alert or int(obj.current_state_version or 1) == 0:
                 return _CreateBundle(
-                    event=event,
+                    event=None,
                     source_record_id=source_record_id,
-                    created=not probe_update,
-                    promoted=probe_update,
-                    intent_ids=(intent_id,) if intent_id else (),
+                    created=int(obj.current_state_version or 1) == 1 and not alert,
+                    idempotent=False,
                     source_object_id=ref.source_object_id,
                     source_revision=int(obj.current_state_version),
-                    link_role=link_role,
                 )
+
+        # Fresh event (provisional for orphan alert; primary for incident/other).
+        event = await self._create_new_event(
+            session, source, obj, source_record_id, occurred
+        )
+        link_role = (
+            LINK_ROLE_PROVISIONAL
+            if ref.source_kind is SourceObjectKind.ALERT
+            else LINK_ROLE_PRIMARY
+        )
+        intent_id = await self._attach_auto_investigate_intent(
+            session,
+            event,
+            source,
+            link_role=link_role,
+            created_or_promoted=True,
+        )
+        probe_update = (
+            is_probe_product(ref.source_product, source.source_type)
+            and int(obj.current_state_version or 1) > 1
+        )
+        return _CreateBundle(
+            event=event,
+            source_record_id=source_record_id,
+            created=not probe_update,
+            promoted=probe_update,
+            intent_ids=(intent_id,) if intent_id else (),
+            source_object_id=ref.source_object_id,
+            source_revision=int(obj.current_state_version),
+            link_role=link_role,
+        )
 
 
     async def _ensure_connector(
@@ -848,8 +965,7 @@ class EventIngestMixin:
             existing.current_concurrency_token = ref.source_concurrency_token
             existing.current_source_updated_at = ref.source_updated_at
             existing.current_state_version += 1
-            if source.normalized:
-                existing.normalized = source.normalized
+            existing.normalized = source.normalized or {}
             from app.services.telemetry_board import stamp_source_board
 
             stamp_source_board(existing)
@@ -990,26 +1106,6 @@ class EventIngestMixin:
         event_type = source.event_type or EventType.A1_PROCESS
         severity = source.severity or Severity.LOW
         raw_alert_ids = [ref.source_object_id] if ref.source_kind is SourceObjectKind.ALERT else []
-        raw_alert_snapshot: dict[str, Any] | None = None
-        normalized = source.normalized or {}
-        fp_meta: dict[str, Any] = {}
-        fp_rule = normalized.get("fp_rule")
-        if isinstance(fp_rule, str) and fp_rule:
-            fp_meta["fp_rule"] = fp_rule
-        scenario_id = normalized.get("scenario")
-        if isinstance(scenario_id, str) and scenario_id:
-            fp_meta["scenario"] = scenario_id
-        normalized_baseline = _normalized_baseline_from_dict(
-            normalized,
-            event_type=event_type.value,
-        )
-        if fp_meta or normalized_baseline:
-            raw_alert_snapshot = dict(fp_meta)
-            if normalized_baseline:
-                raw_alert_snapshot["normalized"] = normalized_baseline
-                probe_severity = normalized_baseline.get("probe_severity")
-                if isinstance(probe_severity, str) and probe_severity:
-                    raw_alert_snapshot["severity"] = probe_severity
 
         row = orm.SecurityEvent(
             event_id=event_id,
@@ -1019,17 +1115,17 @@ class EventIngestMixin:
             status=EventStatus.NEW.value,
             severity=severity.value,
             final_verdict=FinalVerdict.NONE.value,
-            entities=_entities_from_source_ref(ref, source.normalized or {}),
+            entities={},
             creation_source_ref=_ref_dump(ref),
             source_reference_snapshots=[_ref_dump(ref)],
             current_primary_source_record_id=source_record_id,
             disposition_source_ref=disposition_ref,
             disposition_policy=policy.value,
             raw_alert_ids=raw_alert_ids,
-            raw_alert_snapshot=raw_alert_snapshot,
             source_type=source.source_type or ref.source_product,
             occurred_at=occurred,
         )
+        await project_facts(session, row, obj, self._baseline(obj, event_type.value))
         session.add(row)
         session.add(
             orm.SourceEventLink(
@@ -1050,5 +1146,6 @@ class EventIngestMixin:
         )
         await session.flush()
         await session.refresh(row)
+        await self._publish_context(session, row)
         return row
 

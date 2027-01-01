@@ -273,7 +273,10 @@ class EventQueryMixin:
         return EvidenceQueryScope(
             source_tenant_id=tenant_id,
             connector_ids=connector_ids,
-            source_object_id=(event.creation_source_ref.source_object_id or "").strip() or None,
+            source_object_id=(
+                (event.disposition_source_ref or event.creation_source_ref).source_object_id or ""
+            ).strip()
+            or None,
             source_product=event.creation_source_ref.source_product,
         )
 

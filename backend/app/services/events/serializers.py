@@ -260,6 +260,7 @@ class _CreateBundle:
     idempotent: bool = False
     merged_event_ids: tuple[str, ...] = ()
     intent_ids: tuple[str, ...] = ()
+    affected: tuple[_CreateBundle, ...] = ()
     source_object_id: str | None = None
     source_revision: int | None = None
     link_role: str | None = None

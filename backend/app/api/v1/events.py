@@ -1062,19 +1062,35 @@ async def get_event(
 
 async def _event_capability(event: Any, principal: Principal) -> dict[str, Any]:
     from app.core.probe_access import probe_access_policy
+    from app.services.event_evidence import response_source
     from app.services.investigation_capability import investigation_capability
 
     version = getattr(event, "investigation_version", None)
+    row: orm.SecurityEvent | None = None
     factory = _try_get_session_factory()
     if factory is not None:
         async with factory() as db:
-            loaded = await db.scalar(
-                select(orm.SecurityEvent.investigation_version).where(
-                    orm.SecurityEvent.event_id == event.event_id
-                )
+            row = await db.get(orm.SecurityEvent, event.event_id)
+            if row is not None:
+                version = row.investigation_version
+            cap = investigation_capability(
+                principal=principal,
+                event=row if row is not None else event,
+                settings=get_settings(),
+                policy=probe_access_policy(),
+                evidence_version=version,
             )
-            if loaded is not None:
-                version = loaded
+            if (
+                cap["can_propose_response"]
+                and row is not None
+                and row.current_primary_source_record_id
+                and (row.evidence_digest or row.primary_conflict)
+                and await response_source(db, row) is None
+            ):
+                cap["can_propose_response"] = False
+                cap["analysis_mode"] = "analysis_only"
+                cap["disabled_reasons"].append("主来源与当前发布证据不一致，需重新核对")
+            return cap
     return investigation_capability(
         principal=principal,
         event=event,

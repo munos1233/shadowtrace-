@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.adapters.contracts import get_parameter_view_port, get_telemetry_evidence_port
 from app.core.config import Settings, get_settings, is_mock_source_mode
 from app.db import models as orm
-from app.models.enums import EventStatus, Severity
+from app.models.enums import EventStatus, Severity, SourceObjectKind
+from app.services.analysis_admission import price_binding, signal_issue
+from app.services.event_evidence import ACTIVE_DISPOSITIONS, matches_publication, primary_reference
 
 _PROVISIONAL_LINK_ROLE = "provisional"
+_PRIMARY_LINK_ROLE = "primary"
+_SCOPE = ("source_product", "source_tenant_id", "connector_id")
+_IDENTITY = (*_SCOPE, "source_kind", "source_object_id")
+_ADMITTED_KINDS = frozenset({SourceObjectKind.ALERT.value, SourceObjectKind.INCIDENT.value})
 
 _SEVERITY_RANK: dict[Severity, int] = {
     Severity.LOW: 0,
@@ -23,6 +36,7 @@ _SEVERITY_RANK: dict[Severity, int] = {
 class AutoInvestigateDecision:
     eligible: bool
     reason: str
+    fingerprint: str | None = None
 
 
 class AutoInvestigatePolicyService:
@@ -54,7 +68,12 @@ class AutoInvestigatePolicyService:
         *,
         link_role: str,
         source_product: str | None = None,
+        allow_expired_provisional: bool = False,
     ) -> AutoInvestigateDecision:
+        if getattr(event, "primary_conflict", False):
+            return AutoInvestigateDecision(False, "primary_conflict")
+        if signal_issue(event.raw_alert_snapshot or {}) == "source_closed":
+            return AutoInvestigateDecision(False, "source_closed")
         if is_ohos_probe_event(event, source_product=source_product):
             return self._evaluate_probe(event)
         if not self.enabled:
@@ -65,7 +84,7 @@ class AutoInvestigatePolicyService:
             return AutoInvestigateDecision(False, "price_unknown")
         if not is_mock_source_mode(self._settings.source_mode):
             return AutoInvestigateDecision(False, "source_mode_not_mock_xdr")
-        if link_role == _PROVISIONAL_LINK_ROLE:
+        if link_role == _PROVISIONAL_LINK_ROLE and not allow_expired_provisional:
             return AutoInvestigateDecision(False, "provisional_hold")
         if event.status != EventStatus.NEW.value:
             return AutoInvestigateDecision(False, "status_not_new")
@@ -81,6 +100,127 @@ class AutoInvestigatePolicyService:
         if allowlist and str(event.event_type).lower() not in allowlist:
             return AutoInvestigateDecision(False, "event_type_not_allowed")
         return AutoInvestigateDecision(True, "auto_investigate:policy_match")
+
+    async def expired_provisional(
+        self,
+        session: AsyncSession,
+        event: orm.SecurityEvent,
+        cutoff: datetime | None = None,
+    ) -> bool:
+        # 在线和升级预检使用同一服务端窗口，不使用来源自报时间。
+        if cutoff is None:
+            cutoff = datetime.now(UTC) - timedelta(
+                seconds=int(self._settings.auto_investigate_provisional_window_s)
+            )
+        if not event.created_at or event.created_at > cutoff:
+            return False
+        link = orm.SourceEventLink
+        return (
+            await session.scalar(
+                select(link.id).where(
+                    link.event_id == event.event_id,
+                    link.source_record_id == event.current_primary_source_record_id,
+                    link.role == _PROVISIONAL_LINK_ROLE,
+                    link.promotion_status == "none",
+                    link.created_at <= cutoff,
+                )
+            )
+        ) is not None
+
+    async def evaluate_current(
+        self,
+        session: AsyncSession,
+        event: orm.SecurityEvent,
+        *,
+        link_role: str | None = None,
+        source_product: str | None = None,
+        allow_expired_provisional: bool = False,
+    ) -> AutoInvestigateDecision:
+        if getattr(event, "primary_conflict", False):
+            return AutoInvestigateDecision(False, "primary_conflict")
+        primary_id = event.current_primary_source_record_id
+        if not primary_id:
+            return AutoInvestigateDecision(False, "untrusted_provenance")
+        row = (
+            await session.execute(
+                select(orm.SourceEventLink.role, orm.SourceObject)
+                .join(
+                    orm.SourceObject,
+                    orm.SourceObject.source_record_id == orm.SourceEventLink.source_record_id,
+                )
+                .options(defer(orm.SourceObject.raw_payload))
+                .where(
+                    orm.SourceEventLink.event_id == event.event_id,
+                    orm.SourceEventLink.source_record_id == primary_id,
+                )
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            return AutoInvestigateDecision(False, "evidence_unavailable")
+        resolved_role, source = str(row[0]), row[1]
+        role = link_role or resolved_role
+        if role not in (_PRIMARY_LINK_ROLE, _PROVISIONAL_LINK_ROLE):
+            return AutoInvestigateDecision(False, "untrusted_provenance")
+        if source.source_kind not in _ADMITTED_KINDS:
+            return AutoInvestigateDecision(False, "telemetry_only")
+        active_ref = primary_reference(event)
+        snapshots = event.source_reference_snapshots
+        if (
+            not active_ref
+            or any(active_ref.get(k) != getattr(source, k) for k in _IDENTITY)
+            or not isinstance(snapshots, list)
+            or not any(
+                isinstance(item, dict) and all(item.get(k) == getattr(source, k) for k in _IDENTITY)
+                for item in snapshots
+            )
+        ):
+            return AutoInvestigateDecision(False, "untrusted_provenance")
+        decision = self.evaluate(
+            event,
+            link_role=role,
+            source_product=source_product or source.source_product,
+            allow_expired_provisional=allow_expired_provisional,
+        )
+        if not decision.eligible:
+            return decision
+        if source.current_source_disposition not in ACTIVE_DISPOSITIONS:
+            return AutoInvestigateDecision(False, "source_closed")
+        if issue := signal_issue(source.normalized):
+            if not (
+                issue == "telemetry_only"
+                and is_ohos_probe_event(event, source_product=source.source_product)
+            ):
+                return AutoInvestigateDecision(False, issue)
+        if not matches_publication(event, source):
+            return AutoInvestigateDecision(False, "source_changed")
+        cfg = self._settings
+        material = [
+            event.event_id,
+            event.event_type,
+            event.severity,
+            event.title,
+            event.description,
+            role,
+            source.source_record_id,
+            event.evidence_digest or source.current_state_version,
+            None if event.evidence_digest else source.current_concurrency_token,
+            source.current_source_disposition,
+            source.normalized,
+            source.raw_payload_hash,
+            event.entities,
+            event.raw_alert_snapshot,
+            event.raw_alert_ids,
+            cfg.orchestration_mode,
+            cfg.llm_mode,
+            cfg.llm_primary_model,
+            cfg.llm_fallback_models,
+            price_binding(cfg),
+        ]
+        fingerprint = hashlib.sha256(
+            json.dumps(material, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        return AutoInvestigateDecision(True, decision.reason, fingerprint=fingerprint)
 
     def _evaluate_probe(self, event: orm.SecurityEvent) -> AutoInvestigateDecision:
         if not self.enabled:

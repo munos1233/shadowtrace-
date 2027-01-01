@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from sqlalchemy import select, text, update
+from sqlalchemy import exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adapters.contracts import (
@@ -113,6 +113,75 @@ ApprovalOperation = Literal["approve", "reject"]
 class _ApprovalIdempotencyBinding:
     operation: ApprovalOperation
     payload_hash: str
+
+
+def expire_approval(record: ApprovalRecordORM, reason: str, now: datetime) -> None:
+    # 保留已批准的原始投票、操作者与幂等信息，失效另记，禁止伪造拒绝回执。
+    record.detail = {
+        **(record.detail or {}),
+        "expired_at": now.isoformat(),
+        "expiry_reason": reason,
+    }
+    if record.decided_at is None:
+        record.operator = APPROVAL_ENGINE_OPERATOR
+        record.decided_at = now
+        record.decision = ApprovalDecisionKind.AUTO_REJECT.value
+        record.comment = "证据或目标已变化，须重新预览"
+
+
+async def expire_pending_reviews(session: AsyncSession, event_id: str) -> int:
+    """由持有事件锁的发布事务调用。只过期未投票、未生成任务及出站记录的申请。"""
+    await session.flush()
+    version = await session.scalar(
+        select(orm.SecurityEvent.investigation_version).where(
+            orm.SecurityEvent.event_id == event_id
+        )
+    )
+    if version is None:
+        return 0
+    action, record = orm.Action, ApprovalRecordORM
+    cycle = (
+        select(func.max(record.approval_cycle))
+        .where(record.action_id == action.action_id)
+        .correlate(action)
+        .scalar_subquery()
+    )
+    rows = await session.execute(
+        select(action, record)
+        .join(record, record.action_id == action.action_id)
+        .where(
+            action.event_id == event_id,
+            action.status == ActionStatus.WAITING_APPROVAL.value,
+            action.execution_job_id.is_(None),
+            ~exists().where(orm.DispositionOutbox.action_id == action.action_id),
+            ~exists().where(orm.ActionExecutionJob.action_id == action.action_id),
+            record.event_id == event_id,
+            record.approval_cycle == cycle,
+            record.decided_at.is_(None),
+            or_(
+                record.detail["adapter_binding"].is_not(None),
+                record.detail["manual_draft"].is_not(None),
+                action.idempotency_key.like("draft-%"),
+            ),
+        )
+        .order_by(action.action_id)
+        .with_for_update(of=action)
+    )
+    count = 0
+    now = datetime.now(UTC)
+    for row, pending in rows:
+        snapshot = (pending.detail or {}).get("approval_evidence")
+        if isinstance(snapshot, dict) and snapshot.get("investigation_version") == version:
+            continue
+        reason = "approval_evidence_changed" if snapshot else "approval_evidence_missing"
+        expire_approval(pending, reason, now)
+        row.status = ActionStatus.SUPERSEDED.value
+        row.writeback_block_reason = reason
+        row.updated_at = now
+        count += 1
+    if count:
+        await session.flush()
+    return count
 
 
 def approval_status_label(status: ActionStatus) -> str:
