@@ -33,18 +33,22 @@ import {
 import { ReloadOutlined, FilterOutlined } from "@ant-design/icons";
 import { markBoardRefreshed } from "../components/RealtimeStatus";
 import type {
-  EventListItem,
   EventListParams,
   EventStatus,
   EventType,
   Severity,
 } from "../types/event";
 import {
-  listEvents,
   triggerInvestigation,
   getInvestigationCapability,
   type InvestigationCapability,
 } from "../services/eventApi";
+import {
+  useEventBoard,
+  type BoardFilter,
+  type BoardView,
+  type SortField,
+} from "../hooks/useEventBoard";
 import { useCeleryInvestigationTasks } from "../hooks/useCeleryInvestigationTasks";
 import type { RegisterCeleryTrackInput } from "../hooks/useCeleryInvestigationTasks";
 import {
@@ -59,7 +63,6 @@ import ProbeTimelinePanel from "../components/storyline/ProbeTimelinePanel";
 import {
   getRawSourcesTotal,
   listRawSources,
-  type GroupCategory,
   type RawSourceRecord,
 } from "../services/alertGroupApi";
 import {
@@ -69,7 +72,6 @@ import {
 } from "../components/event/constants";
 
 const DEFAULT_PAGE_SIZE = 20;
-type BoardView = GroupCategory | "all" | "events";
 
 /** Parse a numeric query param. */
 function parseNum(v: string | null, fallback: number): number {
@@ -78,24 +80,25 @@ function parseNum(v: string | null, fallback: number): number {
 }
 
 /** Read filter+page params from URL search params. */
-interface ResolvedParams {
-  page: number;
-  page_size: number;
-  status?: EventStatus;
-  severity?: Severity;
-  event_type?: EventType;
-}
-
-function paramsFromURL(sp: URLSearchParams): ResolvedParams {
+function paramsFromURL(sp: URLSearchParams): BoardFilter {
   const status = sp.get("status");
   const severity = sp.get("severity");
   const event_type = sp.get("event_type");
+  const rawSortBy = sp.get("sort_by");
+  const sort_by: SortField | undefined =
+    rawSortBy === "created_at" || rawSortBy === "severity" || rawSortBy === "risk_score"
+      ? rawSortBy
+      : undefined;
+  const rawSortOrder = sp.get("sort_order");
+  const sort_order = rawSortOrder === "asc" || rawSortOrder === "desc" ? rawSortOrder : undefined;
   return {
     page: Math.min(parseNum(sp.get("page"), 1), 10_000_000),
     page_size: Math.min(parseNum(sp.get("page_size"), DEFAULT_PAGE_SIZE), 100),
     status: status ? (status as EventStatus) : undefined,
     severity: severity ? (severity as Severity) : undefined,
     event_type: event_type ? (event_type as EventType) : undefined,
+    ...(sort_by ? { sort_by } : {}),
+    ...(sort_by && sort_order ? { sort_order } : {}),
   };
 }
 
@@ -112,9 +115,9 @@ export default function EventListPage() {
     : scoped ? "alerts" : "all";
   const daysParam = searchParams.get("days");
   const days = daysParam && ["0", "7", "30"].includes(daysParam) ? Number(daysParam) : 1;
-  const [groupRefresh, setGroupRefresh] = useState(0);
+  const board = useEventBoard(view, filters, days);
+  const boardScope = board.scope;
 
-  const [items, setItems] = useState<EventListItem[]>([]);
   const [openSourceId, setOpenSourceId] = useState<string | null>(null);
   const [rawItems, setRawItems] = useState<RawSourceRecord[]>([]);
   const [rawCursorStack, setRawCursorStack] = useState<(string | undefined)[]>([]);
@@ -125,10 +128,9 @@ export default function EventListPage() {
   const [rawTotal, setRawTotal] = useState<number | null>(null);
   const [rawTotalLoading, setRawTotalLoading] = useState(false);
   const [rawError, setRawError] = useState<string | null>(null);
-  const [eventsError, setEventsError] = useState<string | null>(null);
   const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [rawTotalDisplay, setRawTotalDisplay] = useState(0);
+  const [rawLoading, setRawLoading] = useState(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
   const [capability, setCapability] = useState<InvestigationCapability | null>(null);
   const [capabilityFailed, setCapabilityFailed] = useState(false);
@@ -148,13 +150,11 @@ export default function EventListPage() {
   const notifiedTerminalTasksRef = useRef<Set<string>>(new Set());
   const notifiedPollInterruptedRef = useRef<Set<string>>(new Set());
 
-  // Keep latest items in a ref so the socket handler (registered once) can
-  // mutate without stale-closure issues.
-  const itemsRef = useRef<EventListItem[]>(items);
-  itemsRef.current = items;
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
   const requestRef = useRef(0);
+  const capabilitySeqRef = useRef(0);
+  const activeRef = useRef(true);
   const rawAbortRef = useRef<AbortController | null>(null);
   const rawTotalAbortRef = useRef<AbortController | null>(null);
   const rawCursorRef = useRef(rawCursor);
@@ -162,35 +162,38 @@ export default function EventListPage() {
   const rawSnapshotRef = useRef(rawSnapshotAt);
   rawSnapshotRef.current = rawSnapshotAt;
 
-  // ---- Data loading ----------------------------------------------------
-  const loadEvents = useCallback(
-    async (params: EventListParams) => {
-      const request = ++requestRef.current;
-      setLoading(true);
-      setEventsError(null);
-      try {
-        const res = await listEvents(params);
-        if (request !== requestRef.current) return;
-        setItems(res.data.items);
-        setTotal(res.data.total);
-        setLastSuccessAt(new Date().toLocaleString("zh-CN", { hour12: false }));
-        markBoardRefreshed();
-      } catch (err) {
-        if (request === requestRef.current) {
-          setItems([]);
-          setTotal(0);
-          setEventsError(err instanceof Error && err.message ? err.message : "安全事件加载失败");
-        }
-      } finally {
-        if (request === requestRef.current) setLoading(false);
-      }
-    },
-    [],
-  );
+  useEffect(() => {
+    activeRef.current = true;
+    return () => { activeRef.current = false; };
+  }, []);
 
+  // Close stale investigation modal & drop pending capability reads on scope/filter/view changes.
+  const prevScopeRef = useRef<string | undefined>(boardScope);
+  useEffect(() => {
+    if (prevScopeRef.current !== boardScope) {
+      prevScopeRef.current = boardScope;
+      capabilitySeqRef.current++;
+      setInvestigateModalOpen(false);
+      setPendingInvestigateEventId(null);
+      setCapability(null);
+      setCapabilityFailed(false);
+      setCapabilityLoading(false);
+    }
+  }, [boardScope]);
+
+  useEffect(() => {
+    capabilitySeqRef.current++;
+    setInvestigateModalOpen(false);
+    setPendingInvestigateEventId(null);
+    setCapability(null);
+    setCapabilityFailed(false);
+    setCapabilityLoading(false);
+  }, [filters, view]);
+
+  // ---- Raw probe sources loading (view === "all") ----------------------
   const loadRaw = useCallback(
     async (
-      params: ResolvedParams,
+      params: BoardFilter,
       options?: { cursor?: string; snapshotAt?: string; preserveTotal?: boolean },
     ) => {
       const request = ++requestRef.current;
@@ -201,7 +204,7 @@ export default function EventListPage() {
         rawTotalAbortRef.current?.abort();
         setRawTotal(null);
       }
-      setLoading(true);
+      setRawLoading(true);
       setRawError(null);
       try {
         const res = await listRawSources(
@@ -228,10 +231,10 @@ export default function EventListPage() {
         markBoardRefreshed();
         if (typeof data.total === "number") {
           setRawTotal(data.total);
-          setTotal(data.total);
+          setRawTotalDisplay(data.total);
           setRawTotalLoading(false);
         } else if (!options?.preserveTotal) {
-          setTotal(0);
+          setRawTotalDisplay(0);
           setRawTotalLoading(true);
           rawTotalAbortRef.current?.abort();
           const totalController = new AbortController();
@@ -249,7 +252,7 @@ export default function EventListPage() {
               if (totalController.signal.aborted) return;
               if (typeof totalRes.data?.total === "number") {
                 setRawTotal(totalRes.data.total);
-                setTotal(totalRes.data.total);
+                setRawTotalDisplay(totalRes.data.total);
               }
             })
             .catch(() => {
@@ -271,11 +274,11 @@ export default function EventListPage() {
           setRawSnapshotAt(undefined);
           setRawTotal(null);
           setRawTotalLoading(false);
-          setTotal(0);
+          setRawTotalDisplay(0);
           setRawError(err instanceof Error && err.message ? err.message : "原始来源查询失败");
         }
       } finally {
-        if (request === requestRef.current && !controller.signal.aborted) setLoading(false);
+        if (request === requestRef.current && !controller.signal.aborted) setRawLoading(false);
       }
     },
     [],
@@ -288,24 +291,21 @@ export default function EventListPage() {
       setRawCursor(undefined);
       setRawSnapshotAt(undefined);
       void loadRaw(filters);
-    } else if (view === "events") {
-      void loadEvents(filters);
     } else {
       requestRef.current++;
       rawAbortRef.current?.abort();
       rawTotalAbortRef.current?.abort();
-      setItems([]);
       setRawItems([]);
       setRawTotal(null);
       setRawNextCursor(null);
       setRawHasMore(false);
-      setTotal(0);
+      setRawTotalDisplay(0);
     }
     return () => {
       rawAbortRef.current?.abort();
       rawTotalAbortRef.current?.abort();
     };
-  }, [filters, loadEvents, loadRaw, scoped, view]);
+  }, [filters, loadRaw, view]);
 
   const refreshBoard = useCallback(() => {
     if (view === "all") {
@@ -323,75 +323,24 @@ export default function EventListPage() {
       setRawCursor(undefined);
       setRawSnapshotAt(undefined);
       void loadRaw(filtersRef.current);
-    } else if (view === "events") void loadEvents(filtersRef.current);
-    else setGroupRefresh((n) => n + 1);
-  }, [loadRaw, view, loadEvents]);
+    } else {
+      board.refresh();
+    }
+  }, [loadRaw, view, board]);
 
-  // ---- Socket subscription (global) ------------------------------------
+  // ---- Raw probe sources socket coalescing (view === "all") ------------
   useEffect(() => {
-    // Re-join global if a prior detail-page subscribe left it (ISSUE-085).
+    if (view !== "all") return;
     socketClient.ensureGlobalRoom();
     let refreshTimer: number | undefined;
     const unsub = socketClient.onEvent((evt) => {
-      // A socket envelope cannot establish device visibility or group membership.
-      // Coalesce bursts into a single scoped server refresh.
-      if (view !== "events") {
-        if ((evt.type === "event_created" || evt.type === "state_change") && refreshTimer === undefined) {
-          refreshTimer = window.setTimeout(() => {
-            refreshTimer = undefined;
-            refreshBoard();
-          }, 2000);
-        }
-        return;
-      }
-      const current = itemsRef.current;
-      if (evt.type === "event_created") {
-        // Insert a new row at top — only if not already present.
-        const newId = evt.payload.event_id;
-        if (current.some((it) => it.event_id === newId)) return;
-        const newItem: EventListItem = {
-          event_id: newId,
-          event_type: (evt.payload.event_type as EventType) ?? "A1_PROCESS",
-          title: "（新建事件）",
-          status: "new",
-          severity: (evt.payload.severity as Severity) ?? "low",
-          risk_score: 0,
-          final_verdict: "none",
-          writeback_required: false,
-          writeback_readiness: "not_required",
-          writeback_overall_status: null,
-          pending_writeback_count: 0,
-          created_at: evt.payload.created_at ?? new Date().toISOString(),
-          updated_at: null,
-          occurred_at: null,
-        };
-        setItems((prev) => [newItem, ...prev]);
-        setTotal((t) => t + 1);
-        message.info(`新事件已到达：${newId}`, 3);
-      } else if (evt.type === "state_change") {
-        const toStatus = evt.payload.to_status as EventStatus;
-        const externalUnsynced =
-          typeof evt.payload.external_unsynced === "boolean"
-            ? evt.payload.external_unsynced
-            : undefined;
-        setItems((prev) =>
-          prev.map((it) =>
-            it.event_id === evt.event_id
-              ? {
-                  ...it,
-                  status: toStatus,
-                  updated_at: new Date().toISOString(),
-                  ...(externalUnsynced !== undefined
-                    ? { external_unsynced: externalUnsynced }
-                    : {}),
-                }
-              : it,
-          ),
-        );
+      if ((evt.type === "event_created" || evt.type === "state_change") && refreshTimer === undefined) {
+        refreshTimer = window.setTimeout(() => {
+          refreshTimer = undefined;
+          refreshBoard();
+        }, 2000);
       }
     });
-
-    // Scoped deployments may suppress global broadcasts even while connected.
     const poll = window.setInterval(() => {
       if (scoped || !socketClient.isConnected) refreshBoard();
     }, scoped ? 30_000 : 10_000);
@@ -401,7 +350,7 @@ export default function EventListPage() {
       window.clearTimeout(refreshTimer);
       window.clearInterval(poll);
     };
-  }, [view, scoped, refreshBoard, message]);
+  }, [view, scoped, refreshBoard]);
 
   // ---- Filter & pagination handlers -----------------------------------
   const updateParams = useCallback(
@@ -424,6 +373,13 @@ export default function EventListPage() {
   const handlePageChange = useCallback(
     (page: number, pageSize: number) => {
       updateParams({ page, page_size: pageSize });
+    },
+    [updateParams],
+  );
+
+  const handleSort = useCallback(
+    (field?: SortField, order?: "asc" | "desc") => {
+      updateParams({ sort_by: field, sort_order: field ? order : undefined });
     },
     [updateParams],
   );
@@ -495,13 +451,7 @@ export default function EventListPage() {
           policyVersion: capability?.policy_version,
         });
         const data = res.data;
-        const newStatus = (data?.status as EventStatus) ?? "triaging";
-        setGroupRefresh((n) => n + 1);
-        setItems((prev) =>
-          prev.map((it) =>
-            it.event_id === eventId ? { ...it, status: newStatus } : it,
-          ),
-        );
+        board.reconcile();
         if (data.task_id) {
           const trackInput: RegisterCeleryTrackInput = {
             event_id: data.event_id,
@@ -558,11 +508,12 @@ export default function EventListPage() {
         });
       }
     },
-    [message, capability, registerTrack],
+    [message, capability, registerTrack, board],
   );
 
   const handleTrigger = useCallback(
     (eventId: string) => {
+      const seq = ++capabilitySeqRef.current;
       setPendingInvestigateEventId(eventId);
       setIncludeResponseExecution(false);
       setGenerateReport(true);
@@ -572,14 +523,20 @@ export default function EventListPage() {
       setInvestigateModalOpen(true);
       void getInvestigationCapability(eventId)
         .then((res) => {
+          if (!activeRef.current || seq !== capabilitySeqRef.current) return;
           setCapability(res.data);
           setCapabilityFailed(false);
         })
         .catch(() => {
+          if (!activeRef.current || seq !== capabilitySeqRef.current) return;
           setCapability(null);
           setCapabilityFailed(true);
         })
-        .finally(() => setCapabilityLoading(false));
+        .finally(() => {
+          if (activeRef.current && seq === capabilitySeqRef.current) {
+            setCapabilityLoading(false);
+          }
+        });
     },
     [],
   );
@@ -609,7 +566,7 @@ export default function EventListPage() {
           <AntButton
             icon={<ReloadOutlined />}
             onClick={refreshBoard}
-            loading={view === "all" && loading}
+            loading={view === "all" ? rawLoading : board.loading}
           >
             刷新
           </AntButton>
@@ -739,7 +696,7 @@ export default function EventListPage() {
           ) : (
             <List
               dataSource={rawItems}
-              loading={loading}
+              loading={rawLoading}
               locale={{ emptyText: "当前筛选范围内没有来源记录" }}
               renderItem={(row) => (
                 <List.Item>
@@ -772,7 +729,7 @@ export default function EventListPage() {
           {!rawError && (rawCursorStack.length > 0 || rawHasMore) ? (
             <Space wrap style={{ marginTop: 12 }}>
               <AntButton
-                disabled={rawCursorStack.length === 0 || loading}
+                disabled={rawCursorStack.length === 0 || rawLoading}
                 onClick={() => {
                   const prevStack = rawCursorStack.slice(0, -1);
                   const prevCursor = rawCursorStack[rawCursorStack.length - 1];
@@ -789,7 +746,7 @@ export default function EventListPage() {
               </AntButton>
               <Typography.Text type="secondary">第 {rawCursorStack.length + 1} 页</Typography.Text>
               <AntButton
-                disabled={!rawHasMore || !rawNextCursor || loading}
+                disabled={!rawHasMore || !rawNextCursor || rawLoading}
                 onClick={() => {
                   if (!rawNextCursor) return;
                   setRawCursorStack((prev) => [...prev, rawCursor]);
@@ -808,7 +765,7 @@ export default function EventListPage() {
             <Pagination
               current={filters.page}
               pageSize={filters.page_size}
-              total={total}
+              total={rawTotalDisplay}
               onChange={handlePageChange}
               showSizeChanger={false}
               hideOnSinglePage
@@ -816,14 +773,14 @@ export default function EventListPage() {
           ) : null}
         </Card>
       ) : view === "events" ? (
-        <Card variant="outlined" styles={{ body: { padding: eventsError ? 16 : 0 } }}>
-          {eventsError ? (
+        <Card variant="outlined" styles={{ body: { padding: board.failed ? 16 : 0 } }}>
+          {board.failed ? (
             <Alert
               type="error"
               showIcon
               data-testid="events-list-error"
-              message="安全事件加载失败"
-              description={`${eventsError} · 最近成功刷新：${lastSuccessAt ?? "尚未成功刷新"}`}
+              message="安全事件加载失败，已清空旧数据"
+              description="请核对当前登录身份和授权范围后刷新重试。"
               action={
                 <AntButton size="small" onClick={refreshBoard}>
                   重试
@@ -832,11 +789,14 @@ export default function EventListPage() {
             />
           ) : (
             <EventTable
-              items={items}
-              loading={loading}
-              total={total}
+              items={board.page?.view === "events" ? board.page.data.items : []}
+              loading={board.loading}
+              total={board.page?.view === "events" ? board.page.data.total : 0}
               page={filters.page}
               pageSize={filters.page_size}
+              sortBy={filters.sort_by}
+              sortOrder={filters.sort_order}
+              onSort={handleSort}
               onPageChange={handlePageChange}
               onTriggerInvestigation={handleTrigger}
               triggeringIds={triggeringIds}
@@ -845,13 +805,25 @@ export default function EventListPage() {
             />
           )}
         </Card>
+      ) : board.failed ? (
+        <Alert
+          type="error"
+          showIcon
+          message="分组加载失败，已清空旧数据"
+          description="请核对当前登录身份和授权范围后刷新重试。"
+          action={
+            <AntButton size="small" onClick={refreshBoard}>
+              重试
+            </AntButton>
+          }
+        />
       ) : (
         <AlertGroupList
-          key={searchParams.toString()}
+          key={`${view}-${board.scope ?? "none"}-${searchParams.toString()}`}
           category={view}
-          params={filters}
-          days={days}
-          refresh={groupRefresh}
+          result={board.page?.view === view ? { data: board.page.data, query: board.page.query, scope: board.page.scope } : undefined}
+          loading={board.loading}
+          onScopeChange={board.invalidate}
           onPageChange={handlePageChange}
           onInvestigate={handleTrigger}
           triggeringIds={triggeringIds}
@@ -859,7 +831,9 @@ export default function EventListPage() {
         />
       )}
 
+      {investigateModalOpen && (
       <Modal
+        key={boardScope ?? "none"}
         title="选择调查模式"
         open={investigateModalOpen}
         onCancel={() => {
@@ -912,7 +886,7 @@ export default function EventListPage() {
             （默认开启；关闭则调查停在 REPORTING，不会 CLOSED）
           </Typography.Text>
         </Checkbox>
-        {capabilityLoading && <Typography.Paragraph type="secondary">正在核对当前事件的调查权限…</Typography.Paragraph>}
+        {capabilityLoading && <Typography.Paragraph type="secondary">正在核对此事件的调查能力…</Typography.Paragraph>}
         {capabilityFailed && <Typography.Paragraph type="danger">无法读取该事件的调查能力，不能提交。</Typography.Paragraph>}
         {capability && !capability.can_analyze && (
           <Typography.Paragraph type="danger">{capability.disabled_reasons[0] ?? "当前不能发起调查"}</Typography.Paragraph>
@@ -929,6 +903,7 @@ export default function EventListPage() {
           </Typography.Paragraph>
         ) : null}
       </Modal>
+      )}
     </div>
   );
 }

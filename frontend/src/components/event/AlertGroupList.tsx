@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Col, Empty, List, Pagination, Row, Space, Tag, Typography } from "antd";
 import { DownOutlined, UpOutlined } from "@ant-design/icons";
 import {
-  listAlertGroups,
   listGroupMembers,
   type AlertGroupPage,
   type BoardParams,
@@ -12,10 +11,9 @@ import {
 import { NON_TRIGGERABLE_STATUSES } from "./constants";
 import SeverityTag from "./SeverityTag";
 import StatusBadge from "./StatusBadge";
-import { markBoardRefreshed } from "../RealtimeStatus";
 
 interface MemberProps {
-  params: BoardParams;
+  onScopeChange: () => void;
   onDetail: (id: string) => void;
   onInvestigate: (id: string) => void;
   triggeringIds: Set<string>;
@@ -23,8 +21,8 @@ interface MemberProps {
 
 interface GroupListProps extends MemberProps {
   category: GroupCategory;
-  refresh: number;
-  days: number;
+  result?: { data: AlertGroupPage; query: BoardParams; scope: string };
+  loading: boolean;
   onPageChange: (page: number, size: number) => void;
 }
 
@@ -55,34 +53,66 @@ function SignalContext({ event }: { event: GroupMember }) {
 }
 
 function Members({
-  groupId, params, onDetail, onInvestigate, triggeringIds, telemetry,
-}: MemberProps & { groupId: string; telemetry: boolean }) {
+  groupId, params, scope, onScopeChange, onDetail, onInvestigate, triggeringIds, telemetry,
+}: MemberProps & { groupId: string; telemetry: boolean; params: BoardParams; scope: string }) {
   const [page, setPage] = useState(1);
   const [data, setData] = useState<{ items: GroupMember[]; total: number }>();
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const size = 5;
+  const request = useRef<(params: BoardParams) => void>();
 
-  useEffect(() => {
+  // 父页每次刷新都会推进时间窗口。保留最新一次追赶，避免组员慢查询被连续取消。
+  useLayoutEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    let pending: BoardParams | undefined;
+    let running = false;
     setLoading(true);
     setFailed(false);
-    listGroupMembers(groupId, { ...params, page, page_size: size }, signal)
-      .then((res) => {
-        if (!signal.aborted) setData(res.data);
-      })
-      .catch(() => {
-        if (!signal.aborted) {
+    request.current = async (next) => {
+      pending = next;
+      if (running) return;
+      running = true;
+      while (pending && !signal.aborted) {
+        const query: BoardParams = { ...pending, page, page_size: size };
+        pending = undefined;
+        try {
+          const { data: result, headers } = await listGroupMembers(groupId, query, signal);
+          if (signal.aborted) return;
+          if (headers?.["x-soc-scope"] !== scope) return onScopeChange();
+          if (result.page !== page || result.page_size !== size ||
+              !Number.isSafeInteger(result.total) || result.total < 0 || result.items.length > size) {
+            throw new Error("组员页与请求不一致");
+          }
+          const last = Math.max(1, Math.ceil(result.total / size));
+          if (page > last) {
+            setData(undefined);
+            setPage(last);
+            return;
+          }
+          setData(result);
+          setFailed(false);
+        } catch (error) {
+          if (signal.aborted) return;
+          const status = (error as { status?: number })?.status;
+          if (status === 401 || status === 403) return onScopeChange();
           setData(undefined);
           setFailed(true);
         }
-      })
-      .finally(() => {
-        if (!signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [groupId, params, page]);
+        setLoading(false);
+      }
+      running = false;
+    };
+    return () => {
+      controller.abort();
+      request.current = undefined;
+    };
+  }, [groupId, page, scope, onScopeChange]);
+
+  useLayoutEffect(() => {
+    request.current?.(params);
+  }, [groupId, params, page, scope, onScopeChange]);
 
   if (failed) return <Alert type="error" message="无法加载组内事件，请刷新重试" />;
   return (
@@ -144,43 +174,9 @@ function Members({
 }
 
 export default function AlertGroupList({
-  params, category, refresh, days, onPageChange, ...actions
+  category, result, loading, onPageChange, ...actions
 }: GroupListProps) {
-  // Keep the exact same time cutoff for a group and every page of its members.
-  const [result, setResult] = useState<{ data: AlertGroupPage; query: BoardParams }>();
   const [expanded, setExpanded] = useState<string>();
-  const [loading, setLoading] = useState(true);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    const query = {
-      ...params,
-      start_time: days ? new Date(Date.now() - days * 86_400_000).toISOString() : undefined,
-    };
-    setLoading(true);
-    setFailed(false);
-    listAlertGroups(category, query, signal)
-      .then(({ data }) => {
-        if (!signal.aborted) {
-          setResult({ data, query });
-          markBoardRefreshed();
-        }
-      })
-      .catch(() => {
-        if (!signal.aborted) {
-          setResult(undefined);
-          setFailed(true);
-        }
-      })
-      .finally(() => {
-        if (!signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [params, category, days, refresh]);
-
-  if (failed) return <Alert type="error" showIcon message="分组加载失败，请刷新重试" />;
   const data = result?.data;
   const label = category === "alerts" ? "安全告警" : "普通遥测";
   return (
@@ -239,7 +235,7 @@ export default function AlertGroupList({
                 </Col>
               </Row>
               {open && result && (
-                <Members {...actions} telemetry={category === "telemetry"} groupId={group.group_id} params={result.query} />
+                <Members {...actions} telemetry={category === "telemetry"} groupId={group.group_id} params={result.query} scope={result.scope} />
               )}
             </List.Item>
           );

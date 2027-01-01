@@ -26,13 +26,19 @@ export const riskReasons: Record<string, string> = {
 export const riskText: Record<string, string> = {
   critical: "紧急", high: "高", medium: "中", low: "低",
 };
-export type Operation = "claim" | "release" | "review" | "resolve" | "escalate" | "reopen" | "waive";
+export type Operation =
+  | "claim" | "release" | "review" | "resolve" | "escalate" | "reopen"
+  | "waive" | "withdraw" | "reassign" | "takeover";
 export type WorkOutcome = "no_action" | "risk_accepted" | "response_required";
 export interface WorkEntry {
   operation: Operation; actor: string; reason: string; at: string; revision: number;
   owner?: string; state?: string;
   details?: {
-    from_owner?: string; assignee?: string; outcome?: WorkOutcome; reviewer?: string;
+    from_owner?: string; assignee?: string; outcome?: WorkOutcome | "legacy"; reviewer?: string;
+    previous_owner?: string; previous_assignee?: string; previous_sender?: string;
+    follow_up_owner?: string; follow_up_ticket?: string;
+    takeover_basis?: "overdue" | "assignment_unavailable";
+    prior_version?: number; prior_revision?: number;
     response_required?: boolean;
     waived?: { command_id: string }; evidence_ref?: string;
     replaces?: { command_id: string };
@@ -53,15 +59,26 @@ export interface CaseWork {
   pending_commands?: { command_id: string; operations: string[]; can_waive: boolean }[];
   evidence_refs?: string[];
   independent_review?: boolean; assignee?: string | null; response_required?: boolean;
+  sender?: string | null;
+  operations?: Operation[];
+  can_nominate?: boolean;
+  takeover_basis?: "overdue" | "assignment_unavailable" | null;
+  review_outcome?: WorkOutcome | "legacy" | null;
   state: string; owner: string | null; mine: boolean; can_work: boolean; overdue: boolean;
   revision: number; due_at: string;
   priority_level?: string; priority_score?: number;
   risk_score?: number; risk_level?: string;
   history?: WorkEntry[];
 }
+export function verifyWorkAssignee(id: string, body: {
+  assignee: string; publication_version: number; revision: number;
+}) {
+  return apiClient.post<{ assignee: string }>(`/incidents/${encodeURIComponent(id)}/work-assignee`, body);
+}
 export function updateIncidentWork(id: string, body: {
   operation: Operation; publication_version: number; revision: number; reason: string;
   assignee?: string; command_id?: string; outcome?: WorkOutcome; evidence_ref?: string;
+  follow_up_self?: boolean; follow_up_ticket?: string;
 }) {
   return apiClient.post(`/incidents/${encodeURIComponent(id)}/work`, body);
 }

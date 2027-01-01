@@ -30,12 +30,17 @@ import {
 } from "../../utils/verdictObservability";
 import { labelTaskState } from "../../utils/investigationTaskTracking";
 
+export type EventSortField = "created_at" | "severity" | "risk_score";
+
 export interface EventTableProps {
   items: EventListItem[];
   loading: boolean;
   total: number;
   page: number;
   pageSize: number;
+  sortBy?: EventSortField;
+  sortOrder?: "asc" | "desc";
+  onSort?: (field?: EventSortField, order?: "asc" | "desc") => void;
   onPageChange: (page: number, pageSize: number) => void;
   onTriggerInvestigation: (eventId: string) => void;
   /** Optional set of event_ids currently triggering (for button loading). */
@@ -52,14 +57,19 @@ export default function EventTable({
   total,
   page,
   pageSize,
+  sortBy,
+  sortOrder,
+  onSort,
   onPageChange,
   onTriggerInvestigation,
   triggeringIds,
   celeryTracksByEventId,
   onRowClick,
 }: EventTableProps) {
-  const columns: ColumnsType<EventListItem> = useMemo(
-    () => [
+  const columns: ColumnsType<EventListItem> = useMemo(() => {
+    const antOrder = (field: EventSortField) =>
+      sortBy === field ? (sortOrder === "asc" ? "ascend" : "descend") : null;
+    return [
       {
         title: "Event ID",
         dataIndex: "event_id",
@@ -104,12 +114,8 @@ export default function EventTable({
         render: (severity: EventListItem["severity"]) => (
           <SeverityTag severity={severity} />
         ),
-        sorter: (a, b) => {
-          const order = { low: 0, medium: 1, high: 2, critical: 3 };
-          return (
-            (order[a.severity] ?? 0) - (order[b.severity] ?? 0)
-          );
-        },
+        sorter: true,
+        sortOrder: antOrder("severity"),
       },
       {
         title: "状态（本地）",
@@ -199,8 +205,8 @@ export default function EventTable({
         key: "risk_score",
         width: 90,
         align: "right" as const,
-        sorter: (a, b) => (assessed(a.assessment_score, a.risk_score) ?? -1)
-          - (assessed(b.assessment_score, b.risk_score) ?? -1),
+        sorter: true,
+        sortOrder: antOrder("risk_score"),
         render: (_, record) => {
           const score = assessed(record.assessment_score, record.risk_score);
           if (score === undefined) return <Typography.Text type="secondary">未评估</Typography.Text>;
@@ -244,11 +250,8 @@ export default function EventTable({
           ) : (
             <Typography.Text type="secondary">—</Typography.Text>
           ),
-        sorter: (a, b) => {
-          const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
-          const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
-          return ta - tb;
-        },
+        sorter: true,
+        sortOrder: antOrder("created_at"),
       },
       {
         title: "操作",
@@ -288,9 +291,8 @@ export default function EventTable({
           );
         },
       },
-    ],
-    [onRowClick, onTriggerInvestigation, triggeringIds, celeryTracksByEventId],
-  );
+    ];
+  }, [onRowClick, onTriggerInvestigation, triggeringIds, celeryTracksByEventId, sortBy, sortOrder]);
 
   return (
     <Table<EventListItem>
@@ -309,7 +311,20 @@ export default function EventTable({
         showQuickJumper: true,
         showTotal: (t) => `共 ${t} 条`,
         pageSizeOptions: ["10", "20", "50"],
-        onChange: (p, ps) => onPageChange(p, ps),
+      }}
+      onChange={(pagination, _filters, sorter, extra) => {
+        if (extra.action === "sort") {
+          const single = Array.isArray(sorter) ? sorter[0] : sorter;
+          const key = single?.columnKey;
+          const field: EventSortField | undefined =
+            key === "severity" || key === "risk_score" || key === "created_at" ? key : undefined;
+          const order = single?.order === "ascend" ? "asc" : single?.order === "descend" ? "desc" : undefined;
+          onSort?.(order ? field : undefined, order);
+          return;
+        }
+        if (extra.action === "paginate") {
+          onPageChange(pagination.current ?? 1, pagination.pageSize ?? pageSize);
+        }
       }}
       onRow={(record) => ({
         onClick: () => onRowClick?.(record.event_id),

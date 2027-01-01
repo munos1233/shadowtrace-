@@ -35,8 +35,8 @@ import type { AgentTrace, AuditLog } from "../types/trace";
 // Events
 // ------------------------------------------------------------------ //
 
-export function listEvents(params?: EventListParams) {
-  return apiClient.get<EventListResponse>("/events", { params });
+export function listEvents(params?: EventListParams, signal?: AbortSignal) {
+  return apiClient.get<EventListResponse>("/events", { params, signal });
 }
 
 export function getEvent(eventId: string) {

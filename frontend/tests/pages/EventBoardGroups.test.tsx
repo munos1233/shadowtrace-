@@ -26,6 +26,7 @@ let emit: (event: unknown) => void;
 vi.mock("../../src/services/socketClient", () => ({
   socketClient: {
     ensureGlobalRoom: vi.fn(),
+    disconnect: vi.fn(),
     onEvent: (fn: typeof emit) => { emit = fn; return () => {}; },
     isConnected: true,
   },
@@ -66,6 +67,8 @@ function board(url = "/events") {
   return userEvent.setup();
 }
 
+const SCOPE_A = { "x-soc-scope": "v1." + "a".repeat(64) };
+
 describe("scoped event board", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -87,12 +90,12 @@ describe("scoped event board", () => {
         }] } };
       }
       if (url.endsWith("/members")) {
-        return { data: { total: 6, items: [{
+        return { headers: SCOPE_A, data: { total: 6, page, page_size, items: [{
           title: `事件 ${page}`, event_id: `evt-${page}`, seen_at: group.last_seen,
           severity: "high", status: page === 1 ? "new" : "closed", occurrence_count: 5,
         }] } };
       }
-      return { data: {
+      return { headers: SCOPE_A, data: {
         total: 30, page, page_size, category, bucket_seconds: 600,
         items: [{ ...group, event_name: category === "telemetry" ? "PROC_FORK" : "PROC_EXEC" }],
       } };
@@ -101,11 +104,12 @@ describe("scoped event board", () => {
   afterEach(() => { vi.unstubAllEnvs(); });
 
   it("shows ordered HDC facts and separates paired command evidence", async () => {
-    get.mockImplementation(async (url) => {
+    get.mockImplementation(async (url, options) => {
+      const { category = "alerts", page = 1, page_size = 20 } = options?.params ?? {};
       if (url.endsWith("/members")) {
         const first = url.includes("t.33.");
         const common = { seen_at: group.first_seen, occurrence_count: 1, severity: "medium" };
-        return { data: { total: first ? 1 : 2, items: first ? [{
+        return { headers: SCOPE_A, data: { total: first ? 1 : 2, page, page_size, items: first ? [{
           ...common, event_id: "p", title: "参数通知", parameter_key: "persist.hdc.mode.usb",
           parameter_batch: 5, parameter_sequence: 7, parameter_transition: "first_seen", parameter_risk: "unknown",
         }] : ["parent", "child"].map(role => ({
@@ -114,7 +118,7 @@ describe("scoped event board", () => {
           title: "编码命令", status: "new",
         })) } };
       }
-      return { data: { total: 2, page: 1, page_size: 20, bucket_seconds: 600, items: [
+      return { headers: SCOPE_A, data: { total: 2, page, page_size, category, bucket_seconds: 600, items: [
         { ...group, group_id: "t.33.hash", event_name: "PERSIST_PARAM_MODIFIED", event_count: 1 },
         { ...group, event_name: "PROC_EXEC", event_count: 2 },
       ] } };

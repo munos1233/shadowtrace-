@@ -120,12 +120,14 @@ beforeEach(async () => {
   ({ default: EventListPage } = await import("../../src/pages/EventListPage"));
 });
 
+const SCOPE_HEADER = { "x-soc-scope": "v1." + "a".repeat(64) };
+
 describe("EventListPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sessionStorage.clear();
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    mockListEvents.mockResolvedValue({ data: listResponse([makeItem()]) });
+    mockListEvents.mockResolvedValue({ data: listResponse([makeItem()]), headers: SCOPE_HEADER });
     mockGetInvestigationCapability.mockResolvedValue({ data: capable });
     mockTriggerInvestigation.mockResolvedValue({
       data: {
@@ -166,6 +168,7 @@ describe("EventListPage", () => {
           page: 2,
           page_size: 10,
         }),
+        expect.any(AbortSignal),
       );
     });
   });
@@ -185,6 +188,7 @@ describe("EventListPage", () => {
     await waitFor(() => {
       expect(mockListEvents).toHaveBeenLastCalledWith(
         expect.objectContaining({ event_type: "A4_MEM_INJECT", page: 1 }),
+        expect.any(AbortSignal),
       );
     });
   });
@@ -207,6 +211,7 @@ describe("EventListPage", () => {
     await waitFor(() => {
       expect(mockListEvents).toHaveBeenLastCalledWith(
         expect.objectContaining({ severity: "critical", page: 1 }),
+        expect.any(AbortSignal),
       );
     });
   });
@@ -226,16 +231,20 @@ describe("EventListPage", () => {
     await waitFor(() => {
       expect(mockListEvents).toHaveBeenLastCalledWith(
         expect.objectContaining({ status: "waiting_approval", page: 1 }),
+        expect.any(AbortSignal),
       );
     });
   });
 
-  it("inserts a new row on event_created socket event", async () => {
+  it("reconciles list from server on event_created socket event", async () => {
     renderPage();
     await waitFor(() => expect(mockListEvents).toHaveBeenCalled());
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
-    // Emit a synthetic event_created
+    mockListEvents.mockResolvedValueOnce({
+      data: listResponse([makeItem({ event_id: "evt-new", title: "New server event" }), makeItem()]),
+      headers: SCOPE_HEADER,
+    });
     expect(socketHandler).toBeDefined();
     socketHandler?.({
       type: "event_created",
@@ -247,39 +256,51 @@ describe("EventListPage", () => {
         created_at: "2026-07-26T10:00:00Z",
       },
     });
+    // Does not fabricate an unverified row before server reconciliation.
+    expect(screen.queryByText("evt-new")).not.toBeInTheDocument();
 
+    await vi.advanceTimersByTimeAsync(450);
     await waitFor(() => {
       expect(screen.getByText("evt-new")).toBeInTheDocument();
     });
   });
 
-  it("updates local status in place on state_change", async () => {
+  it("reconciles status from server on state_change", async () => {
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
     // Initially shows "新建"
     expect(screen.getByText("新建")).toBeInTheDocument();
 
+    mockListEvents.mockResolvedValueOnce({
+      data: listResponse([makeItem({ status: "triaging" })]),
+      headers: SCOPE_HEADER,
+    });
     socketHandler?.({
       type: "state_change",
       event_id: "evt-1",
       payload: { from_status: "new", to_status: "triaging" },
     });
 
+    await vi.advanceTimersByTimeAsync(450);
     await waitFor(() => {
       expect(screen.getByText("研判中")).toBeInTheDocument();
     });
   });
 
-  it("shows unsynced hints when state_change marks CLOSED external_unsynced", async () => {
+  it("shows unsynced hints after server reconciles CLOSED external_unsynced", async () => {
     const item = makeItem({
       status: "reporting",
       writeback_required: true,
       writeback_overall_status: "pending",
     });
-    mockListEvents.mockResolvedValue({ data: listResponse([item]) });
+    mockListEvents.mockResolvedValue({ data: listResponse([item]), headers: SCOPE_HEADER });
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
+    mockListEvents.mockResolvedValueOnce({
+      data: listResponse([{ ...item, status: "closed" }]),
+      headers: SCOPE_HEADER,
+    });
     socketHandler?.({
       type: "state_change",
       event_id: "evt-1",
@@ -290,6 +311,7 @@ describe("EventListPage", () => {
       },
     });
 
+    await vi.advanceTimersByTimeAsync(450);
     await waitFor(() => {
       expect(screen.getAllByText("本地已关/外部未确认").length).toBeGreaterThan(0);
     });
@@ -300,7 +322,7 @@ describe("EventListPage", () => {
       writeback_required: true,
       writeback_overall_status: "pending",
     });
-    mockListEvents.mockResolvedValue({ data: listResponse([item]) });
+    mockListEvents.mockResolvedValue({ data: listResponse([item]), headers: SCOPE_HEADER });
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
     expect(screen.getByText("待发送")).toBeInTheDocument();
@@ -322,10 +344,14 @@ describe("EventListPage", () => {
     expect(screen.queryByText("已同步（弱证据）")).not.toBeInTheDocument();
   });
 
-  it("calls triggerInvestigation and moves row to TRIAGING", async () => {
+  it("calls triggerInvestigation and reconciles row from server", async () => {
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
 
+    mockListEvents.mockResolvedValueOnce({
+      data: listResponse([makeItem({ status: "triaging" })]),
+      headers: SCOPE_HEADER,
+    });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     const btn = screen.getByTestId("trigger-investigation-evt-1");
     await user.click(btn);
@@ -565,7 +591,7 @@ describe("EventListPage", () => {
 
   it("disables trigger button when event already in-progress", async () => {
     const item = makeItem({ status: "triaging" });
-    mockListEvents.mockResolvedValue({ data: listResponse([item]) });
+    mockListEvents.mockResolvedValue({ data: listResponse([item]), headers: SCOPE_HEADER });
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
     const btn = screen.getByTestId("trigger-investigation-evt-1") as HTMLButtonElement;
@@ -574,7 +600,7 @@ describe("EventListPage", () => {
 
   it("disables trigger button when event is waiting for approval", async () => {
     const item = makeItem({ status: "waiting_approval" });
-    mockListEvents.mockResolvedValue({ data: listResponse([item]) });
+    mockListEvents.mockResolvedValue({ data: listResponse([item]), headers: SCOPE_HEADER });
     renderPage();
     expect(await screen.findByText("Suspicious login")).toBeInTheDocument();
     const btn = screen.getByTestId("trigger-investigation-evt-1") as HTMLButtonElement;

@@ -719,18 +719,42 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
   const [page, setPage] = useState<{ before: number | null; history: IncidentRevision[] } | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  const sequence = useRef(0);
+  useEffect(() => () => { sequence.current++; }, []);
+  const accessLost = () => {
+    sequence.current++;
+    setPage(null);
+    setLoading(false);
+    setFailed(true);
+  };
+  const collapse = () => {
+    sequence.current++;
+    setPage(null);
+    setLoading(false);
+    setFailed(false);
+  };
   const load = (before?: number) => {
+    const token = ++sequence.current;
     setFailed(false);
     setLoading(true);
     listIncidentRevisions(incidentId, before)
-      .then(({ data }) => setPage(data))
-      .catch(() => { setPage(null); setFailed(true); })
-      .finally(() => setLoading(false));
+      .then(({ data }) => {
+        if (token === sequence.current) setPage(data);
+      })
+      .catch(() => {
+        if (token === sequence.current) {
+          setPage(null);
+          setFailed(true);
+        }
+      })
+      .finally(() => {
+        if (token === sequence.current) setLoading(false);
+      });
   };
 
   return (
     <div style={{ marginTop: 16 }}>
-      <Button loading={loading} onClick={() => page ? setPage(null) : load()}>
+      <Button loading={loading} onClick={() => page ? collapse() : load()}>
         {page ? "收起历史版本" : "查看历史版本"}
       </Button>
       {failed && <Alert type="warning" message="历史版本暂不可用" />}
@@ -742,7 +766,7 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
               版本 {item.revision} · {item.reason === "withdrawn" ? "已撤回" : "已替代"}
               {" · "}{new Date(item.retired_at).toLocaleString()} · 观察 {item.observation_ids.length} 条
               {item.work_state && ` · 人工调查 ${statusText[item.work_state]}`}
-              {item.work_state && <WorkHistory key={`${incidentId}-${item.revision}`} id={incidentId} version={item.revision} />}
+              {item.work_state && <WorkHistory key={`${incidentId}-${item.revision}`} id={incidentId} version={item.revision} archived onAccessLost={accessLost} />}
               {item.review_conclusion && ` · 历史研判 ${conclusionLabel[item.review_conclusion] ?? item.review_conclusion}`}
               {item.risk_score != null && <details>
                 <summary>查看原判依据 · {riskText[item.risk_level ?? ""] ?? "未分级"} {item.risk_score} 分</summary>
