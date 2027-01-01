@@ -10,7 +10,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, cast
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,6 +25,7 @@ from app.core.errors import (
     ValidationError,
 )
 from app.core.metrics import record_dispatch_schedule, record_investigation_intent_enqueue
+from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
 from app.models.enums import EventStatus, InvestigationIntentStatus, WritebackStatus
 from app.models.investigation_intent import (
@@ -39,12 +40,12 @@ from app.models.investigation_intent import (
     IntentDeliveryAdmission,
     validate_intent_transition,
 )
-from app.core.probe_access import PROBE_PRODUCTS
 from app.services.auto_investigate_policy import AutoInvestigatePolicyService, is_ohos_probe_event
 from app.services.auto_response_policy import (
     AutoResponsePolicyService,
     format_auto_response_audit_reason,
 )
+from app.services.business_scope import Scope, event_filter
 from app.services.cmu_scheduler import priority_order_columns
 from app.services.degraded_flag_service import DegradedFlagService
 
@@ -1066,28 +1067,25 @@ class InvestigationIntentService:
             return
         loop.create_task(self._set_dispatch_degraded_flag(event_id))
 
-    async def pending_dispatch_stats(self) -> dict[str, int | float | None]:
+    async def pending_dispatch_stats(
+        self, *, scope: Scope = None
+    ) -> dict[str, int | float | None]:
         """Return pending/retry backlog count and oldest age for health probes."""
         now = datetime.now(UTC)
         pending_statuses = (
             InvestigationIntentStatus.PENDING.value,
             InvestigationIntentStatus.RETRY.value,
         )
+        intent = orm.InvestigationIntent
+        query = (
+            select(func.count(), func.min(intent.created_at))
+            .select_from(intent)
+            .join(orm.SecurityEvent, orm.SecurityEvent.event_id == intent.event_id)
+            .where(intent.status.in_(pending_statuses), event_filter(scope))
+        )
         async with self._session_factory() as session:
-            pending_count = int(
-                await session.scalar(
-                    select(func.count())
-                    .select_from(orm.InvestigationIntent)
-                    .where(orm.InvestigationIntent.status.in_(pending_statuses))
-                )
-                or 0
-            )
-            oldest_created = await session.scalar(
-                select(orm.InvestigationIntent.created_at)
-                .where(orm.InvestigationIntent.status.in_(pending_statuses))
-                .order_by(orm.InvestigationIntent.created_at.asc())
-                .limit(1)
-            )
+            count_val, oldest_created = (await session.execute(query)).one()
+        pending_count = int(count_val or 0)
         oldest_pending_age_s: float | None = None
         if oldest_created is not None:
             oldest_pending_age_s = max(0.0, (now - oldest_created).total_seconds())
@@ -1096,13 +1094,15 @@ class InvestigationIntentService:
             "oldest_pending_age_s": oldest_pending_age_s,
         }
 
-    async def dispatch_sync_batch(self, *, limit: int = 10) -> dict[str, int]:
+    async def dispatch_sync_batch(
+        self, *, limit: int = 10, scope: Scope = None
+    ) -> dict[str, int]:
         """Synchronously claim and publish pending intents (#612 management API).
 
         Raises ``DependencyUnavailableError`` when broker/metadata is unavailable
         and no investigation task was accepted by the broker in this batch.
         """
-        claimed = await self._claim_batch(limit=limit)
+        claimed = await self._claim_batch(limit=limit, scope=scope)
         published = 0
         transient_failure = False
         for intent_id in claimed:
@@ -1432,7 +1432,7 @@ class InvestigationIntentService:
                 ),
             )
 
-    async def _claim_batch(self, *, limit: int) -> list[str]:
+    async def _claim_batch(self, *, limit: int, scope: Scope = None) -> list[str]:
         now = datetime.now(UTC)
         lease = timedelta(seconds=int(self._settings.auto_investigate_claim_lease_s))
         claimed: list[str] = []
@@ -1446,6 +1446,7 @@ class InvestigationIntentService:
                             orm.SecurityEvent.event_id == orm.InvestigationIntent.event_id,
                         )
                         .where(
+                            event_filter(scope) if scope is not None else true(),
                             or_(
                                 orm.InvestigationIntent.status.in_(
                                     (

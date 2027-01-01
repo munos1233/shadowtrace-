@@ -59,6 +59,7 @@ async def _client():
     wm = await _get_wm()
     return get_llm_client(
         settings=settings,
+        require_usage=settings.llm_mode.strip().lower() != "mock",
         budget_service=BudgetService(redis=_get_redis(), settings=settings),
         convergence_guard=ConvergenceGuard(working_memory=wm.for_writer("ConvergenceGuard")),
     )

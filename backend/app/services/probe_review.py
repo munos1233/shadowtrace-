@@ -339,7 +339,7 @@ async def assess(event_id: str, current: dict, previous: dict | None, client) ->
         temperature=0.1,
         max_tokens=2048,
         response_model=Assessment,
-        timeout=55,
+        timeout=min(55, getattr(client, "timeout_seconds", 55)),
     )
     from app.core.guardrails import OutputGuard
 

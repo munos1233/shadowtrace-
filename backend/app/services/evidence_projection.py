@@ -17,12 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.adapters.contracts import get_parameter_view_port
 from app.core.errors import GuardrailViolationError, ValidationError
 from app.db import models as orm
 from app.models.enums import ConnectorStatus, SourceDisposition, SourceObjectKind
 from app.models.source import SourceReference
 from app.models.tool_meta import ToolResult, ToolResultStatus
-from app.adapters.contracts import get_parameter_view_port
 
 ProjectionSource = Literal[
     "account_login",
@@ -93,6 +93,11 @@ class EvidenceQueryScope(BaseModel):
     connector_ids: frozenset[str] = Field(min_length=1)
     source_object_id: str | None = None
     source_product: str | None = None
+    source_connector_id: str | None = None
+    source_kind: str | None = None
+    event_id: str | None = None
+    publication: str | None = None
+    required_queries: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

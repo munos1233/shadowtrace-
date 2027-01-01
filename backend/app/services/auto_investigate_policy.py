@@ -72,7 +72,7 @@ class AutoInvestigatePolicyService:
     ) -> AutoInvestigateDecision:
         if getattr(event, "primary_conflict", False):
             return AutoInvestigateDecision(False, "primary_conflict")
-        if signal_issue(event.raw_alert_snapshot or {}) == "source_closed":
+        if signal_issue(getattr(event, "raw_alert_snapshot", None) or {}) == "source_closed":
             return AutoInvestigateDecision(False, "source_closed")
         if is_ohos_probe_event(event, source_product=source_product):
             return self._evaluate_probe(event)

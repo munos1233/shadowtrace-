@@ -920,6 +920,7 @@ async def _build_investigation_agents() -> dict[str, Any]:
     )
     llm_client = get_llm_client(
         settings=settings,
+        require_usage=settings.llm_mode.strip().lower() != "mock",
         budget_service=budget_service,
         convergence_guard=convergence_guard,  # type: ignore[arg-type]
     )

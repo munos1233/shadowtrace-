@@ -13,16 +13,19 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.agents.evidence_tools import EVIDENCE_QUERY_ORDER, SEVEN_EVIDENCE_TOOLS
+from app.agents.evidence_parser import TOOL_SOURCE_MAP
+from app.agents.evidence_tools import SEVEN_EVIDENCE_TOOLS
 from app.agents.rules.entity_validation import fqdn_if_valid
 from app.models.agent_io import ExecutionPlan, PlanBudget, TriageResult
-from app.models.enums import EventType, ToolCategory
+from app.models.entities import EntitySet
+from app.models.enums import EventType, Severity, ToolCategory
 from app.services.evidence_projection import EvidenceQueryScope
 from app.tools.specs import baseline_tool_index
 
 logger = logging.getLogger(__name__)
 
-_ALLOWED_EVIDENCE_QUERY_TOOLS: frozenset[str] = frozenset(SEVEN_EVIDENCE_TOOLS)
+_CANONICAL_EVIDENCE_QUERY_ORDER: tuple[str, ...] = tuple(TOOL_SOURCE_MAP)
+_ALLOWED_EVIDENCE_QUERY_TOOLS: frozenset[str] = frozenset(_CANONICAL_EVIDENCE_QUERY_ORDER)
 
 _FORBIDDEN_EVIDENCE_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -53,6 +56,8 @@ class EvidenceQueryPlan(BaseModel):
     planned_tools: list[str] = Field(default_factory=list)
     plan_step_orders: list[int] = Field(default_factory=list)
     degraded_reasons: list[str] = Field(default_factory=list)
+    unavailable_tools: list[str] = Field(default_factory=list)
+    missing_mandatory_tools: list[str] = Field(default_factory=list)
     rejected_tools: list[str] = Field(default_factory=list)
     budget_trimmed_tools: list[str] = Field(default_factory=list)
     used_safety_baseline: bool = False
@@ -71,6 +76,15 @@ def allowlisted_query_tools_from_manifest(
         name
         for name, meta in index.items()
         if meta.tool_category is ToolCategory.QUERY and name in _ALLOWED_EVIDENCE_QUERY_TOOLS
+    )
+
+
+def covered_event_types(queries: set[str] | frozenset[str]) -> list[str]:
+    """仅声明已经满足最低补证要求的显式事件类型。实体和运行结果仍须逐事件复核。"""
+    return sorted(
+        kind.value
+        for kind, floor in _EVENT_TYPE_MANDATORY_FLOOR.items()
+        if floor and floor <= queries
     )
 
 
@@ -106,13 +120,44 @@ def resolve_mandatory_baseline(triage: TriageResult) -> frozenset[str]:
     return frozenset(mandatory & _ALLOWED_EVIDENCE_QUERY_TOOLS)
 
 
+def published_baseline(event: Any) -> frozenset[str]:
+    """预览和执行共用已发布事件下限，后续分诊只能补充必查域。"""
+    raw_type = getattr(event, "event_type", None)
+    try:
+        event_type = EventType(raw_type) if raw_type is not None else EventType.A9_SYS_LOG
+    except ValueError:
+        event_type = EventType.A9_SYS_LOG
+    raw_entities = getattr(event, "entities", None)
+    try:
+        if isinstance(raw_entities, EntitySet):
+            entities = raw_entities
+        elif raw_entities:
+            entities = EntitySet.model_validate(raw_entities)
+        else:
+            entities = EntitySet()
+    except ValueError:
+        # 历史实体格式未知时保留全部安全下限。
+        return _ALLOWED_EVIDENCE_QUERY_TOOLS
+    triage = TriageResult(
+        event_type=event_type,
+        severity=Severity.LOW,
+        need_investigation=True,
+        entities=entities,
+    )
+    return resolve_mandatory_baseline(triage)
+
+
 def sanitize_planned_tools(
     raw_tools: list[str],
     *,
     allowlisted: frozenset[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Reject non-query / response / disposition tools; preserve first-seen order."""
-    allowed = allowlisted or _ALLOWED_EVIDENCE_QUERY_TOOLS
+    allowed = (
+        _ALLOWED_EVIDENCE_QUERY_TOOLS
+        if allowlisted is None
+        else allowlisted & _ALLOWED_EVIDENCE_QUERY_TOOLS
+    )
     index = baseline_tool_index()
     clean: list[str] = []
     rejected: list[str] = []
@@ -197,7 +242,7 @@ def apply_query_budget(
 
 def order_tools(tools: frozenset[str]) -> list[str]:
     """Stable canonical order for evidence queries."""
-    return [tool for tool in EVIDENCE_QUERY_ORDER if tool in tools]
+    return [tool for tool in _CANONICAL_EVIDENCE_QUERY_ORDER if tool in tools]
 
 
 def snapshot_cutoff_from_source(source_snapshot: dict[str, Any] | None) -> str:
@@ -222,7 +267,10 @@ def build_query_dedupe_key(
     """Normalized dedupe key across tool, params, window, tenant scope, snapshot."""
     scope_part = ""
     if scope is not None:
-        scope_part = f"{scope.source_tenant_id}|{','.join(sorted(scope.connector_ids))}"
+        scope_part = json.dumps(
+            {**scope.model_dump(mode="json"), "connector_ids": sorted(scope.connector_ids)},
+            sort_keys=True,
+        )
     canonical_params = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
     window = f"{time_range.get('start', '')}|{time_range.get('end', '')}"
     material = f"{tool_name}|{canonical_params}|{window}|{scope_part}|{snapshot_cutoff.strip()}"
@@ -236,11 +284,18 @@ def resolve_evidence_query_plan(
     execution_plan: ExecutionPlan | dict[str, Any] | None = None,
     max_tool_calls: int | None = None,
     allowlisted: frozenset[str] | None = None,
+    published_required: frozenset[str] = frozenset(),
 ) -> EvidenceQueryPlan:
     """Merge mandatory baseline with validated planner tools; fail-safe to seven-source baseline."""
-    mandatory = resolve_mandatory_baseline(triage)
+    mandatory = resolve_mandatory_baseline(triage) | (
+        published_required & _ALLOWED_EVIDENCE_QUERY_TOOLS
+    )
     floor_tools = resolve_event_type_floor(triage)
-    allowset = allowlisted or _ALLOWED_EVIDENCE_QUERY_TOOLS
+    allowset = (
+        _ALLOWED_EVIDENCE_QUERY_TOOLS
+        if allowlisted is None
+        else allowlisted & _ALLOWED_EVIDENCE_QUERY_TOOLS
+    )
 
     extracted_tools: list[str] = []
     step_orders: list[int] = []
@@ -251,7 +306,7 @@ def resolve_evidence_query_plan(
             execution_plan
         )
     raw_planned = list(planned_tools or extracted_tools)
-    clean_planned, rejected = sanitize_planned_tools(raw_planned, allowlisted=allowset)
+    clean_planned, rejected = sanitize_planned_tools(raw_planned)
 
     degraded: list[str] = []
     used_baseline = False
@@ -302,7 +357,9 @@ def resolve_evidence_query_plan(
     return EvidenceQueryPlan(
         tools=final_tools,
         mandatory_tools=sorted(mandatory),
-        planned_tools=clean_planned,
+        planned_tools=[tool for tool in clean_planned if tool in allowset],
+        unavailable_tools=manifest_disabled,
+        missing_mandatory_tools=order_tools(mandatory - allowset),
         plan_step_orders=step_orders,
         degraded_reasons=degraded,
         rejected_tools=rejected,
@@ -317,8 +374,10 @@ __all__ = [
     "allowlisted_query_tools_from_manifest",
     "apply_query_budget",
     "build_query_dedupe_key",
+    "covered_event_types",
     "extract_evidence_plan_inputs",
     "order_tools",
+    "published_baseline",
     "resolve_event_type_floor",
     "resolve_evidence_query_plan",
     "resolve_mandatory_baseline",

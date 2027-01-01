@@ -89,6 +89,7 @@ async def _analyse(settings: Settings, audit_id: str, summary: Summary) -> Verdi
     # No failover to a second model with a different price or disclosure boundary.
     client = get_llm_client(
         settings=settings.model_copy(update={"llm_fallback_models": ""}),
+        require_usage=settings.llm_mode.strip().lower() != "mock",
         budget_service=BudgetService(
             redis=_get_redis(), settings=settings, local_price=price,
             event_ttl_seconds=86400, require_redis_reservation=True,

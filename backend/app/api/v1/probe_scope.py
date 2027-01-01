@@ -58,6 +58,7 @@ async def enforce_probe_scope(request: Request) -> None:
         "/actions/effect-review",
         "/access",
         "/stats",
+        "/tools",
     ):
         return
     if method == "GET" and path in (

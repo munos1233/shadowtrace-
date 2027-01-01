@@ -111,7 +111,6 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
         status = "completed"
         error_detail: str | None = None
         output: TOut | None = None
-        self._current_input: TIn | None = input
         event_id = getattr(input, "event_id", None)
         agent_label = self.agent_name or type(self).__name__
         try:
@@ -121,7 +120,7 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
                 event_id=str(event_id) if event_id is not None else None,
             ):
                 output = await self._run(input)
-                output = await self._apply_guardrails(output)
+                output = await self._apply_guardrails(output, input)
                 output = await self._publish_approved_output(input, output)
                 for hook in self.post_hooks:
                     await hook(self, input)
@@ -139,7 +138,6 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
             await self._publish_agent_failed(input, error_detail)
             raise
         finally:
-            self._current_input = None
             completed_at = datetime.now(UTC)
             await self._record_trace(
                 input=input,
@@ -272,7 +270,7 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
                 exc_info=True,
             )
 
-    async def _apply_guardrails(self, output: TOut) -> TOut:
+    async def _apply_guardrails(self, output: TOut, current: TIn | None = None) -> TOut:
         """Validate agent output via OutputGuard (ISSUE-030).
 
         Block violations raise ``GuardrailViolationError`` after the guard
@@ -281,7 +279,6 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
         """
         if self.output_guard is None:
             return output
-        current = getattr(self, "_current_input", None)
         context = await self._build_guard_context(current)
         result = await self.output_guard.validate(self.agent_name, output, context)
         sanitized = result.sanitized_output

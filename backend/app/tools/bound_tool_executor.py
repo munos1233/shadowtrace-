@@ -146,6 +146,7 @@ class BoundToolExecutor:
             provider_name=result.provider_name,
             status=result.status,
             data=projection.data,
+            confidence=result.confidence if projection.trust_level == "verified" else None,
             error_detail=result.error_detail,
             execution_time_ms=result.execution_time_ms,
         )

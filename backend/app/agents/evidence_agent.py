@@ -12,6 +12,8 @@ import hashlib
 import logging
 import os
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 
@@ -161,6 +163,76 @@ def _has_source_enriched_entities(triage: TriageResult) -> bool:
             if entity.source_refs:
                 return True
     return False
+
+
+def _network_filters(entities: EntitySet) -> tuple[dict[str, str], bool]:
+    """固定读取可同时约束一对端点。来源的明确方向优先，保留未覆盖的同向候选。"""
+    sources: dict[str, None] = {}
+    destinations: dict[str, None] = {}
+    explicit_sources: set[tuple[str, ...]] = set()
+    for ip in entities.ips:
+        if not ip.address or not ip.source_refs:
+            continue
+        field_name = ip.attributes.get("normalized_field")
+        if field_name in ("src_ip", "source_ip"):
+            sources[ip.address] = None
+            explicit_sources.update(ref.identity for ref in ip.source_refs)
+        elif field_name == "dst_ip":
+            destinations[ip.address] = None
+
+    directed = sources.keys() | destinations.keys()
+    unknown: set[str] = set()
+    for ip in entities.ips:
+        if not ip.address or ip.address in directed:
+            continue
+        if ip.scope == "internal":
+            sources[ip.address] = None
+        elif ip.scope == "external":
+            destinations[ip.address] = None
+        else:
+            unknown.add(ip.address)
+    for host in entities.hosts:
+        if not host.ip or host.ip in sources or host.ip in destinations:
+            continue
+        if any(ref.identity in explicit_sources for ref in host.source_refs):
+            destinations[host.ip] = None
+        else:
+            sources[host.ip] = None
+
+    filters = {}
+    if sources:
+        filters["src_ip"] = next(iter(sources))
+    if destinations:
+        filters["dst_ip"] = next(iter(destinations))
+    incomplete = (
+        len(sources) > 1
+        or len(destinations) > 1
+        or bool(sources.keys() & destinations.keys())
+        or bool(unknown.difference(filters.values()))
+    )
+    return filters, incomplete
+
+
+def _uncovered_entities(triage: TriageResult, tools: list[str]) -> list[str]:
+    """固定计划每域只发一次有预算的读取。首个实体的结果不能替其他目标背书。"""
+    entities = triage.entities
+    iocs = [item.strip() for item in triage.ioc_list if item.strip()]
+    counts = {
+        "query_account_login": len({e.username for e in entities.accounts if e.username}),
+        "query_edr_process": len(
+            {(h.hostname, h.ip) for h in entities.hosts if h.hostname or h.ip}
+        ),
+        "query_dns": len({v.casefold() for v in _dns_domain_keys(entities, iocs)}),
+        "query_threat_intel": len(
+            {v.casefold() for v in _threat_intel_indicator_keys(entities, iocs)}
+        ),
+    }
+    counts["query_asset_info"] = counts["query_edr_process"]
+    counts["query_file_access"] = counts["query_account_login"]
+    missing = {name for name, count in counts.items() if count > 1}
+    if "query_network_flow" in tools and _network_filters(entities)[1]:
+        missing.add("query_network_flow")
+    return [name for name in tools if name in missing]
 
 
 def _should_skip_all_queries(triage: TriageResult) -> bool:
@@ -558,6 +630,15 @@ class SqlAlchemyEvidenceRepository:
             return result
 
 
+@dataclass(slots=True)
+class _CollectionRun:
+    timings: list[dict[str, Any]] = field(default_factory=list)
+    plan: EvidenceQueryPlan | None = None
+    persist_error: str | None = None
+    elapsed: float | None = None
+    cutoff: str = ""
+
+
 class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
     """EvidenceAgent with sequential/concurrent modes and conflict detection."""
 
@@ -617,25 +698,68 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         self.query_timeout_s = (
             SINGLE_SOURCE_TIMEOUT_S if query_timeout_s is None else query_timeout_s
         )
-        # Populated each run for agent_trace / acceptance checks.
-        self.last_query_timings: list[dict[str, Any]] = []
-        self.last_query_plan: EvidenceQueryPlan | None = None
-        self.last_persist_error: str | None = None
-        self.last_collection_elapsed_s: float | None = None
-        self.last_snapshot_cutoff: str = ""
+        # 同一实例服务多个并发事件，计划、缺口和归档状态只在本次调用内共享。
+        self._runs: ContextVar[_CollectionRun] = ContextVar("evidence_collection_run")
+
+    @property
+    def _collection(self) -> _CollectionRun:
+        try:
+            return self._runs.get()
+        except LookupError:
+            current = _CollectionRun()
+            self._runs.set(current)
+            return current
+
+    @property
+    def last_query_timings(self) -> list[dict[str, Any]]:
+        return self._collection.timings
+
+    @last_query_timings.setter
+    def last_query_timings(self, value: list[dict[str, Any]]) -> None:
+        self._collection.timings = value
+
+    @property
+    def last_query_plan(self) -> EvidenceQueryPlan | None:
+        return self._collection.plan
+
+    @last_query_plan.setter
+    def last_query_plan(self, value: EvidenceQueryPlan | None) -> None:
+        self._collection.plan = value
+
+    @property
+    def last_persist_error(self) -> str | None:
+        return self._collection.persist_error
+
+    @last_persist_error.setter
+    def last_persist_error(self, value: str | None) -> None:
+        self._collection.persist_error = value
+
+    @property
+    def last_snapshot_cutoff(self) -> str:
+        return self._collection.cutoff
+
+    @last_snapshot_cutoff.setter
+    def last_snapshot_cutoff(self, value: str) -> None:
+        self._collection.cutoff = value
+
+    @property
+    def last_collection_elapsed_s(self) -> float | None:
+        return self._collection.elapsed
+
+    @last_collection_elapsed_s.setter
+    def last_collection_elapsed_s(self, value: float | None) -> None:
+        self._collection.elapsed = value
 
     async def _run(self, input: EvidenceAgentInput) -> EvidenceOutput:
+        run = _CollectionRun()
+        self._runs.set(run)
         if self.tool_executor is None:
             raise RuntimeError("EvidenceAgent requires tool_executor")
 
-        self.last_query_timings = []
-        self.last_query_plan = None
-        self.last_persist_error = None
-        self.last_collection_elapsed_s = None
-        self.last_snapshot_cutoff = ""
         time_range = await self._resolve_time_range(input)
 
         scope = await self._resolve_scope(input.event_id)
+        is_probe_scope = scope is not None and scope.source_product in PROBE_PRODUCTS
         if scope is None and self.event_service is None:
             logger.warning(
                 "EvidenceAgent event_service is not configured; "
@@ -653,6 +777,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
             planned_tools=list(input.required_tools),
             execution_plan=execution_plan,
             allowlisted=allowlisted,
+            published_required=frozenset(scope.required_queries) if scope else frozenset(),
         )
         self.last_query_plan = query_plan
         query_tools = tuple(query_plan.tools)
@@ -662,12 +787,15 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         if not alert_text:
             alert_text = await self._resolve_alert_text(input.event_id)
         if not query_tools:
-            (
-                collected,
-                success_sources,
-                failed_sources,
-                gaps,
-            ) = await self._collect_probe_window_evidence(input)
+            if scope is None or is_probe_scope:
+                (
+                    collected,
+                    success_sources,
+                    failed_sources,
+                    gaps,
+                ) = await self._collect_probe_window_evidence(input)
+            else:
+                collected, success_sources, failed_sources, gaps = [], [], [], []
         elif _should_skip_all_queries(input.triage_result):
             (
                 collected,
@@ -704,6 +832,25 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
             failed_sources = list(dict.fromkeys([*failed_sources, *probe_failures]))
             gaps.extend(probe_gaps)
 
+        if not (is_probe_scope and not query_tools):
+            for tool in query_plan.unavailable_tools:
+                source = TOOL_SOURCE_MAP[tool]
+                mandatory = tool in query_plan.mandatory_tools
+                if mandatory and source.value not in failed_sources:
+                    failed_sources.append(source.value)
+                gaps.append(
+                    self._gap(
+                        event_id=input.event_id,
+                        source=source,
+                        reason="query_unavailable" if scope else "missing_scope",
+                        impact="source_unavailable",
+                        tool_name=tool,
+                        mandatory=mandatory,
+                        attempted=False,
+                        description=f"{tool} 未提供或当前不可用，未发起查询",
+                    )
+                )
+
         evidence_list = self._dedup_and_sort(collected)
         await self._persist_evidence(evidence_list)
 
@@ -718,9 +865,38 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
             )
         await self._sync_conflict_updates(evidence_list, conflicts)
 
+        if query_tools:
+            for tool in _uncovered_entities(input.triage_result, query_plan.tools):
+                source = TOOL_SOURCE_MAP[tool]
+                gaps.append(
+                    self._gap(
+                        event_id=input.event_id,
+                        source=source,
+                        reason="entity_coverage_incomplete",
+                        tool_name=tool,
+                    )
+                )
+                if tool in query_plan.mandatory_tools and source.value not in failed_sources:
+                    failed_sources.append(source.value)
+
         collection_status = self._collection_status(len(success_sources))
+        is_probe_scope = scope is not None and scope.source_product in PROBE_PRODUCTS
         if not query_tools and success_sources and not gaps:
             collection_status = CollectionStatus.COMPLETED
+        elif (
+            (query_tools or query_plan.missing_mandatory_tools)
+            and scope is not None
+            and not is_probe_scope
+            and (
+                run.persist_error is not None
+                or any(
+                    TOOL_SOURCE_MAP[tool].value not in success_sources
+                    or TOOL_SOURCE_MAP[tool].value in failed_sources
+                    for tool in query_plan.mandatory_tools
+                )
+            )
+        ):
+            collection_status = CollectionStatus.FAILED
         overall_confidence = self._overall_confidence(evidence_list, collection_status)
 
         output = EvidenceOutput(
@@ -1719,6 +1895,16 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 return None
             return {"account": account, "time_range": time_range}
         if tool_name == "query_network_flow":
+            has_directed = any(
+                ip.address
+                and ip.source_refs
+                and ip.attributes.get("normalized_field") in ("src_ip", "source_ip", "dst_ip")
+                for ip in entities.ips
+            )
+            if has_directed:
+                filters, _ = _network_filters(entities)
+                if filters:
+                    return {"time_range": time_range, **filters}
             if not internal_ip and not external_ip:
                 return None
             params: dict[str, Any] = {"time_range": time_range}

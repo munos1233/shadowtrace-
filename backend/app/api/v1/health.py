@@ -220,8 +220,28 @@ async def weak_references(
     return page
 
 
-@router.get("/ops/health", dependencies=[require_roles(ROLE_ADMIN)])
+def _tenant_baseline(probe: dict[str, object], tenant: str) -> dict[str, object]:
+    """保留部署级就绪判断，不向租户管理员返回其他组织名或本地文件路径。"""
+    result: dict[str, object] = {"status": probe.get("status"), "resolved_path": ""}
+    for field in ("tenant_ids", "required_tenant_ids"):
+        ids = probe.get(field)
+        result[field] = [tenant] if isinstance(ids, list) and tenant in ids else []
+    reasons = probe.get("reasons")
+    visible: list[str] = []
+    for item in reasons if isinstance(reasons, list) else []:
+        code, _, details = str(item).partition(":")
+        if code in {"missing_required_tenants", "empty_change_windows"}:
+            if tenant in details.split(","):
+                visible.append(f"{code}:{tenant}")
+        else:
+            visible.append(code)
+    result["reasons"] = visible
+    return result
+
+
+@router.get("/ops/health")
 async def health(
+    principal: Annotated[Principal, require_roles(ROLE_ADMIN)],
     settings: Annotated[Settings, Depends(get_settings)],
     response: Response,
 ) -> dict[str, Any]:
@@ -230,6 +250,9 @@ async def health(
     Returns 200 when every hard dependency is reachable, otherwise 503 so that
     HTTP-only probes (compose `curl -f`, load balancers) detect degradation.
     """
+    from app.services.business_scope import scope_for
+
+    biz_scope = scope_for(principal, settings)
     postgres = await check_postgres(settings.database_url)
     redis_status = await check_redis(settings.redis_url)
     embedding_provider = await check_embedding_provider()
@@ -237,6 +260,8 @@ async def health(
     loaded_resources = await _check_loaded_resources(settings)
     playbook_resources = await _check_playbook_resources(settings)
     change_window_baseline = await _check_change_window_baseline(settings)
+    if biz_scope is not None:
+        change_window_baseline = _tenant_baseline(change_window_baseline, biz_scope[0])
 
     from app.adapters.factory import (
         disposition_adapter_component,
@@ -316,14 +341,39 @@ async def health(
     if scope:
         probe_listener["correlation"] = await _correlation(scope,probe_server.session_manager)
     probe_listener_failed = probe_listener["status"] in {"error", "not_started"}
+    from app.models.enums import ToolCategory
+    from app.services.evidence_query_plan_service import (
+        allowlisted_query_tools_from_manifest,
+        covered_event_types,
+    )
+    from app.tools.executor import get_tool_executor
+
+    available_queries: frozenset[str] = frozenset()
+    response_ops: list[str] = []
+    try:
+        registry = get_tool_executor().registry
+        available_queries = allowlisted_query_tools_from_manifest(
+            {meta.tool_name for meta in registry.list_available_tools(ToolCategory.QUERY)}
+        )
+        response_ops = sorted(
+            meta.tool_name for meta in registry.list_available_tools(ToolCategory.RESPONSE)
+        )
+    except Exception:
+        logger.debug("tool registry probe failed", exc_info=True)
     tool_provider = _component_summary(
         status="ok" if settings.tool_mode == "mock" else "degraded",
         mode=settings.tool_mode,
         capability={
-            "query": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
-            "response": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
+            "query": "SUPPORTED" if available_queries else "UNSUPPORTED",
+            "response": (
+                "SUPPORTED"
+                if response_ops or settings.tool_mode == "mock"
+                else "UNKNOWN"
+            ),
             "verification": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
             "rollback": "SUPPORTED" if settings.tool_mode == "mock" else "UNKNOWN",
+            "available_queries": sorted(available_queries),
+            "covered_event_types": covered_event_types(set(available_queries)),
         },
     )
 
@@ -356,8 +406,9 @@ async def health(
             from app.api.v1.deps import get_investigation_intent_service
 
             intent_service = await get_investigation_intent_service()
-            pending_dispatch_stats = await intent_service.pending_dispatch_stats()
+            pending_dispatch_stats = await intent_service.pending_dispatch_stats(scope=biz_scope)
         except Exception:  # noqa: BLE001 — health must never raise
+            pending_dispatch_stats["pending_count"] = None
             logger.debug("investigation intent pending stats probe failed", exc_info=True)
 
     hard_deps_ok = postgres == "ok" and redis_status == "ok"
@@ -430,7 +481,7 @@ async def health(
         "redis": redis_status,
         "checkpoint": checkpoint_health,
         "budget_redis": budget_redis_health,
-        "state_projection": state_projection_health,
+        "state_projection": {**state_projection_health, "counter_scope": "process"},
         "socketio": socketio_health,
         "embedding_provider": embedding_provider,
         "loaded_resources": loaded_resources,
