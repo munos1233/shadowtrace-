@@ -592,6 +592,12 @@ class Settings(BaseSettings):
 
     celery_broker_url: str = Field(default="", alias="CELERY_BROKER_URL")
     approval_timeout_minutes: int = Field(default=30, alias="APPROVAL_TIMEOUT_MINUTES")
+    entity_effect_timeout_seconds: int = Field(
+        default=900,
+        ge=1,
+        le=604800,
+        alias="ENTITY_EFFECT_TIMEOUT_SECONDS",
+    )
 
     ingestion_scheduler_enabled: bool = Field(default=False, alias="INGESTION_SCHEDULER_ENABLED")
     ingestion_poll_interval_s: int = Field(default=60, alias="INGESTION_POLL_INTERVAL_S", ge=1)

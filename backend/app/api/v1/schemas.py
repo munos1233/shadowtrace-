@@ -194,6 +194,8 @@ class ActionDraftPreview(BaseModel):
     expected_outcome: str
     reversibility: str
     recovery_plan: str
+    target_evidence: Literal["entity_match", "manual_unlinked"] = "entity_match"
+    investigation_version: int = 1
 
 
 class ActionDraftResponse(BaseModel):
@@ -597,6 +599,8 @@ class DecisionTraceResponse(BaseModel):
 
 class ListedAction(Action):
     approval_id: str | None = None
+    entity_accepted_at: datetime | None = None
+    effect_review_since: datetime | None = None
 
 
 class ActionListResponse(PageMeta):

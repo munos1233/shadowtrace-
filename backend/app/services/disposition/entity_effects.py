@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
@@ -28,6 +29,7 @@ from app.models.enums import (
     ConfirmationEvidence,
     DispositionIntentKind,
     ExecutionJobStatus,
+    ExecutionOwner,
     OutboxDeliveryStatus,
     TargetExecutionStatus,
     WritebackStatus,
@@ -35,8 +37,14 @@ from app.models.enums import (
 from app.models.execution import ActionExecutionJob, TargetExecutionResult
 from app.models.workflow import validate_job_status_transition
 from app.services.context_service import EventContextStore
-from app.services.disposition.outbox_store import _TERMINAL_JOB_STATUSES, ResumeInvestigationHook
+from app.services.disposition.outbox_store import (
+    _TERMINAL_JOB_STATUSES,
+    ResumeInvestigationHook,
+    _latest_receipt_sequence,
+    _payload_sha256,
+)
 from app.services.disposition_command_factory import DispositionCommandFactory
+from app.services.effect_review import EFFECT_TIMEOUT, mark_overdue, waiting_for_effect
 from app.services.execution_job_persistence import (
     job_from_row,
     load_target_results_for_job,
@@ -44,6 +52,86 @@ from app.services.execution_job_persistence import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def verified_entity_effect(
+    action: Any, job: ActionExecutionJob | None, outboxes: list[Any]
+) -> bool | None:
+    """只认独立读回后持久化的非模拟执行证据（不依赖 SDK v1 配置）。"""
+    if (
+        action.execution_owner is not ExecutionOwner.XDR_MANAGED
+        or action.action_category.value != "response"
+    ):
+        return None
+    source = action.disposition_source_ref
+    if (
+        source is None
+        or not action.execution_job_id
+        or action.status is not ActionStatus.SUCCESS
+        or action.superseded_by_revision is not None
+        or job is None
+        or job.job_id != action.execution_job_id
+        or job.action_id != action.action_id
+        or job.event_id != action.event_id
+        or job.status is not ExecutionJobStatus.SUCCESS
+        or job.provider_name != action.provider_name
+        or job.raw_result.get("simulated") is not False
+        or len(job.target_results) != 1
+    ):
+        return False
+    active = [
+        row
+        for row in outboxes
+        if row.intent_kind == DispositionIntentKind.ENTITY_ACTION_SUBMIT.value
+        and not row.superseded_by_disposition_id
+    ]
+    if len(active) != 1:
+        return False
+    row = active[0]
+    target = job.target_results[0]
+    try:
+        effect = EntityEffectCompletion.model_validate(
+            job.raw_result.get("effect_completion"), strict=True
+        )
+        command = DispositionCommand.model_validate(row.command_payload)
+        kind, subject, applied = parse_entity_effect_target(
+            effect.entity_action_code, effect.canonical_target
+        )
+    except (ValueError, TypeError):
+        return False
+    return bool(
+        effect.verified
+        and row.delivery_status == OutboxDeliveryStatus.DELIVERED.value
+        and row.latest_writeback_status == WritebackStatus.ACCEPTED.value
+        and row.command_payload_sha256 == _payload_sha256(row.command_payload)
+        and command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
+        and command.execution_owner is ExecutionOwner.XDR_MANAGED
+        and command.source_locator == source
+        and row.event_id == action.event_id
+        and row.action_id == action.action_id == command.action_id == effect.action_id
+        and row.disposition_id == command.disposition_id == effect.disposition_id
+        and row.writeback_id == job.raw_result.get("writeback_id") == effect.writeback_id
+        and effect.provider_writeback_id == job.raw_result.get("provider_writeback_id")
+        and action.tool_name
+        == effect.entity_action_code
+        == getattr(command.operation_params, "entity_action_code", None)
+        and effect.target_type == action.target_type == kind
+        and effect.target == action.target == subject
+        and effect.applied_status == applied
+        and target.status is TargetExecutionStatus.SUCCESS
+        and target.canonical_target
+        == effect.canonical_target
+        == getattr(command.operation_params, "canonical_target", None)
+        and target.artifact_id == effect.provider_record_id
+        and type(target.raw_result.get("observed_version")) is int
+        and target.raw_result.get("observed_version") == effect.observed_version
+        and target.raw_result.get("disposition_id") == row.disposition_id
+        and target.raw_result.get("writeback_id") == row.writeback_id
+    )
+
+
+verified_sdk_effect = verified_entity_effect
+
 
 class EntityEffectReconcilerMixin:
     """Post-execution entity effect readback and completion verification mixin."""
@@ -90,13 +178,20 @@ class EntityEffectReconcilerMixin:
 
     async def reconcile_pending_entity_effects(self, *, limit: int = 10) -> int:
         """Poll independently-applied provider effects for delivered entity commands."""
-        async with self._session_factory() as session:
+        now = datetime.now(UTC)
+        timeout = timedelta(seconds=get_settings().entity_effect_timeout_seconds)
+        async with self._session_factory() as session, session.begin():
             pending_projection = orm.ActionExecutionJob.raw_result[
                 "effect_projection_pending"
             ].as_boolean()
-            outbox_ids = list(
-                await session.scalars(
-                    select(orm.DispositionOutbox.outbox_id)
+            rows = list(
+                await session.execute(
+                    select(
+                        orm.DispositionOutbox,
+                        orm.ActionExecutionJob.job_id,
+                        orm.ActionExecutionJob.status,
+                    )
+                    .select_from(orm.DispositionOutbox)
                     .join(
                         orm.Action,
                         orm.Action.action_id == orm.DispositionOutbox.action_id,
@@ -112,6 +207,7 @@ class EntityEffectReconcilerMixin:
                         == OutboxDeliveryStatus.DELIVERED.value,
                         orm.DispositionOutbox.latest_writeback_status
                         == WritebackStatus.ACCEPTED.value,
+                        orm.DispositionOutbox.superseded_by_disposition_id.is_(None),
                         or_(
                             orm.ActionExecutionJob.status.in_(
                                 [
@@ -120,12 +216,33 @@ class EntityEffectReconcilerMixin:
                                 ]
                             ),
                             pending_projection.is_(True),
+                            waiting_for_effect(),
                         ),
                     )
-                    .order_by(orm.DispositionOutbox.created_at)
+                    .order_by(orm.DispositionOutbox.updated_at, orm.DispositionOutbox.outbox_id)
                     .limit(limit)
+                    .with_for_update(of=orm.DispositionOutbox, skip_locked=True)
                 )
             )
+            # 一批长期离线的目标不能阻塞其余已受理动作的读回。
+            outbox_ids = [row.outbox_id for row, _, _ in rows]
+            overdue = [
+                (row.outbox_id, row.action_id, job_id)
+                for row, job_id, status in rows
+                if status in {ExecutionJobStatus.RUNNING.value, ExecutionJobStatus.QUEUED.value}
+                and (row.delivered_at or row.created_at) + timeout <= now
+            ]
+            for row, _, _ in rows:
+                row.updated_at = now
+        # 先释放批量轮询锁，再按作业、动作、发件箱的顺序锁定并复核。
+        for outbox_id, action_id, job_id in overdue:
+            try:
+                async with self._session_factory() as session, session.begin():
+                    await mark_overdue(
+                        session, outbox_id, action_id, job_id, now=now, timeout=timeout
+                    )
+            except Exception:
+                logger.exception("failed to mark overdue effect outbox=%s", outbox_id)
         reconciled = 0
         for outbox_id in outbox_ids:
             try:
@@ -179,13 +296,14 @@ class EntityEffectReconcilerMixin:
             action_id = action.action_id
             job_id = action.execution_job_id
         try:
-            completion = await self._maybe_complete_entity_effect(
-                action,
-                command,
-                receipt,
-                adapter,
-            )
-        except DependencyUnavailableError as exc:
+            async with asyncio.timeout(min(30, get_settings().entity_effect_timeout_seconds)):
+                completion = await self._maybe_complete_entity_effect(
+                    action,
+                    command,
+                    receipt,
+                    adapter,
+                )
+        except (DependencyUnavailableError, TimeoutError, OSError, ValueError) as exc:
             logger.warning(
                 "entity effect readback unavailable; will retry outbox=%s error=%s",
                 outbox_id,
@@ -212,8 +330,9 @@ class EntityEffectReconcilerMixin:
         projection: ActionExecutionJob | None = None
         async with self._session_factory() as session:
             async with session.begin():
+                locked_job = None
                 if job_id:
-                    await session.get(
+                    locked_job = await session.get(
                         orm.ActionExecutionJob,
                         job_id,
                         with_for_update=True,
@@ -228,7 +347,26 @@ class EntityEffectReconcilerMixin:
                     outbox_id,
                     with_for_update=True,
                 )
-                if locked_action is None or locked_outbox is None:
+                if (
+                    locked_action is None
+                    or locked_outbox is None
+                    or locked_job is None
+                    or locked_job.action_id != action_id
+                    or locked_job.event_id != locked_action.event_id
+                    or locked_action.execution_job_id != job_id
+                    or locked_outbox.writeback_id != receipt.writeback_id
+                    or locked_outbox.delivery_status != OutboxDeliveryStatus.DELIVERED.value
+                    or locked_outbox.latest_writeback_status != WritebackStatus.ACCEPTED.value
+                    or locked_outbox.command_payload != outbox.command_payload
+                    or await _latest_receipt_sequence(session, receipt.writeback_id)
+                    != receipt.sequence
+                ):
+                    return False
+                replay = locked_job.status in _TERMINAL_JOB_STATUSES
+                if locked_job.status == ExecutionJobStatus.UNKNOWN.value and (
+                    locked_job.provider_code != EFFECT_TIMEOUT
+                    or locked_action.status != ActionStatus.UNKNOWN.value
+                ):
                     return False
                 if completion.verified:
                     projection = await self._finalize_entity_effect_completion(
@@ -261,7 +399,11 @@ class EntityEffectReconcilerMixin:
                         projection.job_id,
                         with_for_update=True,
                     )
-                    if row is not None:
+                    if (
+                        row is not None
+                        and row.status == projection.status.value
+                        and row.attempt == projection.attempt
+                    ):
                         raw_result = dict(row.raw_result or {})
                         raw_result["effect_projection_pending"] = False
                         row.raw_result = sanitize_raw_result(raw_result)
@@ -272,7 +414,7 @@ class EntityEffectReconcilerMixin:
                 projection.job_id,
             )
             return False
-        return completion.verified
+        return completion.verified and not replay
 
     async def _publish_entity_effect_projection(
         self,
@@ -430,6 +572,18 @@ class EntityEffectReconcilerMixin:
             targets=[target_result],
         )
         row.status = ExecutionJobStatus.UNKNOWN.value
+        if ActionStatus(action.status) is ActionStatus.EXECUTING:
+            from app.models.enums import ActionCategory
+            from app.models.workflow import validate_action_status_transition
+
+            validate_action_status_transition(
+                ActionCategory(action.action_category),
+                ActionStatus.EXECUTING,
+                ActionStatus.UNKNOWN,
+            )
+            action.status = ActionStatus.UNKNOWN.value
+            action.effect_verification_status = "unverifiable"
+            action.updated_at = now
         row.claimed_by = None
         row.lease_expires_at = None
         row.updated_at = now
@@ -495,6 +649,12 @@ class EntityEffectReconcilerMixin:
                 )
                 return job_from_row(row, target_results=targets)
             return None
+        prior = ActionStatus(action.status)
+        if prior is ActionStatus.UNKNOWN:
+            if current is not ExecutionJobStatus.UNKNOWN or row.provider_code != EFFECT_TIMEOUT:
+                return None
+        elif prior is not ActionStatus.EXECUTING:
+            return None
         now = datetime.now(UTC)
         target_result = TargetExecutionResult(
             canonical_target=completion.canonical_target,
@@ -535,26 +695,38 @@ class EntityEffectReconcilerMixin:
         row.updated_at = now
         row.provider_code = completion.provider_code
         row.provider_message = completion.provider_message
-        row.raw_result = sanitize_raw_result(
-            {
-                **dict(row.raw_result or {}),
-                "effect_completion": completion.model_dump(mode="json"),
-                "writeback_id": receipt.writeback_id,
-                "effect_projection_pending": True,
-                "simulated": receipt.simulated,
-            }
+        evidence = {
+            "effect_completion": completion.model_dump(mode="json"),
+            "writeback_id": receipt.writeback_id,
+            "provider_writeback_id": completion.provider_writeback_id,
+            "effect_projection_pending": True,
+            "simulated": receipt.simulated,
+        }
+        combined = sanitize_raw_result({**dict(row.raw_result or {}), **evidence})
+        # 超长原始响应已单独留在回执中，优先保留读回证据和关联键。
+        row.raw_result = (
+            combined if "effect_completion" in combined else sanitize_raw_result(evidence)
         )
-        if ActionStatus(action.status) is ActionStatus.EXECUTING:
-            from app.models.enums import ActionCategory
-            from app.models.workflow import validate_action_status_transition
+        from app.models.enums import ActionCategory
+        from app.models.workflow import validate_action_status_transition
 
-            validate_action_status_transition(
-                ActionCategory(action.action_category),
-                ActionStatus.EXECUTING,
-                ActionStatus.SUCCESS,
+        validate_action_status_transition(
+            ActionCategory(action.action_category), prior, ActionStatus.SUCCESS
+        )
+        action.status = ActionStatus.SUCCESS.value
+        action.executed_at = now
+        action.updated_at = now
+        action.effect_verification_status = "verified"
+        if prior is ActionStatus.UNKNOWN:
+            session.add(
+                orm.EventAuditLog(
+                    event_id=action.event_id,
+                    from_status=prior.value,
+                    to_status=action.status,
+                    operator="DispositionSyncService",
+                    reason=f"late_effect_verified:{action.action_id}:{job_id}",
+                )
             )
-            action.status = ActionStatus.SUCCESS.value
-            action.executed_at = now
         job_projection = ActionExecutionJob(
             job_id=job_id,
             event_id=outbox.event_id,

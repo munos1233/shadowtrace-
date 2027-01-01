@@ -24,8 +24,8 @@ from app.models.source import SourceReference
 
 _SOURCE_KIND_ORDER: dict[str, int] = {
     SourceObjectKind.INCIDENT.value: 0,
-    SourceObjectKind.ASSET.value: 1,
-    SourceObjectKind.ALERT.value: 2,
+    SourceObjectKind.ALERT.value: 1,
+    SourceObjectKind.ASSET.value: 2,
     SourceObjectKind.LOG.value: 3,
 }
 

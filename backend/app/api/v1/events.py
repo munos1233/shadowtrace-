@@ -2495,21 +2495,38 @@ async def get_actions(
     )
 
     from app.services.action_mapper import action_from_orm
+    from app.services.effect_review import listed_acceptance
 
     actions: list[ActionModel] = [action_from_orm(row) for row in rows]
     waiting = [item.action_id for item in actions if item.status == ActionStatus.WAITING_APPROVAL]
     decisions = {}
-    if waiting:
+    claimed = [item.action_id for item in actions if item.execution_job_id]
+    acceptance: dict[tuple[str, str, str], tuple[Any, Any]] = {}
+    if waiting or claimed:
         from sqlalchemy import select
 
         approval = orm.ApprovalRecordORM
         async with _get_session_factory()() as session:
-            current = await session.scalars(select(approval).where(
-                approval.event_id == event_id, approval.action_id.in_(waiting)
-            ).distinct(approval.action_id).order_by(approval.action_id, approval.approval_cycle.desc()))
-            decisions = {(r.action_id, r.plan_revision): r.approval_id for r in current if not r.decided_at}
-    items = [s.ListedAction(**item.model_dump(), approval_id=decisions.get((item.action_id, item.plan_revision)))
-             for item in actions]
+            if waiting:
+                current = await session.scalars(select(approval).where(
+                    approval.event_id == event_id, approval.action_id.in_(waiting)
+                ).distinct(approval.action_id).order_by(approval.action_id, approval.approval_cycle.desc()))
+                decisions = {(r.action_id, r.plan_revision): r.approval_id for r in current if not r.decided_at}
+            if claimed:
+                acceptance = await listed_acceptance(session, event_id, claimed)
+    items = [
+        s.ListedAction(
+            **item.model_dump(),
+            approval_id=decisions.get((item.action_id, item.plan_revision)),
+            entity_accepted_at=acceptance.get(
+                (item.action_id, item.execution_job_id or "", item.status.value), (None, None)
+            )[0],
+            effect_review_since=acceptance.get(
+                (item.action_id, item.execution_job_id or "", item.status.value), (None, None)
+            )[1],
+        )
+        for item in actions
+    ]
 
     return s.ActionListResponse(total=total, page=page, page_size=page_size, items=items)
 

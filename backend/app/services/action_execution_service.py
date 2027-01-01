@@ -356,6 +356,27 @@ class ActionExecutionService:
                     )
                 current = ActionStatus(row.status)
                 event_id = row.event_id
+                if current is ActionStatus.UNKNOWN and row.execution_job_id:
+                    from app.services.effect_review import waiting_for_effect
+
+                    pending_effect = await session.scalar(
+                        select(orm.Action.action_id)
+                        .join(
+                            orm.ActionExecutionJob,
+                            orm.ActionExecutionJob.job_id == orm.Action.execution_job_id,
+                        )
+                        .join(
+                            orm.DispositionOutbox,
+                            orm.DispositionOutbox.action_id == orm.Action.action_id,
+                        )
+                        .where(orm.Action.action_id == action_id, waiting_for_effect())
+                        .limit(1)
+                    )
+                    if pending_effect is not None:
+                        raise ValidationError(
+                            "该命令已受理且效果读回超期，须等待独立查单，不能手工替代执行证据",
+                            details={"action_id": action_id},
+                        )
                 if current is not ActionStatus.UNKNOWN:
                     # ISSUE-277: idempotent replay of a completed adjudication may
                     # still need to re-schedule a durable resume intent.
@@ -749,8 +770,17 @@ class ActionExecutionService:
         return completed
 
     async def _claim_action(self, action_id: str) -> Action:
+        from app.services.approval_engine import (
+            approval_evidence_issue,
+            expire_approval,
+            lock_review_event,
+        )
+
+        expired_issue: str | None = None
+        claimed: Action | None = None
         async with self._session_factory() as session:
             async with session.begin():
+                await lock_review_event(session, action_id)
                 row = await session.get(orm.Action, action_id, with_for_update=True)
                 if row is None:
                     raise EventNotFoundError(
@@ -759,76 +789,120 @@ class ActionExecutionService:
                     )
                 action = _action_from_row(row)
                 from app.adapters.contracts import get_endpoint_disposition_port
-                from app.core.probe_access import PROBE_PRODUCTS, probe_action_digest, probe_dispatch_allowed
+                from app.core.probe_access import (
+                    PROBE_PRODUCTS,
+                    probe_action_digest,
+                    probe_dispatch_allowed,
+                )
 
                 approval = await get_endpoint_disposition_port().latest_approval(session, row)
                 approval_detail = approval.detail if approval and approval.decided_at else None
-                source = action.disposition_source_ref
-                if source and source.source_product in PROBE_PRODUCTS and (
-                    not approval_detail or not await probe_dispatch_allowed(
-                        session, row.event_id, action_id, row.plan_revision, source.connector_id,
-                        row.disposition_source_ref, action_digest=probe_action_digest(row),
-                        approval_id=approval.approval_id)
-                ):
-                    raise ValidationError("probe approval no longer valid", details={"action_id":action_id})
-                validate_approval_binding(action, approval_detail)
-                if action.status is not ActionStatus.APPROVED:
-                    raise InvalidStateTransitionError(
-                        "action is not claimable",
-                        current=action.status,
-                        target=ActionStatus.EXECUTING,
+                if approval is not None and (approval.detail or {}).get("expired_at"):
+                    raise ValidationError("approval expired", details={"action_id": action_id})
+                if approval is not None:
+                    issue = await approval_evidence_issue(session, action, approval)
+                    if issue:
+                        has_job = row.execution_job_id is not None or bool(
+                            await session.scalar(
+                                select(orm.ActionExecutionJob.job_id)
+                                .where(orm.ActionExecutionJob.action_id == action_id)
+                                .limit(1)
+                            )
+                        )
+                        has_box = bool(
+                            await session.scalar(
+                                select(orm.DispositionOutbox.outbox_id)
+                                .where(orm.DispositionOutbox.action_id == action_id)
+                                .limit(1)
+                            )
+                        )
+                        if not has_job and not has_box:
+                            now = datetime.now(UTC)
+                            expire_approval(approval, issue, now)
+                            row.status = ActionStatus.SUPERSEDED.value
+                            row.writeback_block_reason = issue
+                            row.updated_at = now
+                            await session.flush()
+                            expired_issue = issue
+                        else:
+                            raise ValidationError(
+                                "approval evidence no longer valid",
+                                details={"action_id": action_id, "reason": issue},
+                            )
+                if expired_issue is None:
+                    source = action.disposition_source_ref
+                    if source and source.source_product in PROBE_PRODUCTS and (
+                        not approval_detail or not await probe_dispatch_allowed(
+                            session, row.event_id, action_id, row.plan_revision, source.connector_id,
+                            row.disposition_source_ref, action_digest=probe_action_digest(row),
+                            approval_id=approval.approval_id)
+                    ):
+                        raise ValidationError("probe approval no longer valid", details={"action_id":action_id})
+                    validate_approval_binding(action, approval_detail)
+                    if action.status is not ActionStatus.APPROVED:
+                        raise InvalidStateTransitionError(
+                            "action is not claimable",
+                            current=action.status,
+                            target=ActionStatus.EXECUTING,
+                        )
+                    if action.execution_phase is ActionExecutionPhase.POST_VERIFY:
+                        raise ValidationError(
+                            "POST_VERIFY actions must remain APPROVED until ISSUE-059A",
+                            details={
+                                "action_id": action_id,
+                                "execution_phase": action.execution_phase.value,
+                            },
+                        )
+                    if action.tool_name == TERMINAL_DISPOSITION_TOOL:
+                        raise ValidationError(
+                            "POST_VERIFY deferred actions are not executed by execute_plan",
+                            details={"action_id": action_id},
+                        )
+                    if action.execution_phase is not ActionExecutionPhase.IMMEDIATE:
+                        raise ValidationError(
+                            "only IMMEDIATE actions are claimable in execute_plan",
+                            details={"action_id": action_id},
+                        )
+                    if action.superseded_by_revision is not None:
+                        raise ValidationError(
+                            "superseded action cannot be claimed",
+                            details={"action_id": action_id},
+                        )
+                    if action.action_category not in {
+                        ActionCategory.RESPONSE,
+                        ActionCategory.ROLLBACK,
+                    }:
+                        raise ValidationError(
+                            "only response/rollback actions are executable",
+                            details={"action_id": action_id},
+                        )
+                    if action.writeback_applicable and (
+                        action.writeback_readiness is not WritebackReadiness.READY
+                        or action.disposition_source_ref is None
+                    ):
+                        raise ValidationError(
+                            "action writeback readiness blocks execution",
+                            details={
+                                "action_id": action_id,
+                                "writeback_readiness": action.writeback_readiness.value,
+                            },
+                        )
+                    await self._validate_claim_preconditions(session, action)
+                    validate_action_status_transition(
+                        action.action_category,
+                        ActionStatus.APPROVED,
+                        ActionStatus.EXECUTING,
                     )
-                if action.execution_phase is ActionExecutionPhase.POST_VERIFY:
-                    raise ValidationError(
-                        "POST_VERIFY actions must remain APPROVED until ISSUE-059A",
-                        details={
-                            "action_id": action_id,
-                            "execution_phase": action.execution_phase.value,
-                        },
-                    )
-                if action.tool_name == TERMINAL_DISPOSITION_TOOL:
-                    raise ValidationError(
-                        "POST_VERIFY deferred actions are not executed by execute_plan",
-                        details={"action_id": action_id},
-                    )
-                if action.execution_phase is not ActionExecutionPhase.IMMEDIATE:
-                    raise ValidationError(
-                        "only IMMEDIATE actions are claimable in execute_plan",
-                        details={"action_id": action_id},
-                    )
-                if action.superseded_by_revision is not None:
-                    raise ValidationError(
-                        "superseded action cannot be claimed",
-                        details={"action_id": action_id},
-                    )
-                if action.action_category not in {
-                    ActionCategory.RESPONSE,
-                    ActionCategory.ROLLBACK,
-                }:
-                    raise ValidationError(
-                        "only response/rollback actions are executable",
-                        details={"action_id": action_id},
-                    )
-                if action.writeback_applicable and (
-                    action.writeback_readiness is not WritebackReadiness.READY
-                    or action.disposition_source_ref is None
-                ):
-                    raise ValidationError(
-                        "action writeback readiness blocks execution",
-                        details={
-                            "action_id": action_id,
-                            "writeback_readiness": action.writeback_readiness.value,
-                        },
-                    )
-                await self._validate_claim_preconditions(session, action)
-                validate_action_status_transition(
-                    action.action_category,
-                    ActionStatus.APPROVED,
-                    ActionStatus.EXECUTING,
-                )
-                row.status = ActionStatus.EXECUTING.value
-                row.updated_at = datetime.now(UTC)
-                return _action_from_row(row)
+                    row.status = ActionStatus.EXECUTING.value
+                    row.updated_at = datetime.now(UTC)
+                    claimed = _action_from_row(row)
+        if expired_issue is not None:
+            raise ValidationError(
+                "approval evidence no longer valid",
+                details={"action_id": action_id, "reason": expired_issue},
+            )
+        assert claimed is not None
+        return claimed
 
     async def _load_claimable_actions(self, event_id: str, revision: int) -> list[Action]:
         async with self._session_factory() as session:

@@ -82,6 +82,7 @@ from app.services.playbook_approval_binding import (
     manifest_supports_template_capabilities,
 )
 from app.services.playbook_release_resolver import build_action_template_snapshot
+from app.services.response_targets import response_entities
 from app.services.source_policy_resolver import SourcePolicyResolver
 from app.tools.inputs import TOOL_INPUT_MODELS
 from app.tools.specs import baseline_tool_index
@@ -301,7 +302,7 @@ class ResponsePolicyFilter:
         tool_index: Mapping[str, ToolMeta] | None = None,
     ) -> None:
         self.manifest = manifest
-        self.entities = entities
+        self.entities = response_entities(entities)
         self.disposition_policy = disposition_policy
         self.source_locator = source_locator
         self.policy_resolver = policy_resolver or SourcePolicyResolver()
@@ -505,6 +506,7 @@ def resolve_entity_targets(
     tool_index: Mapping[str, ToolMeta] | None = None,
 ) -> list[tuple[str, str]]:
     """Map a tool to zero or more (target_type, canonical_target) pairs."""
+    entities = response_entities(entities)
     meta = _tool_index_or_baseline(tool_index).get(tool_name)
     if meta is None:
         return []
@@ -936,7 +938,9 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
             disposition_policy = DispositionPolicy(disposition_policy)
 
         triage = await self._load_triage(input, ctx)
-        entities = triage.entities if triage is not None else EntitySet()
+        entities = EntitySet()
+        if triage is not None:
+            entities = ctx.get("response_entities") or response_entities(triage.entities)
         severity = input.risk_assessment.severity
         if triage is not None:
             severity = max(severity, triage.severity, key=_severity_rank)
@@ -1569,8 +1573,10 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
         if isinstance(event_summary, dict):
             ctx["disposition_policy"] = event_summary.get("disposition_policy")
             ctx["final_verdict"] = event_summary.get("final_verdict")
-            ref = event_summary.get("creation_source_ref") or event_summary.get(
-                "primary_source_ref"
+            ref = (
+                event_summary.get("disposition_source_ref")
+                or event_summary.get("primary_source_ref")
+                or event_summary.get("creation_source_ref")
             )
             if isinstance(ref, dict):
                 ctx["source_locator"] = SourceObjectLocator(
@@ -1598,13 +1604,17 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                             ctx["final_verdict"] = FinalVerdict(verdict)
                         else:
                             ctx["final_verdict"] = verdict
-                        ref = getattr(event, "creation_source_ref", None)
-                        if ref is not None and "source_locator" not in ctx:
+                        ref = getattr(event, "disposition_source_ref", None) or getattr(
+                            event, "creation_source_ref", None
+                        )
+                        ctx.pop("source_locator", None)
+                        ctx["response_entities"] = EntitySet()
+                        if ref is not None:
                             dumped = (
                                 ref.model_dump(mode="json") if hasattr(ref, "model_dump") else ref
                             )
                             if isinstance(dumped, dict):
-                                ctx["source_locator"] = SourceObjectLocator(
+                                locator = SourceObjectLocator(
                                     source_product=str(
                                         dumped.get("source_product") or "ohos_probe"
                                     ),
@@ -1621,6 +1631,14 @@ class ResponseAgent(BaseAgent[ResponseAgentInput, ResponsePlan]):
                                     source_object_type=dumped.get("source_object_type"),
                                     source_object_id=str(
                                         dumped.get("source_object_id") or "INC-UNKNOWN"
+                                    ),
+                                )
+                                ctx["source_locator"] = locator
+                                ctx["response_entities"] = response_entities(
+                                    event.entities,
+                                    locator=locator,
+                                    snapshots=getattr(
+                                        event, "source_reference_snapshots", None
                                     ),
                                 )
                 except Exception:

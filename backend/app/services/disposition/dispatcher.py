@@ -26,21 +26,28 @@ from app.models.disposition import (
     EntityEffectCompletion,
 )
 from app.models.enums import (
+    ActionStatus,
     ConfirmationEvidence,
     DispositionIntentKind,
+    ExecutionJobStatus,
     ExecutionOwner,
     ExecutionSubstate,
     OutboxDeliveryStatus,
     WritebackStatus,
 )
 from app.models.execution import ActionExecutionJob
-from app.models.workflow import validate_outbox_delivery_transition
+from app.models.workflow import (
+    validate_action_status_transition,
+    validate_job_status_transition,
+    validate_outbox_delivery_transition,
+)
 from app.services.context_service import EventContextStore
 from app.services.disposition.outbox_store import (
     _DELIVERY_APPROVAL_RECHECK_INTENTS,
     _ERROR_DETAIL_MAX_LEN,
     ResumeInvestigationHook,
     _action_still_approved_for_delivery,
+    _latest_receipt_sequence,
     _mirror_writeback_status_to_action,
 )
 from app.services.disposition_command_factory import DispositionCommandFactory
@@ -50,6 +57,68 @@ from app.services.writeback_side_effect_fence import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _expire_undelivered_review(
+    session: AsyncSession, row: orm.Action, outbox: orm.DispositionOutbox
+) -> str | None:
+    """调用方已锁定事件、出站行、任务和动作。仅取消尚未提交的本地任务。"""
+    from app.services.action_mapper import action_from_orm
+    from app.services.approval_engine import approval_evidence_issue, expire_approval
+
+    if (
+        row.execution_owner != ExecutionOwner.XDR_MANAGED.value
+        or outbox.delivered_at is not None
+        or outbox.latest_writeback_status not in {None, WritebackStatus.PENDING.value}
+    ):
+        return None
+    approval = await get_endpoint_disposition_port().latest_approval(session, row)
+    if approval is None:
+        return None
+    detail = approval.detail or {}
+    is_draft = (
+        detail.get("manual_draft") is not None
+        or str(row.idempotency_key or "").startswith("draft-")
+    )
+    if (
+        not detail.get("expired_at")
+        and detail.get("approval_evidence") is None
+        and not is_draft
+    ):
+        return None
+    action = action_from_orm(row)
+    issue = await approval_evidence_issue(session, action, approval)
+    if not issue:
+        return None
+    if await _latest_receipt_sequence(session, outbox.writeback_id) is not None:
+        return None
+    now = datetime.now(UTC)
+    expire_approval(approval, issue, now)
+    row.writeback_block_reason = issue
+    if action.status is ActionStatus.EXECUTING and row.execution_job_id:
+        job = await session.get(orm.ActionExecutionJob, row.execution_job_id)
+        if (
+            job is not None
+            and job.action_id == row.action_id
+            and job.event_id == row.event_id
+            and not job.provider_job_id
+            and job.status in (ExecutionJobStatus.QUEUED.value, ExecutionJobStatus.RUNNING.value)
+        ):
+            validate_job_status_transition(
+                ExecutionJobStatus(job.status), ExecutionJobStatus.CANCELLED
+            )
+            validate_action_status_transition(
+                action.action_category, action.status, ActionStatus.FAILED
+            )
+            job.status = ExecutionJobStatus.CANCELLED.value
+            job.provider_message = issue
+            job.claimed_by = None
+            job.lease_expires_at = None
+            job.finished_at = job.updated_at = now
+            row.status = ActionStatus.FAILED.value
+            row.updated_at = now
+    return issue
+
 
 class OutboxDispatcherMixin:
     """Outbox delivery, retry/backoff, and deterministic rejection mixin."""
@@ -221,9 +290,11 @@ class OutboxDispatcherMixin:
                     if outbox.lease_expires_at is None or outbox.lease_expires_at <= now:
                         self._release_leased_outbox_after_lease_expiry(outbox, now=now)
                         return
-                # ISSUE-235: lock the action row for the delivery-time approval
-                # re-check so a concurrent revoke cannot slip in between the
-                # check and the adapter submit (TOCTOU 纵深防御).
+                # ISSUE-235: lock event, then job, then action for deadlock-free
+                # delivery-time approval re-check.
+                from app.services.approval_engine import lock_review_event
+
+                await lock_review_event(session, outbox.action_id)
                 execution_job_id = await session.scalar(
                     select(orm.Action.execution_job_id).where(
                         orm.Action.action_id == outbox.action_id
@@ -314,6 +385,15 @@ class OutboxDispatcherMixin:
                 # (APPROVED/EXECUTING/SUCCESS, not superseded).
                 # Fail-closed → DEAD_LETTER, never delivered.
                 if command.intent_kind in _DELIVERY_APPROVAL_RECHECK_INTENTS:
+                    issue = await _expire_undelivered_review(session, action_row, outbox)
+                    if issue:
+                        self._block_outbox_for_writeback_fence(
+                            outbox,
+                            now=datetime.now(UTC),
+                            error_detail=issue,
+                        )
+                        outbox.last_error_code = issue
+                        return
                     if not _action_still_approved_for_delivery(action_row):
                         logger.warning(
                             "outbox delivery blocked: approval revoked before delivery "

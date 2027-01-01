@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query, Response
+from pydantic import BaseModel
 from sqlalchemy import and_, func, select, true, tuple_
 
 from app.api.v1 import autonomy
@@ -25,12 +26,15 @@ from app.core.auth import (
     ReadPrincipal,
     require_roles,
 )
+from app.core.config import Settings, get_settings
 from app.core.errors import InternalError, ShadowTraceError, ValidationError
 from app.db import models as orm
 from app.models.enums import ActionStatus
 from app.models.rollback_result import RollbackResult
 from app.services.action_mapper import action_from_orm
 from app.services.approval_engine import ApprovalOutcome, approval_status_label
+from app.services.business_scope import action_filter, event_filter, scope_for, source_filter
+from app.services.effect_review import waiting_for_effect
 
 router = APIRouter(tags=["actions"])
 
@@ -45,6 +49,122 @@ class PendingApproval(s.ListedAction):
 
 class PendingApprovalPage(s.PageMeta):
     items: list[PendingApproval]
+
+
+class EffectReviewItem(BaseModel):
+    action_id: str
+    event_id: str
+    job_id: str
+    tool_name: str
+    target_type: str | None
+    target: str | None
+    accepted_at: datetime
+    review_since: datetime
+    status: str
+    effect_verification_status: str | None
+    writeback_status: str | None
+
+
+class EffectReviewPage(s.PageMeta):
+    items: list[EffectReviewItem]
+
+
+@router.get("/actions/effect-review", response_model=EffectReviewPage)
+async def list_effect_reviews(
+    principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
+    page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    event_id: Annotated[str | None, Query(min_length=1)] = None,
+) -> EffectReviewPage:
+    """按当前受理记录列出已超期的独立效果读回，不提供重发入口。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = scope_for(principal, settings)
+    action, job, box = orm.Action, orm.ActionExecutionJob, orm.DispositionOutbox
+    query = (
+        select(
+            action.action_id,
+            action.event_id,
+            job.job_id,
+            action.tool_name,
+            action.target_type,
+            action.target,
+            func.coalesce(box.delivered_at, box.created_at).label("accepted_at"),
+            job.updated_at.label("review_since"),
+            action.status,
+            action.effect_verification_status,
+            action.writeback_status,
+        )
+        .select_from(action)
+        .join(job, job.job_id == action.execution_job_id)
+        .join(box, box.action_id == action.action_id)
+        .join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id)
+        .join(orm.SourceObject, orm.SourceObject.source_record_id == box.source_record_id)
+        .where(
+            waiting_for_effect(),
+            event_filter(scope),
+            action_filter(scope),
+            source_filter(scope),
+        )
+    )
+    if scope is not None:
+        query = query.where(action.disposition_source_ref["source_tenant_id"].astext == scope[0])
+    if event_id is not None:
+        query = query.where(action.event_id == event_id)
+    pending = query.cte("pending_effect_reviews")
+    count = select(func.count().label("total")).select_from(pending).subquery()
+    batch = (
+        select(pending)
+        .order_by(pending.c.review_since, pending.c.action_id)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .subquery()
+    )
+    stmt = (
+        select(count.c.total, batch)
+        .select_from(count)
+        .outerjoin(batch, true())
+        .order_by(batch.c.review_since, batch.c.action_id)
+    )
+    async with _get_session_factory()() as session:
+        rows = (await session.execute(stmt)).all()
+    items = [
+        EffectReviewItem(
+            action_id=action_id,
+            event_id=evt_id,
+            job_id=job_id,
+            tool_name=tool_name,
+            target_type=target_type,
+            target=target,
+            accepted_at=accepted_at,
+            review_since=review_since,
+            status=status,
+            effect_verification_status=effect_verification_status,
+            writeback_status=writeback_status,
+        )
+        for (
+            _total,
+            action_id,
+            evt_id,
+            job_id,
+            tool_name,
+            target_type,
+            target,
+            accepted_at,
+            review_since,
+            status,
+            effect_verification_status,
+            writeback_status,
+        ) in rows
+        if action_id is not None
+    ]
+    return EffectReviewPage(
+        page=page,
+        page_size=page_size,
+        total=rows[0][0] if rows else 0,
+        items=items,
+    )
 
 
 @router.get("/approvals/pending", response_model=PendingApprovalPage)

@@ -55,6 +55,7 @@ async def enforce_probe_scope(request: Request) -> None:
         "/events",
         "/connectors",
         "/approvals/pending",
+        "/actions/effect-review",
         "/access",
         "/stats",
     ):

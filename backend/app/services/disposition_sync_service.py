@@ -21,11 +21,15 @@ from app.services.disposition import (
     _PausedLookupKind,
     _PausedLookupOutcome,
     _payload_sha256,
+    verified_entity_effect,
+    verified_sdk_effect,
 )
 
 __all__ = [
     "DispositionSyncService",
     "OutboxWorker",
+    "verified_entity_effect",
+    "verified_sdk_effect",
     "_TERMINAL_JOB_STATUSES",
     "ResumeInvestigationHook",
     "_DEFAULT_LEASE_SECONDS",

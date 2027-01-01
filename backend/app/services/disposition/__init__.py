@@ -1,5 +1,9 @@
 """Disposition outbox synchronization subpackage."""
 
+from app.services.disposition.entity_effects import (
+    verified_entity_effect,
+    verified_sdk_effect,
+)
 from app.services.disposition.outbox_store import (
     _DEFAULT_LEASE_SECONDS,
     _DELIVERY_APPROVAL_RECHECK_INTENTS,
@@ -25,6 +29,8 @@ from app.services.disposition.service import DispositionSyncService, OutboxWorke
 __all__ = [
     "DispositionSyncService",
     "OutboxWorker",
+    "verified_entity_effect",
+    "verified_sdk_effect",
     "_TERMINAL_JOB_STATUSES",
     "ResumeInvestigationHook",
     "_DEFAULT_LEASE_SECONDS",

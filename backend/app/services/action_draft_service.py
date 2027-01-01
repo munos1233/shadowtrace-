@@ -12,9 +12,10 @@ import hashlib
 import json
 import logging
 from types import SimpleNamespace
+from typing import Any
 
 from sqlalchemy import func, select
-from typing import Any
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.contracts import (
     EndpointCommandValidationError,
@@ -23,6 +24,7 @@ from app.adapters.contracts import (
     get_parameter_view_port,
     get_telemetry_evidence_port,
 )
+from app.services.event_evidence import IDENTITY, response_source
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +196,91 @@ def _hash(data: Any) -> str:
                                      separators=(",", ":")).encode()).hexdigest()
 
 
+def source_revision_digest(source: Any) -> str:
+    # 并发令牌只参加摘要，不出现在预览、审批明细或审计信息中。
+    return _hash(
+        [
+            source.source_record_id,
+            source.current_state_version,
+            source.current_concurrency_token,
+            source.source_object_type,
+        ]
+    )
+
+
+_TARGET_FIELDS = {
+    "account": ("accounts", "username"),
+    "host": ("hosts", "hostname"),
+    "domain": ("domains", "fqdn"),
+    "ip": ("ips", "address"),
+    "file": ("files", "path"),
+    "process": ("processes", "name"),
+}
+
+
+def _target_linked(event: Any, kind: str, target: str) -> bool:
+    from pydantic import ValidationError
+
+    from app.models.disposition import SourceObjectLocator
+    from app.models.entities import EntitySet
+    from app.models.source import SourceReference
+    from app.services.event_evidence import current_reference
+    from app.services.response_targets import response_entities
+
+    # 仅在资产或日志出现的实体仍可手填，但须单独说明业务依据。
+    if kind not in _TARGET_FIELDS or not isinstance(event.entities, dict):
+        return False
+    ref = current_reference(event)
+    if not ref:
+        return False
+    try:
+        eligible = response_entities(
+            EntitySet.model_validate(event.entities),
+            locator=SourceObjectLocator.model_validate(
+                {key: ref.get(key) for key in (*IDENTITY, "source_object_type")}
+            ),
+            snapshots=[
+                SourceReference.model_validate(s) for s in event.source_reference_snapshots
+            ],
+        )
+    except ValidationError:
+        return False
+    group, field = _TARGET_FIELDS[kind]
+    fields = {
+        "host": ("hostname", "ip"),
+        "file": ("path", "name", "hash"),
+        "process": ("name", "hash"),
+    }.get(kind, (field,))
+    return any(
+        getattr(item, name) == target for item in getattr(eligible, group) for name in fields
+    )
+
+
+async def published_source(
+    session: AsyncSession, event: Any
+) -> tuple[Any, Any] | None:
+    """调用者持有事件锁。仅使用已发布到该事件的当前主来源。"""
+    from app.models.disposition import SourceObjectLocator
+
+    source = await response_source(session, event, lock=True)
+    if source is None:
+        return None
+    locator = SourceObjectLocator.model_validate(
+        {key: getattr(source, key) for key in (*IDENTITY, "source_object_type")}
+    )
+    return source, locator
+
+
+def approval_evidence(event: Any, source: Any) -> dict[str, Any]:
+    # 只冻结可比对的标识与版本，不把原始证据、令牌或现场敏感数据带入审批。
+    return {
+        "event_id": event.event_id,
+        "investigation_version": int(event.investigation_version or 1),
+        "source_record_id": source.source_record_id,
+        "source_revision": source_revision_digest(source),
+    }
+
+
 def _validate_target(op, target_type, target, params, device_id, evidence):
     from app.models.disposition import allowed_entity_target_types
     if (target_type not in allowed_entity_target_types(op) or not target.strip()
@@ -352,14 +439,23 @@ class ActionDraftService:
             if not event_is_in_scope(ref, access_policy, frozenset({device_id})):
                 raise DraftRejectedError("no_permission")
             source_id = event.current_primary_source_record_id
-            source = await session.get(orm.SourceObject, source_id) if source_id else None
-            if autonomy and autonomy.get("fact"):
-                from app.services.probe_autonomy import effective_event
+            if autonomy is None and (event.evidence_digest or event.primary_conflict):
+                published = await published_source(session, event)
+                if published is None:
+                    raise DraftRejectedError("no_evidence")
+                source, locator = published
+                source_id = source.source_record_id
+                keys = ("source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id")
+            else:
+                source = await session.get(orm.SourceObject, source_id, with_for_update=True) if source_id else None
+                if autonomy and autonomy.get("fact"):
+                    from app.services.probe_autonomy import effective_event
 
-                event = await effective_event(session, event, autonomy["fact"])
-            keys = ("source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id")
-            if source is None or any(getattr(source, k) != ref.get(k) for k in keys):
-                raise DraftRejectedError("no_evidence")
+                    event = await effective_event(session, event, autonomy["fact"])
+                keys = ("source_product", "source_tenant_id", "connector_id", "source_kind", "source_object_id")
+                if source is None or any(getattr(source, k) != ref.get(k) for k in keys):
+                    raise DraftRejectedError("no_evidence")
+                locator = SourceObjectLocator.model_validate({k: ref.get(k) for k in (*keys, "source_object_type")})
             if (source.normalized or {}).get("source_event_name") == "PROC_EXEC" and (
                 evidence_port.projection_denial(source.normalized)
                 or evidence_port.withdrawn(
@@ -367,7 +463,6 @@ class ActionDraftService:
                 )
             ):
                 raise DraftRejectedError("no_evidence")
-            locator = SourceObjectLocator.model_validate({k: ref.get(k) for k in (*keys, "source_object_type")})
             revision = int(await session.scalar(select(func.max(orm.Action.plan_revision)).where(
                 orm.Action.event_id == event_id)) or 1)
             normalized = _mapping(
@@ -417,12 +512,16 @@ class ActionDraftService:
             )
             if not all(scope.values()):
                 raise DraftRejectedError("no_evidence")
+            frozen_evidence = approval_evidence(event, source)
+            linked = _target_linked(event, target_type, target)
             preview.update(scope)
             preview["parameters"] = parameters
             preview["requester"] = principal.subject
             preview["device_id"] = device_id
+            preview["investigation_version"] = int(event.investigation_version or 1)
+            preview["target_evidence"] = "entity_match" if linked else "manual_unlinked"
             preview["preview_hash"] = _hash([event_id, revision, source_id, device.boot_id,
-                                              request_id, reason, preview])
+                                              request_id, reason, frozen_evidence, preview])
             fingerprint = compute_action_fingerprint(
                 event_id=event_id, plan_revision=revision, tool_name=operation_code,
                 target_type=target_type, canonical_target=target,
@@ -464,7 +563,8 @@ class ActionDraftService:
             await session.flush()
             if autonomy is not None:
                 decision = await self._approval_engine.stage_autonomy(
-                    session, row, event, autonomy, preview=preview, source_id=source_id
+                    session, row, event, autonomy, preview=preview, source_id=source_id,
+                    evidence=frozen_evidence,
                 )
                 if decision.decision.value != "require_approval":
                     return {"action_id": action_id, "preview": preview, "idempotent": False}
@@ -473,7 +573,7 @@ class ActionDraftService:
                 action = action_from_orm(row)
             else:
                 action = await self._approval_engine.stage_manual_draft(
-                    session, row, preview, source_id
+                    session, row, preview, source_id, evidence=frozen_evidence
                 )
         await self._approval_engine.publish_manual_draft(action)
         return {"action_id":action_id, "preview":preview, "idempotent":False}

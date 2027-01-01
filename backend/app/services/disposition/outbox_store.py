@@ -72,6 +72,15 @@ _OPERATOR_RETRY_REPLAY_PREFIX = "operator_retry:replay"
 
 _OPERATOR_RETRY_OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
+async def _latest_receipt_sequence(session: AsyncSession, writeback_id: str) -> int | None:
+    return await session.scalar(
+        select(orm.DispositionReceipt.sequence)
+        .where(orm.DispositionReceipt.writeback_id == writeback_id)
+        .order_by(orm.DispositionReceipt.sequence.desc())
+        .limit(1)
+    )
+
+
 class _PausedLookupKind(StrEnum):
     FOUND = "found"
     NOT_FOUND = "not_found"
@@ -731,7 +740,13 @@ class OutboxStoreMixin:
             }
         )
         if (
-            current is ExecutionJobStatus.RUNNING
+            (
+                current is ExecutionJobStatus.RUNNING
+                or (
+                    current is ExecutionJobStatus.QUEUED
+                    and command.intent_kind is DispositionIntentKind.ENTITY_ACTION_SUBMIT
+                )
+            )
             and receipt.status is WritebackStatus.ACCEPTED
             and mapped.status is ExecutionJobStatus.QUEUED
         ):
