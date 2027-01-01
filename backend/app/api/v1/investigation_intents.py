@@ -33,5 +33,9 @@ async def dispatch_investigation_intents_sync(
             error_code="feature_disabled",
             details={"feature": "auto_investigate"},
         )
-    result = await intent_service.dispatch_sync_batch(limit=limit)
+    from app.services.business_scope import scope_for
+
+    result = await intent_service.dispatch_sync_batch(
+        limit=limit, scope=scope_for(principal, settings)
+    )
     return s.InvestigationIntentDispatchResponse(**result)

@@ -47,7 +47,9 @@ def readable(ids, tenant: str, devices: frozenset[str]):
     if not devices:
         return False
     keys = _grant_set(fingerprint(device) for device in devices)
-    refs = func.jsonb_array_elements_text(ids).table_valued("value")
+    refs = func.jsonb_array_elements_text(
+        case((func.jsonb_typeof(ids) == "array", ids), else_=literal([], type_=JSONB))
+    ).table_valued("value")
     obs, entry = aliased(Observation), aliased(Entry)
     login = (obs.source_product == "account_audit") & obs.action.in_(("login", "anomalous_login"))
     trusted = obs.normalized_attributes["trusted_device_fingerprint"].astext

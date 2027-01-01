@@ -28,6 +28,7 @@ from app.models.enums import (
     WritebackReadiness,
     WritebackStatus,
 )
+from app.services.business_scope import Scope, action_filter, outbox_filter
 
 _ENVELOPE_CATEGORIES = frozenset({"response", "rollback"})
 _EXCLUDED_ACTION_STATUSES = frozenset({"rejected", "superseded"})
@@ -266,15 +267,23 @@ def project_writeback_envelope(
 async def load_writeback_rows(
     session: AsyncSession,
     event_id: str,
+    *,
+    scope: Scope = None,
 ) -> tuple[list[orm.Action], list[orm.DispositionOutbox], dict[str, orm.DispositionReceipt]]:
     """Load Action + outbox + latest receipt rows for one event."""
     actions = list(
-        (await session.scalars(select(orm.Action).where(orm.Action.event_id == event_id))).all()
+        (
+            await session.scalars(
+                select(orm.Action).where(orm.Action.event_id == event_id, action_filter(scope))
+            )
+        ).all()
     )
     outboxes = list(
         (
             await session.scalars(
-                select(orm.DispositionOutbox).where(orm.DispositionOutbox.event_id == event_id)
+                select(orm.DispositionOutbox).where(
+                    orm.DispositionOutbox.event_id == event_id, outbox_filter(scope)
+                )
             )
         ).all()
     )
@@ -298,6 +307,8 @@ async def load_writeback_rows(
 async def load_writeback_rows_for_events(
     session: AsyncSession,
     event_ids: Sequence[str],
+    *,
+    scope: Scope = None,
 ) -> dict[str, WritebackRowBundle]:
     """Batch-load Action + outbox + latest receipt rows for a page of events.
 
@@ -310,7 +321,9 @@ async def load_writeback_rows_for_events(
 
     actions_by_event: dict[str, list[orm.Action]] = {event_id: [] for event_id in unique_ids}
     for action in (
-        await session.scalars(select(orm.Action).where(orm.Action.event_id.in_(unique_ids)))
+        await session.scalars(
+            select(orm.Action).where(orm.Action.event_id.in_(unique_ids), action_filter(scope))
+        )
     ).all():
         actions_by_event.setdefault(action.event_id, []).append(action)
 
@@ -320,7 +333,9 @@ async def load_writeback_rows_for_events(
     writeback_ids: set[str] = set()
     for outbox in (
         await session.scalars(
-            select(orm.DispositionOutbox).where(orm.DispositionOutbox.event_id.in_(unique_ids))
+            select(orm.DispositionOutbox).where(
+                orm.DispositionOutbox.event_id.in_(unique_ids), outbox_filter(scope)
+            )
         )
     ).all():
         outboxes_by_event.setdefault(outbox.event_id, []).append(outbox)

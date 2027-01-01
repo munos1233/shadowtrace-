@@ -170,23 +170,24 @@ async def list_effect_reviews(
 @router.get("/approvals/pending", response_model=PendingApprovalPage)
 async def list_pending_approvals(
     principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     event_id: Annotated[str | None, Query(min_length=1)] = None,
 ) -> PendingApprovalPage:
     """Count and page authorized waiting actions in the same database snapshot."""
-    from app.core.probe_access import event_scope_filter, probe_access_policy
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = scope_for(principal, settings)
+    visible_action = action_filter(scope)
 
     action, record = orm.Action, orm.ApprovalRecordORM
     waiting = ActionStatus.WAITING_APPROVAL.value
-    query = select(
-        action.action_id, action.event_id, action.plan_revision, action.updated_at
-    ).where(action.status == waiting)
-    policy = probe_access_policy()
-    if policy is not None:
-        query = query.join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id).where(
-            event_scope_filter(policy.tenant_id, policy.grants_for(principal).read)
-        )
+    query = (
+        select(action.action_id, action.event_id, action.plan_revision, action.updated_at)
+        .join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id)
+        .where(action.status == waiting, event_filter(scope), visible_action)
+    )
     if event_id is not None:
         query = query.where(action.event_id == event_id)
     pending = query.cte("pending")
@@ -212,6 +213,7 @@ async def list_pending_approvals(
                 select(batch.c.event_id, batch.c.plan_revision)
             ),
             action.status.in_([waiting, *(status.value for status in _DECISION_STATUSES)]),
+            visible_action,
         )
         .group_by(action.event_id, action.plan_revision)
         .subquery()

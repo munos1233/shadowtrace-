@@ -174,19 +174,12 @@ def _cross_risk_fields(row: orm.CrossDomainIncident) -> dict[str, Any]:
 
 
 def _scope(principal: Principal) -> tuple[str, frozenset[str]] | None:
-    try:
-        policy = probe_access_policy()
-    except (OSError, ValueError) as exc:
-        raise HTTPException(503, "设备授权配置不可用") from exc
-    if policy is None:
-        from app.core.config import get_settings
+    from app.services import business_scope
 
-        if get_settings().is_production():
-            raise HTTPException(503, "设备授权配置缺失")
-        return None
-    if principal.tenant_id != policy.tenant_id:
-        raise HTTPException(403, "组织未授权")
-    return policy.tenant_id, policy.grants_for(principal).read
+    scope = business_scope.scope_for(principal)
+    if scope is not None and scope[1] is not None:
+        return scope[0], scope[1]
+    return None
 
 
 def _check_scope(principal, expected):
@@ -845,14 +838,19 @@ async def get_incident_counts(
 
 @router.get("/incidents/behavior-coverage")
 async def get_behavior_coverage(
+    response: Response,
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
     device: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
 ) -> dict[str, Any]:
     """按授权设备汇总账号、业务、上传、对象链、模型和影子规则状态。"""
+    from app.api.v1.dashboard_scope import mark_scope
+    from app.services import business_scope
     from app.services.behavior_coverage import snapshot
 
-    scope = _scope(principal)
+    full_scope = business_scope.scope_for(principal)
+    mark_scope(response, principal, full_scope)
+    scope = (full_scope[0], full_scope[1]) if full_scope and full_scope[1] is not None else None
     if scope is not None and (not scope[1] or (device and device not in scope[1])):
         raise HTTPException(404, "设备不可访问")
     try:

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Query
 from app.api.v1 import schemas as s
 from app.api.v1.deps import KnowledgeQueryDep, MemoryGovernanceDep
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, ReadPrincipal, require_roles
+from app.services.business_scope import scope_for
 
 router = APIRouter(tags=["knowledge"])
 
@@ -48,7 +49,7 @@ async def list_memory_reviews(
     governance: MemoryGovernanceDep,
     kb_name: str | None = None,
 ) -> s.MemoryReviewListResponse:
-    reviews = await governance.list_pending(kb_name)
+    reviews = await governance.list_pending(kb_name, scope=scope_for(principal))
     items = [s.MemoryReviewItem.model_validate(review.model_dump()) for review in reviews]
     return s.MemoryReviewListResponse(total=len(items), items=items)
 
@@ -62,7 +63,7 @@ async def promote_memory_review(
     principal: Annotated[Principal, require_roles(ROLE_APPROVER)],
     governance: MemoryGovernanceDep,
 ) -> s.MemoryReviewOperationResponse:
-    await governance.promote(review_id, principal.subject)
+    await governance.promote(review_id, principal.subject, scope=scope_for(principal))
     return s.MemoryReviewOperationResponse(
         review_id=review_id,
         status="promoted",
@@ -80,7 +81,7 @@ async def reject_memory_review(
     principal: Annotated[Principal, require_roles(ROLE_APPROVER)],
     governance: MemoryGovernanceDep,
 ) -> s.MemoryReviewOperationResponse:
-    await governance.demote(review_id, principal.subject, body.reason)
+    await governance.demote(review_id, principal.subject, body.reason, scope=scope_for(principal))
     return s.MemoryReviewOperationResponse(
         review_id=review_id,
         status="demoted",

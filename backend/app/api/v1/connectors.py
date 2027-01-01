@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Path, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from sqlalchemy import and_, func, or_, select
 
 from app.adapters.ohos_probe.coverage import coverage_view, epoch_ms, online_status
@@ -34,7 +34,7 @@ from app.core.auth import (
     ReadPrincipal,
     require_roles,
 )
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.probe_access import probe_access_policy
 from app.db.models import (
     DispositionOutbox,
@@ -89,28 +89,50 @@ async def probe_collection_coverage(device_id: str, principal: ReadPrincipal) ->
 
 
 @router.get("/connectors", response_model=s.ConnectorsResponse)
-async def list_connectors(principal: ReadPrincipal) -> s.ConnectorsResponse:
+async def list_connectors(
+    principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> s.ConnectorsResponse:
     from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
+    from app.api.v1.dashboard_scope import mark_scope
+    from app.services.business_scope import scope_for
 
+    scope = scope_for(principal, settings)
+    mark_scope(response, principal, scope)
+    devices = scope[1] if scope else None
+    if devices is not None and not devices:
+        return s.ConnectorsResponse(items=[])
     policy = probe_access_policy()
-    items = [] if policy or get_settings().is_production() else [
-        s.ConnectorPublic(
-            connector_id="conn-mock-1",
-            source_product="mock_xdr",
-            display_name="Mock XDR",
-            device_type="xdr",
-            status="online",
-            capabilities={
-                "LOG_INGESTION": "SUPPORTED",
-                "QUERY": "SUPPORTED",
-                "EVENT_DISPOSITION": "SUPPORTED",
-                "ENTITY_RESPONSE": "SUPPORTED",
-            },
-        )
-    ]
+    mock_allowed = (
+        not policy
+        and not settings.is_production()
+        and (devices is None or "conn-mock-1" in devices)
+    )
+    items = (
+        [
+            s.ConnectorPublic(
+                connector_id="conn-mock-1",
+                source_product="mock_xdr",
+                display_name="Mock XDR",
+                device_type="xdr",
+                status="online",
+                capabilities={
+                    "LOG_INGESTION": "SUPPORTED",
+                    "QUERY": "SUPPORTED",
+                    "EVENT_DISPOSITION": "SUPPORTED",
+                    "ENTITY_RESPONSE": "SUPPORTED",
+                },
+            )
+        ]
+        if mock_allowed
+        else []
+    )
     # F1: surface live OpenHarmony probe sessions so the fleet view is real.
     for session in get_ohos_probe_session_manager().list_sessions():
         if policy and not policy.can(principal, "read", session.device_id):
+            continue
+        if devices is not None and session.device_id not in devices:
             continue
         # P1-12：在线判定综合 TCP/心跳/源级覆盖/积压/时钟，单次 coverage_view 复用，
         # 断开设备直接 offline 不做覆盖研判以省成本。
@@ -440,8 +462,8 @@ async def _probe_receipt_views(
     from app.adapters.ohos_probe.network_evidence import network_snapshot
     from app.adapters.ohos_probe.receipt_consensus import group_receipts
     from app.adapters.ohos_probe.receipt_view import receipt_view
-    from app.db.models import ProbeObservation
     from app.adapters.ohos_probe.server import get_ohos_probe_session_manager
+    from app.db.models import ProbeObservation
 
     manager = get_ohos_probe_session_manager()
     session = manager.get_session(device_id)

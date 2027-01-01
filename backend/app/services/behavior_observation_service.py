@@ -6,11 +6,13 @@ import hashlib
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.adapters.contracts import get_parameter_view_port
 from app.core.errors import ResourceNotFoundError, ValidationError
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
@@ -27,7 +29,7 @@ from app.models.behavior_observation import (
     BehaviorObservationQuery,
     BehaviorObservationSourceRef,
 )
-from app.adapters.contracts import get_parameter_view_port
+from app.services import business_scope
 from app.services.behavior_observation_resolver import (
     SCOPE_CONNECTOR_UNBOUND_ERROR,
     DetectionScopeBinding,
@@ -545,8 +547,13 @@ class BehaviorObservationService:
     async def query_observations(
         self,
         query: BehaviorObservationQuery,
+        *,
+        scope: business_scope.Scope = None,
     ) -> BehaviorObservationListResult:
-        filters = [orm.BehaviorObservation.source_tenant_id == query.source_tenant_id]
+        filters: list[Any] = [orm.BehaviorObservation.source_tenant_id == query.source_tenant_id]
+        if scope is not None and scope[1] is not None:
+            obs = orm.BehaviorObservation
+            filters.append(business_scope.device_filter(scope[1], obs, obs.normalized_attributes))
         if query.detection_scope_id is not None:
             filters.append(orm.BehaviorObservation.detection_scope_id == query.detection_scope_id)
         if query.connector_id is not None:
@@ -584,10 +591,20 @@ class BehaviorObservationService:
     async def query_projection_failures(
         self,
         query: BehaviorObservationProjectionFailureQuery,
+        *,
+        scope: business_scope.Scope = None,
     ) -> BehaviorObservationProjectionFailureListResult:
         filters = [
             orm.BehaviorObservationProjectionFailure.source_tenant_id == query.source_tenant_id,
         ]
+        if scope is not None:
+            filters.append(
+                orm.BehaviorObservationProjectionFailure.source_record_id.in_(
+                    select(orm.SourceObject.source_record_id).where(
+                        business_scope.source_filter(scope)
+                    )
+                )
+            )
         if query.status is not None:
             filters.append(orm.BehaviorObservationProjectionFailure.status == query.status.value)
         else:

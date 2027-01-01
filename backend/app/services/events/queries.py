@@ -13,6 +13,7 @@ from app.core.errors import EventNotFoundError, ValidationError
 from app.db import models as orm
 from app.models.enums import EventStatus, EventType, FinalVerdict, Severity
 from app.models.security_event import SecurityEvent
+from app.services.business_scope import Scope, event_filter
 from app.services.context_service import EventContextStore
 from app.services.events.serializers import EventListResult, _security_event_from_row
 from app.services.evidence_projection import EvidenceQueryScope
@@ -207,12 +208,24 @@ class EventQueryMixin:
 
     async def get_evidence_query_scope(self, event_id: str) -> EvidenceQueryScope:
         """Derive the only permitted evidence tenant/connectors from trusted event state."""
-        event = await self.get_event(event_id)
-        if event is None:
-            raise EventNotFoundError(
-                f"security_event not found: {event_id}",
-                details={"event_id": event_id},
+        from app.services.event_evidence import response_source
+        from app.services.evidence_query_plan_service import published_baseline
+
+        async with self._session_factory() as session:
+            row = await session.get(orm.SecurityEvent, event_id)
+            if row is None:
+                raise EventNotFoundError(
+                    f"security_event not found: {event_id}",
+                    details={"event_id": event_id},
+                )
+            event = _security_event_from_row(row)
+            source = await response_source(session, row)
+            publication = (
+                f"{row.current_primary_source_record_id}:{row.published_source_version}:{row.evidence_digest}"
+                if source is not None
+                else None
             )
+            required = tuple(sorted(published_baseline(row)))
         tenant_id = event.creation_source_ref.source_tenant_id
         references = [event.creation_source_ref, *event.source_reference_snapshots]
         products_by_connector: dict[str, str] = {}
@@ -270,14 +283,17 @@ class EventQueryMixin:
                         "existing_source_tenant_id": metadata_tenant,
                     },
                 )
+        primary_ref = source or event.disposition_source_ref or event.creation_source_ref
         return EvidenceQueryScope(
             source_tenant_id=tenant_id,
             connector_ids=connector_ids,
-            source_object_id=(
-                (event.disposition_source_ref or event.creation_source_ref).source_object_id or ""
-            ).strip()
-            or None,
-            source_product=event.creation_source_ref.source_product,
+            source_object_id=(primary_ref.source_object_id or "").strip() or None,
+            source_product=primary_ref.source_product,
+            source_connector_id=primary_ref.connector_id,
+            source_kind=primary_ref.source_kind,
+            event_id=event_id,
+            publication=publication,
+            required_queries=required,
         )
 
 
@@ -296,11 +312,14 @@ class EventQueryMixin:
         sort_by: str | None = None,
         sort_order: str | None = None,
         probe_scope: tuple[str, frozenset[str]] | None = None,
+        source_scope: Scope = None,
     ) -> EventListResult:
         page = max(1, page)
         page_size = min(max(1, page_size), 200)
         filters: list[Any] = []
-        if probe_scope is not None:
+        if source_scope is not None:
+            filters.append(event_filter(source_scope))
+        elif probe_scope is not None:
             from app.core.probe_access import event_scope_filter
 
             filters.append(event_scope_filter(*probe_scope))

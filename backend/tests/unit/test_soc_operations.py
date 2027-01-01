@@ -128,7 +128,11 @@ async def test_offline_pages_and_scope(timeline_db, tmp_path, monkeypatch):
         for i in range(3000):
             db.add(delivery(i, receipt(f"hidden-{i}", "hidden"), start))
     await timeline_db.kw["bind"].dispose()
-    roster = (await connectors.list_connectors(reader)).items
+    from fastapi import Response
+
+    from app.core.config import get_settings
+
+    roster = (await connectors.list_connectors(reader, Response(), get_settings())).items
     assert {r.connector_id: r.status for r in roster} == {
         "board": "offline",
         "empty": "never_connected",
@@ -383,7 +387,11 @@ async def test_mixed_pages_and_pending_status(timeline_db, tmp_path, monkeypatch
     async with timeline_db() as db, db.begin():
         db.add(delivery(0, receipt("received", device, "event-received"), start))
         db.add(delivery(1, receipt("new", device), start + timedelta(seconds=4)))
-    roster = await connectors.list_connectors(reader)
+    from fastapi import Response
+
+    from app.core.config import get_settings
+
+    roster = await connectors.list_connectors(reader, Response(), get_settings())
     assert next(item for item in roster.items if item.connector_id == device).status == "offline"
     cursor = None
     for wanted in ["new", "waiting", "received"]:

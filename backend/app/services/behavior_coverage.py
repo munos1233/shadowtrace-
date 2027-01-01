@@ -74,11 +74,14 @@ async def snapshot(
     else:
         model_status = "unconfigured"
         model_detail = "未接入"
-    shadow = (
-        await shadow_governance.snapshot(db, policy.tenant_id)
-        if policy is not None
-        else {"status": "unconfigured"}
-    )
+    if devices is not None:
+        shadow: dict[str, Any] = {"status": "access_policy_missing"}
+    else:
+        shadow = (
+            await shadow_governance.snapshot(db, policy.tenant_id)
+            if policy is not None
+            else {"status": "unconfigured"}
+        )
     shadow_status = shadow.get("status") or "unconfigured"
     from app.services.telemetry_board import maintenance_status
 

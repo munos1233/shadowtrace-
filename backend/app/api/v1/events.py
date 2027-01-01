@@ -592,6 +592,8 @@ async def _build_writeback_info(
     event_id: str,
     policy: DispositionPolicy,
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    scope: Any = None,
 ) -> tuple[WritebackReadiness, WritebackStatus | None, int]:
     """Derive overall event-level writeback readiness / status / pending count."""
     from app.services.writeback_event_projection import (
@@ -603,7 +605,9 @@ async def _build_writeback_info(
         return WritebackReadiness.NOT_REQUIRED, None, 0
 
     async with session_factory() as session:
-        actions, outboxes, receipts_by_wb = await load_writeback_rows(session, event_id)
+        actions, outboxes, receipts_by_wb = await load_writeback_rows(
+            session, event_id, scope=scope
+        )
         envelope = project_writeback_envelope(
             policy,
             actions,
@@ -652,6 +656,7 @@ async def _list_writeback_envelopes(
     events: list[Any],
     *,
     session_factory: Any | None = None,
+    scope: Any = None,
 ) -> dict[str, Any]:
     """Project writeback envelopes for one list page (one query set, not N+1)."""
     from app.services.writeback_event_projection import (
@@ -666,7 +671,9 @@ async def _list_writeback_envelopes(
     try:
         effective_session_factory = session_factory or _get_session_factory()
         async with effective_session_factory() as session:
-            rows_by_event = await load_writeback_rows_for_events(session, list(policy_by_id))
+            rows_by_event = await load_writeback_rows_for_events(
+                session, list(policy_by_id), scope=scope
+            )
             envelopes = {
                 event_id: project_writeback_envelope(
                     policy_by_id[event_id],
@@ -684,10 +691,10 @@ async def _list_writeback_envelopes(
 
 
 def _board_scope(principal: Principal) -> board.Scope:
-    from app.core.probe_access import probe_access_policy
+    from app.services.business_scope import scope_for
 
-    policy = probe_access_policy()
-    return (policy.tenant_id, policy.grants_for(principal).read) if policy else None
+    scope = scope_for(principal, get_settings())
+    return (scope[0], scope[1]) if scope is not None and scope[1] is not None else None
 
 
 @router.get("/events", response_model=s.EventListResponse)
@@ -709,9 +716,8 @@ async def list_events(
 ) -> s.EventListResponse:
     from app.services.business_scope import scope_for
 
-    scope = _board_scope(principal)
-    mark_scope(response, principal, scope_for(principal, get_settings()))
-    scoped = {"probe_scope": scope} if scope is not None else {}
+    biz_scope = scope_for(principal, get_settings())
+    mark_scope(response, principal, biz_scope)
     result = await event_service.list_events(
         status=status,
         severity=severity,
@@ -724,7 +730,7 @@ async def list_events(
         page_size=page_size,
         sort_by=sort_by,
         sort_order=sort_order,
-        **scoped,
+        source_scope=biz_scope,
     )
     from app.services.risk_verdict_projection import (
         assessment_values,
@@ -734,6 +740,7 @@ async def list_events(
     envelopes = await _list_writeback_envelopes(
         result.items,
         session_factory=event_service.session_factory,
+        scope=biz_scope,
     )
     items: list[s.EventListView] = []
     for event in result.items:
@@ -971,9 +978,13 @@ async def get_event(
         readiness = WritebackReadiness.CAPABILITY_UNKNOWN
         try:
             from app.api.v1.deps import _get_session_factory
+            from app.services import business_scope
 
             readiness, wb_status, pending_count = await _build_writeback_info(
-                event_id, event.disposition_policy, _get_session_factory()
+                event_id,
+                event.disposition_policy,
+                _get_session_factory(),
+                scope=business_scope.scope_for(principal, get_settings()),
             )
             readiness = _readiness_for_required_policy(readiness)
         except Exception:
@@ -2053,8 +2064,11 @@ async def _query_tool_call_items(
     event_id: str | None = None,
     tool_name: str | None = None,
     status_filter: str | None = None,
+    scope: Any = None,
 ) -> tuple[list[s.ToolCallItem], int]:
     """Read safe tool-call projections and related disposition metadata."""
+    from app.services import business_scope
+
     sf = _try_get_session_factory()
     page = max(1, page)
     page_size = min(max(1, page_size), 200)
@@ -2062,6 +2076,23 @@ async def _query_tool_call_items(
         return [], 0
 
     conditions: list[Any] = []
+    if scope is not None:
+        conditions.append(
+            orm.ToolCallLog.event_id.in_(
+                select(orm.SecurityEvent.event_id).where(business_scope.event_filter(scope))
+            )
+        )
+        conditions.append(
+            orm.ToolCallLog.action_id.is_(None)
+            | select(1)
+            .where(
+                orm.Action.action_id == orm.ToolCallLog.action_id,
+                orm.Action.event_id == orm.ToolCallLog.event_id,
+                business_scope.action_filter(scope),
+            )
+            .correlate(orm.ToolCallLog)
+            .exists()
+        )
     if event_id:
         conditions.append(orm.ToolCallLog.event_id == event_id)
     if tool_name:
@@ -2095,7 +2126,10 @@ async def _query_tool_call_items(
                 disposition_rows = (
                     await session.scalars(
                         select(orm.DispositionOutbox)
-                        .where(orm.DispositionOutbox.action_id.in_(action_ids))
+                        .where(
+                            orm.DispositionOutbox.action_id.in_(action_ids),
+                            business_scope.outbox_filter(scope),
+                        )
                         .order_by(
                             orm.DispositionOutbox.updated_at.desc(),
                             orm.DispositionOutbox.outbox_id.desc(),
@@ -2460,10 +2494,13 @@ async def get_event_tool_calls(
     if event is None:
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
 
+    from app.services import business_scope
+
     items, total = await _query_tool_call_items(
         event_id=event_id,
         page=page,
         page_size=page_size,
+        scope=business_scope.scope_for(principal, get_settings()),
     )
 
     return s.ToolCallsResponse(total=total, page=page, page_size=page_size, items=items)
@@ -2487,7 +2524,11 @@ async def get_actions(
     if event is None:
         raise EventNotFoundError(f"event {event_id} not found", details={"event_id": event_id})
 
-    extra: list[Any] = []
+    from app.services import business_scope
+
+    extra: list[Any] = [
+        business_scope.action_filter(business_scope.scope_for(principal, get_settings()))
+    ]
     if status is not None:
         extra.append(orm.Action.status == status.value)
 
@@ -2552,11 +2593,14 @@ async def list_tool_calls(
 ) -> s.ToolCallsResponse:
     page = max(1, page)
     page_size = min(max(1, page_size), 200)
+    from app.services import business_scope
+
     items, total = await _query_tool_call_items(
         page=page,
         page_size=page_size,
         tool_name=tool_name,
         status_filter=status,
+        scope=business_scope.scope_for(principal, get_settings()),
     )
     return s.ToolCallsResponse(total=total, page=page, page_size=page_size, items=items)
 

@@ -505,13 +505,18 @@ class OutboxStoreMixin:
         return record, parsed_receipt
 
     async def list_event_dispositions(
-        self, event_id: str
+        self, event_id: str, *, scope: Any = None
     ) -> list[tuple[DispositionCommand, WritebackStatus | None]]:
+        from app.services.business_scope import outbox_filter
+
+        filters = [orm.DispositionOutbox.event_id == event_id]
+        if scope is not None:
+            filters.append(outbox_filter(scope))
         async with self._session_factory() as session:
             rows = (
                 await session.scalars(
                     select(orm.DispositionOutbox)
-                    .where(orm.DispositionOutbox.event_id == event_id)
+                    .where(*filters)
                     .order_by(orm.DispositionOutbox.created_at.asc())
                 )
             ).all()

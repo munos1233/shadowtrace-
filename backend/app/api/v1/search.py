@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Query
 from app.api.v1.deps import get_search_service
 from app.core.auth import ReadPrincipal
 from app.models.search import SearchResponse
+from app.services.business_scope import scope_for
 from app.services.search_service import SearchService
 
 logger = logging.getLogger(__name__)
@@ -62,4 +63,5 @@ async def search(
         scope=scope,
         page=page,
         page_size=page_size,
+        source_scope=scope_for(_principal),
     )

@@ -10,15 +10,17 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import Select, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.errors import MemoryReviewConflictError, MemoryReviewNotFoundError
+from app.db.models import SecurityEvent
 from app.db.orm.memory_review import MemoryReviewORM
 from app.models.agent_io import FpRuleCandidate, ProfileUpdate
 from app.models.case import FalsePositiveCase, HistoryCase
 from app.models.enums import EventType
 from app.models.memory import MemoryCandidate, MemoryReview
+from app.services.business_scope import Scope, event_filter
 from app.services.case_kb_service import FP_KB_NAME, HISTORY_KB_NAME, CaseKBService
 from app.services.profile_service import RISK_HISTORY_LIMIT, ProfileService
 
@@ -31,6 +33,25 @@ _KB_BY_TYPE = {
     "history_case": HISTORY_KB_NAME,
     "profile": PROFILE_KB_NAME,
 }
+
+
+def _visible_reviews(scope: Scope) -> Select[tuple[MemoryReviewORM]]:
+    # 候选的原文含事件证据。按类型绑定唯一来源，无法映射的旧行不向受限账号展示。
+    row = MemoryReviewORM
+    stmt = select(row)
+    if scope is None:
+        return stmt
+    origin = case(
+        (row.candidate_type == "fp_rule", row.payload["source_event_id"]),
+        (row.candidate_type.in_(("profile", "history_case")), row.payload["event_id"]),
+    )
+    event_id = case(
+        (row.candidate_type == "fp_rule", row.payload["source_event_id"].astext),
+        else_=row.payload["event_id"].astext,
+    )
+    return stmt.join(SecurityEvent, SecurityEvent.event_id == event_id).where(
+        func.jsonb_typeof(origin) == "string", event_filter(scope)
+    )
 
 
 class MemoryGovernance:
@@ -163,13 +184,13 @@ class MemoryGovernance:
                         decided_at=self._now(),
                     )
 
-    async def promote(self, review_id: str, operator: str) -> None:
+    async def promote(self, review_id: str, operator: str, *, scope: Scope = None) -> None:
         """Atomically promote a candidate and its target-store representation."""
         decided_by = _required_text(operator, "operator")
         async with self._session_factory() as session:
             async with session.begin():
                 row = await session.scalar(
-                    select(MemoryReviewORM)
+                    _visible_reviews(scope)
                     .where(MemoryReviewORM.review_id == review_id)
                     .with_for_update()
                 )
@@ -191,14 +212,16 @@ class MemoryGovernance:
                 await self._promote_payload(row, decided_by, session)
                 await session.flush()
 
-    async def demote(self, review_id: str, operator: str, reason: str) -> None:
+    async def demote(
+        self, review_id: str, operator: str, reason: str, *, scope: Scope = None
+    ) -> None:
         """Reject a pending candidate while retaining an auditable queue record."""
         decided_by = _required_text(operator, "operator")
         decision_reason = _required_text(reason, "reason")
         async with self._session_factory() as session:
             async with session.begin():
                 row = await session.scalar(
-                    select(MemoryReviewORM)
+                    _visible_reviews(scope)
                     .where(MemoryReviewORM.review_id == review_id)
                     .with_for_update()
                 )
@@ -252,9 +275,11 @@ class MemoryGovernance:
             affected += await self._profiles.apply_retention(self._profile_history_limit)
         return affected
 
-    async def list_pending(self, kb_name: str | None = None) -> list[MemoryReview]:
+    async def list_pending(
+        self, kb_name: str | None = None, *, scope: Scope = None
+    ) -> list[MemoryReview]:
         """List pending reviews oldest first, optionally restricted to one KB."""
-        statement = select(MemoryReviewORM).where(MemoryReviewORM.status == "pending")
+        statement = _visible_reviews(scope).where(MemoryReviewORM.status == "pending")
         if kb_name is not None:
             statement = statement.where(MemoryReviewORM.kb_name == kb_name)
         statement = statement.order_by(

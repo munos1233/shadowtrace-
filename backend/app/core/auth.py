@@ -51,6 +51,8 @@ class Principal(BaseModel):
     display_name: str = ""
     roles: list[str] = Field(default_factory=list)
     tenant_id: str | None = None
+    # 仅供可信身份提供者缩小站点授权范围。请求头和请求体均不接受此字段。
+    device_ids: frozenset[str] | None = None
 
     def has_any_role(self, roles: Iterable[str]) -> bool:
         wanted = set(roles)
@@ -93,6 +95,7 @@ def _dev_token_registry() -> dict[str, Principal]:
             display_name=spec.get("display_name", ""),
             roles=_filter_known_roles(list(spec.get("roles", []))),
             tenant_id=spec.get("tenant_id"),
+            device_ids=spec.get("device_ids"),
         )
     return registry
 
@@ -179,9 +182,8 @@ def resolve_principal(
 
 def can_join_global_broadcast(principal: Principal) -> bool:
     """Return whether *principal* may enter the Socket.IO ``global`` room."""
-    from app.core.probe_access import probe_access_policy
-
     from app.core.config import get_settings
+    from app.core.probe_access import probe_access_policy
 
     return (
         not get_settings().is_production()

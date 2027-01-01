@@ -227,7 +227,60 @@ async def _event_readable(event_id: str, principal: Principal) -> bool:
             exc_info=True,
         )
         return False
-    return event is not None
+    from app.core.config import get_settings
+    from app.services.business_scope import may_read_event
+
+    return event is not None and may_read_event(principal, get_settings(), event)
+
+
+async def authorized_sessions(event_id: str, targets: list[tuple[str, _SocketSession]]) -> set[str]:
+    # 一次读取事件的当前授权依据，按会话校验。全局房间只代表订阅意愿。
+    from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from app.api.v1.deps import _get_session_factory
+    from app.core import probe_access
+    from app.core.config import get_settings
+    from app.db.models import SecurityEvent as Event
+    from app.services.business_scope import may_read_event, scope_for
+
+    try:
+        settings = get_settings()
+        denied: set[str] = set()
+        needs_db = False
+        for sid, session in targets:
+            try:
+                if scope_for(session.principal, settings) is not None:
+                    needs_db = True
+            except HTTPException:
+                denied.add(sid)
+        if not needs_db:
+            return {sid for sid, _session in targets if sid not in denied}
+        session_factory = (
+            probe_access.get_session_factory()
+            if probe_access.probe_access_policy() is not None
+            else _get_session_factory()
+        )
+        async with session_factory() as db:
+            event = (
+                await db.execute(
+                    select(
+                        Event.creation_source_ref,
+                        Event.source_reference_snapshots,
+                        Event.disposition_source_ref,
+                    ).where(Event.event_id == event_id)
+                )
+            ).one_or_none()
+        if event is None:
+            return set()
+        return {
+            sid
+            for sid, session in targets
+            if sid not in denied and may_read_event(session.principal, settings, event)
+        }
+    except Exception:
+        logger.warning("socketio event authorization unavailable", exc_info=True)
+        return set()
 
 
 async def _emit_subscription_status(

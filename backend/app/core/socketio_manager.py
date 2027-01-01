@@ -29,6 +29,7 @@ from fastapi import FastAPI
 
 from app.core.config import get_settings
 from app.core.event_bus import SOCKET_MESSAGE_TYPES, sanitize_payload
+from app.core.probe_access import event_is_in_scope, probe_access_policy, subscription_sources
 from app.core.redis_client import RedisClient
 from app.core.socketio_events import (
     GLOBAL_ROOM,
@@ -36,10 +37,10 @@ from app.core.socketio_events import (
     SOCKETIO_NAMESPACE,
     SocketIOSessionRegistry,
     _event_room,
+    authorized_sessions,
     disconnect_invalid_sessions,
     register_handlers,
 )
-from app.core.probe_access import event_is_in_scope, probe_access_policy, subscription_sources
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +445,8 @@ class SocketIOManager:
         safe_payload = sanitize_payload(raw_payload if isinstance(raw_payload, dict) else {})
         if not isinstance(safe_payload, dict):
             safe_payload = {}
+        if any(item.get("event_id", event_id) != event_id for item in (envelope, safe_payload)):
+            return
 
         bus_timestamp = envelope.get("timestamp")
         if isinstance(bus_timestamp, str):
@@ -556,6 +559,14 @@ class SocketIOManager:
                     recipients.append(sid)
         else:
             recipients = [sid for sid, _session in surviving]
+        if not recipients:
+            return
+        allowed = await authorized_sessions(event_id, surviving)
+        recipients = [
+            sid
+            for sid in recipients
+            if sid in allowed and self._sessions.get(sid) is not None
+        ]
         if not recipients:
             return
         try:

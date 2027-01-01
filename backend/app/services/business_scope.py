@@ -33,6 +33,8 @@ def scope_for(principal: Principal, settings: Settings | None = None) -> Scope:
         if principal.tenant_id != policy.tenant_id or principal.subject not in policy.subjects:
             raise HTTPException(403, "组织或操作者未授权")
         devices = policy.grants_for(principal).read
+        if principal.device_ids is not None:
+            devices = devices & principal.device_ids
         if settings.soc_device_grants is not None:
             allowed = configured_grants(settings.soc_device_grants).get(
                 (policy.tenant_id, principal.subject), frozenset()
@@ -41,14 +43,15 @@ def scope_for(principal: Principal, settings: Settings | None = None) -> Scope:
         return policy.tenant_id, devices
     tenant = principal.tenant_id
     if not tenant:
-        if tenant_required(settings):
+        if tenant_required(settings) or principal.device_ids is not None:
             raise HTTPException(403, "组织未授权")
         return None
-    devices_opt: frozenset[str] | None = None
+    devices_opt: frozenset[str] | None = principal.device_ids
     if settings.soc_device_grants is not None:
-        devices_opt = configured_grants(settings.soc_device_grants).get(
+        allowed = configured_grants(settings.soc_device_grants).get(
             (tenant, principal.subject), frozenset()
         )
+        devices_opt = allowed if devices_opt is None else allowed & devices_opt
     return tenant, devices_opt
 
 
