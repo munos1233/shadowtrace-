@@ -17,6 +17,8 @@ def test_distinct_schedules_and_nearest_rank():
     assert workload.distribution(range(100, 0, -1)) == dict(n=100, p50=50, p95=95, p99=99)
     with pytest.raises(RuntimeError):
         workload.schedule("accelerated")
+    with pytest.raises(RuntimeError):
+        workload.check_clock(0, 91.86, 1)
     for lag, drift in [(30, 0), (0, 30), (0, -40)]:
         with pytest.raises(RuntimeError):
             workload.check_clock(lag, drift, interval)

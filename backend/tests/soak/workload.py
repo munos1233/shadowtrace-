@@ -425,8 +425,11 @@ async def exercise(profile: str, folder: Path, url: str, restart):
                 )
             duration = time.monotonic() - start
             require(not full or duration >= 86400, "未满 24 小时")
-            if full:
-                check_clock(0, time.time() - wall - duration, period)
+            # macOS 单调时钟在主机休眠时可停走。短测同样拒绝失真的耗时。
+            wall_duration = time.time() - wall
+            check_clock(0, wall_duration - duration, period if full else 1)
+            require(not full or wall_duration >= 86400, "墙钟未满 24 小时")
+            finished = datetime.now(UTC).isoformat()
             totals = await stats.verify(conn)
             target_counts = (29028, 5824, 254) if full else (480, 26, 210)
             require(
@@ -441,7 +444,8 @@ async def exercise(profile: str, folder: Path, url: str, restart):
                 profile=profile,
                 duration_s=round(duration, 3),
                 started_at=started_at,
-                finished_at=datetime.now(UTC).isoformat(),
+                finished_at=finished,
+                wall_duration_s=round(wall_duration, 3),
                 pending=0,
                 replay_acks=waves + len(stats.failures),
                 waves=waves,
