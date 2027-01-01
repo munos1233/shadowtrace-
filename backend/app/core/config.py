@@ -104,6 +104,44 @@ def configured_grants(raw: str) -> dict[tuple[str, str], frozenset[str]]:
     return grants
 
 
+def _directory_key(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and _acl_key(value)
+        and not any(ch.isspace() or ch in "*?" for ch in value)
+    )
+
+
+@lru_cache(maxsize=4)
+def configured_investigators(raw: str) -> dict[str, frozenset[str]]:
+    """可信值班名册按组织封闭，不能从请求携带的显示名或历史操作推导。"""
+
+    def checked(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for tenant, users in pairs:
+            if not _directory_key(tenant) or tenant in result:
+                raise ValueError("SOC_INVESTIGATORS 组织无效或重复")
+            result[tenant] = users
+        return result
+
+    if len(raw) > 1_048_576:
+        raise ValueError("SOC_INVESTIGATORS 名册过大")
+    data = json.loads(raw, object_pairs_hook=checked)
+    if not isinstance(data, dict):
+        raise ValueError("SOC_INVESTIGATORS 必须按组织提供名册")
+    result: dict[str, frozenset[str]] = {}
+    for tenant, users in data.items():
+        if (
+            not isinstance(users, list)
+            or len(users) > 10000
+            or not all(_directory_key(user) for user in users)
+            or len(set(users)) != len(users)
+        ):
+            raise ValueError("SOC_INVESTIGATORS 调查员无效或重复")
+        result[tenant] = frozenset(users)
+    return result
+
+
 class Settings(BaseSettings):
     """Runtime configuration. Defaults target Docker Compose service names."""
 
@@ -138,6 +176,14 @@ class Settings(BaseSettings):
     )
     trusted_proxy_allowlist: str = Field(default="", alias="TRUSTED_PROXY_ALLOWLIST")
     soc_device_grants: str | None = Field(default=None, alias="SOC_DEVICE_GRANTS", repr=False)
+    soc_investigators: str | None = Field(default=None, alias="SOC_INVESTIGATORS", repr=False)
+
+    @field_validator("soc_investigators")
+    @classmethod
+    def _check_investigators(cls, raw: str | None) -> str | None:
+        if raw is not None:
+            configured_investigators(raw)
+        return raw
 
     @field_validator("soc_device_grants")
     @classmethod
@@ -601,6 +647,9 @@ class Settings(BaseSettings):
 
     ingestion_scheduler_enabled: bool = Field(default=False, alias="INGESTION_SCHEDULER_ENABLED")
     ingestion_poll_interval_s: int = Field(default=60, alias="INGESTION_POLL_INTERVAL_S", ge=1)
+    ingestion_max_pages: int = Field(default=64, alias="INGESTION_MAX_PAGES", ge=1, le=4096)
+    ingestion_poll_budget_s: float = Field(default=30, alias="INGESTION_POLL_BUDGET_S", gt=0, le=90)
+    ingestion_overlap_s: int = Field(default=0, alias="INGESTION_OVERLAP_S", ge=0, le=86400)
 
     # 生产由 Celery ingestion worker 执行分桶维护。开发环境保留进程内兜底，
     # 避免没有 worker 时新来源永远停留在未聚合状态。

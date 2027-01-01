@@ -17,7 +17,6 @@ from sqlalchemy import (
     case,
     cast,
     column,
-    exists,
     extract,
     false,
     func,
@@ -34,7 +33,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.contracts import get_operation_catalog_port, get_parameter_view_port
-from app.core.probe_access import PROBE_PRODUCTS, event_scope_filter
+from app.core.probe_access import PROBE_PRODUCTS, event_scope_filter, probe_access_policy
 from app.db.models import (
     ProbeTelemetryBucket,
     ProbeTelemetryBucketStat,
@@ -44,11 +43,38 @@ from app.db.models import (
 )
 from app.db.models import SecurityEvent as Event
 from app.models.enums import EventStatus, EventType, FinalVerdict, Severity
+from app.services import business_scope
 from app.services.telemetry_board import telemetry_digest_expr, telemetry_key_columns
 
 BUCKET_SECONDS = 600
-Scope = tuple[str, frozenset[str]] | None
+Scope = business_scope.Scope
 Category = Literal["alerts", "telemetry"]
+
+
+def _is_empty_scope(scope: Scope) -> bool:
+    return scope is not None and scope[1] is not None and not scope[1]
+
+
+def _visible_event_filter(scope: Scope) -> Any:
+    if scope is None:
+        return true()
+    if probe_access_policy() is not None and scope[1] is not None:
+        return event_scope_filter(scope[0], scope[1])
+    return business_scope.event_filter(scope)
+
+
+def _visible_links(scope: Scope, status: EventStatus | None = None) -> Any:
+    """来源与事件分别授权。只允许可见关联影响 ID、状态命中和是否属于遥测。"""
+    links = (
+        select(SourceEventLink.event_id)
+        .join(Event, Event.event_id == SourceEventLink.event_id)
+        .where(
+            SourceEventLink.source_record_id == SourceObject.source_record_id,
+            _visible_event_filter(scope),
+        )
+        .correlate(SourceObject)
+    )
+    return links.where(Event.status == status.value) if status is not None else links
 _PER_DEVICE_LATERAL_LIMIT = 64
 _SEVERITY_LEVELS = list(Severity)
 _SEVERITY_RANK = {s.value: i for i, s in enumerate(_SEVERITY_LEVELS)}
@@ -424,7 +450,7 @@ def _filtered(
     seen = func.coalesce(Event.occurred_at, Event.created_at)
     conditions = []
     if scope is not None:
-        conditions.append(event_scope_filter(*scope))
+        conditions.append(_visible_event_filter(scope))
     for name in ("status", "severity", "event_type"):
         value = getattr(filters, name)
         if value is not None:
@@ -639,12 +665,10 @@ def _telemetry_is_param() -> Any:
 def _source_scope(scope: Scope) -> list[Any]:
     if scope is None:
         return []
-    tenant, devices = scope
-    return [
-        SourceObject.source_product.in_(PROBE_PRODUCTS),
-        SourceObject.source_tenant_id == tenant,
-        SourceObject.connector_id.in_(devices),
-    ]
+    clauses: list[Any] = [business_scope.source_filter(scope)]
+    if probe_access_policy() is not None:
+        clauses.append(SourceObject.source_product.in_(PROBE_PRODUCTS))
+    return clauses
 
 
 def _source_windows(filters, conditions, seen, occurrences):
@@ -859,11 +883,7 @@ def _telemetry_rows(
     )
     conditions = [
         *_source_scope(scope),
-        ~exists(
-            select(SourceEventLink.id).where(
-                SourceEventLink.source_record_id == SourceObject.source_record_id
-            )
-        ),
+        ~_visible_links(scope).exists(),
     ]
     if not include_unstamped:
         # 显式限定已落桶行以命中 partial index (ix_source_object_probe_bucket)，避免全表扫描。
@@ -1081,8 +1101,10 @@ def _bucket_base_conditions(
     if scope is not None:
         tenant, devices = scope
         conditions.append(b.tenant_id == tenant)
-        conditions.append(b.device_id.in_(devices))
-        conditions.append(b.source_product.in_(PROBE_PRODUCTS))
+        if devices is not None:
+            conditions.append(b.device_id.in_(devices))
+        if probe_access_policy() is not None:
+            conditions.append(b.source_product.in_(PROBE_PRODUCTS))
     if filters.event_type is not None:
         conditions.append(b.event_type == filters.event_type.value)
     if filters.start_time is not None:
@@ -1278,10 +1300,9 @@ async def _find_live_telemetry_buckets(
     )
     if scope is not None:
         tenant, devices = scope
-        dirty_stmt = dirty_stmt.where(
-            ProbeTelemetryDirty.tenant_id == tenant,
-            ProbeTelemetryDirty.device_id.in_(devices),
-        )
+        dirty_stmt = dirty_stmt.where(ProbeTelemetryDirty.tenant_id == tenant)
+        if devices is not None:
+            dirty_stmt = dirty_stmt.where(ProbeTelemetryDirty.device_id.in_(devices))
     for row in (await db.execute(dirty_stmt)).all():
         live.add((str(row[0]), str(row[1]), int(row[2])))
 
@@ -1310,35 +1331,32 @@ async def _find_live_telemetry_buckets(
         s_scope: list[Any] = [s.severity_slice == "*"]
         if scope is not None:
             tenant, devices = scope
-            s_scope.extend([s.tenant_id == tenant, s.device_id.in_(devices)])
+            s_scope.append(s.tenant_id == tenant)
+            if devices is not None:
+                s_scope.append(s.device_id.in_(devices))
         # 非对齐边界 10 分钟桶本身做精确重算（精确截断桶内成员）。
         if boundary_buckets:
-            if scope is not None:
+            if scope is not None and scope[1] is not None:
                 tenant, devices = scope
                 for dev in devices:
                     for bkt in boundary_buckets:
                         live.add((tenant, dev, bkt))
             else:
-                b_rows = (
-                    await db.execute(
-                        select(s.tenant_id, s.device_id, s.bucket)
-                        .where(s.severity_slice == "*", s.bucket.in_(sorted(boundary_buckets)))
-                        .distinct()
-                    )
-                ).all()
+                b_query = select(s.tenant_id, s.device_id, s.bucket).where(
+                    s.severity_slice == "*", s.bucket.in_(sorted(boundary_buckets))
+                )
+                s_query = select(
+                    SourceObject.source_tenant_id,
+                    SourceObject.connector_id,
+                    SourceObject.board_bucket,
+                ).where(SourceObject.board_bucket.in_(sorted(boundary_buckets)))
+                if scope is not None:
+                    b_query = b_query.where(s.tenant_id == scope[0])
+                    s_query = s_query.where(SourceObject.source_tenant_id == scope[0])
+                b_rows = (await db.execute(b_query.distinct())).all()
                 for row in b_rows:
                     live.add((str(row[0]), str(row[1]), int(row[2])))
-                s_rows = (
-                    await db.execute(
-                        select(
-                            SourceObject.source_tenant_id,
-                            SourceObject.connector_id,
-                            SourceObject.board_bucket,
-                        )
-                        .where(SourceObject.board_bucket.in_(sorted(boundary_buckets)))
-                        .distinct()
-                    )
-                ).all()
+                s_rows = (await db.execute(s_query.distinct())).all()
                 for tenant_id, connector_id, board_bucket in s_rows:
                     if board_bucket is not None:
                         live.add((tenant_id, connector_id, board_bucket))
@@ -1443,10 +1461,12 @@ async def _query_clean_telemetry_buckets(
         end_bucket=end_bucket,
     )
     collected: list[AlertGroup] = []
-    use_lateral = scope is not None and 1 <= len(scope[1]) <= _PER_DEVICE_LATERAL_LIMIT
+    use_lateral = (
+        scope is not None and scope[1] is not None and 1 <= len(scope[1]) <= _PER_DEVICE_LATERAL_LIMIT
+    )
     for slice_key, extra in _severity_slice_branches(filters):
         if use_lateral:
-            assert scope is not None
+            assert scope is not None and scope[1] is not None
             tenant, devices = scope
             dev_from = select(
                 func.unnest(cast(literal(sorted(devices)), ARRAY(String))).label("device_id")
@@ -1455,9 +1475,10 @@ async def _query_clean_telemetry_buckets(
                 b.tenant_id == tenant,
                 b.device_id == dev_from.c.device_id,
                 b.severity_slice == slice_key,
-                b.source_product.in_(PROBE_PRODUCTS),
                 *extra,
             ]
+            if probe_access_policy() is not None:
+                inner_conds.append(b.source_product.in_(PROBE_PRODUCTS))
             if filters.event_type is not None:
                 inner_conds.append(b.event_type == filters.event_type.value)
             if filters.start_time is not None:
@@ -1546,7 +1567,7 @@ async def list_telemetry_groups_live(
     db: AsyncSession, scope: Scope, filters: GroupFilters
 ) -> AlertGroupPage:
     """全量实时扫描基准（用于局部测试表回退、迁移未补齐回退与慢速基准一致性格核）。"""
-    if filters.status is not None or (scope is not None and not scope[1]):
+    if filters.status is not None or _is_empty_scope(scope):
         return AlertGroupPage(
             category="telemetry",
             page=filters.page,
@@ -1616,7 +1637,7 @@ async def list_telemetry_groups_live(
 async def _list_telemetry_groups_incremental(
     db: AsyncSession, scope: Scope, filters: GroupFilters
 ) -> AlertGroupPage:
-    if filters.status is not None or (scope is not None and not scope[1]):
+    if filters.status is not None or _is_empty_scope(scope):
         return AlertGroupPage(
             category="telemetry",
             page=filters.page,
@@ -1701,7 +1722,7 @@ async def _list_telemetry_groups_incremental(
 
 async def count_groups(db: AsyncSession, scope: Scope, filters: GroupFilters) -> int:
     if filters.category == "telemetry":
-        if filters.status is not None or (scope is not None and not scope[1]):
+        if filters.status is not None or _is_empty_scope(scope):
             return 0
         if not await _has_rollup_tables(db) or await _has_unstamped_sources(db, scope):
             page = await list_telemetry_groups_live(
@@ -1809,7 +1830,7 @@ async def list_members(
     except (OverflowError, OSError, ValueError):
         return GroupMemberPage(page=filters.page, page_size=filters.page_size, total=0, items=[])
     if prefix == "t":
-        if scope is not None and not scope[1]:
+        if _is_empty_scope(scope):
             return GroupMemberPage(
                 page=filters.page, page_size=filters.page_size, total=0, items=[]
             )
@@ -1877,15 +1898,8 @@ def _raw_cursor_predicate(cursor: tuple[datetime, str, str, datetime | None] | N
     )
 
 
-def _raw_status_predicate(status: EventStatus) -> Any:
-    return exists(
-        select(SourceEventLink.id)
-        .join(Event, Event.event_id == SourceEventLink.event_id)
-        .where(
-            SourceEventLink.source_record_id == SourceObject.source_record_id,
-            Event.status == status.value,
-        )
-    )
+def _raw_status_predicate(status: EventStatus, scope: Scope) -> Any:
+    return _visible_links(scope, status).exists()
 
 
 def _raw_record_sort_key(item: RawSourceRecord) -> tuple[float, str, str]:
@@ -1893,18 +1907,27 @@ def _raw_record_sort_key(item: RawSourceRecord) -> tuple[float, str, str]:
 
 
 async def _attach_security_event_ids(
-    db: AsyncSession, rows: list[RawSourceRecord]
+    db: AsyncSession,
+    rows: list[RawSourceRecord],
+    scope: Scope,
+    *,
+    status: EventStatus | None = None,
 ) -> list[RawSourceRecord]:
     if not rows:
         return rows
     record_ids = [item.source_record_id for item in rows]
-    links = (
-        await db.execute(
-            select(SourceEventLink.source_record_id, SourceEventLink.event_id)
-            .where(SourceEventLink.source_record_id.in_(record_ids))
-            .order_by(SourceEventLink.source_record_id, SourceEventLink.id)
+    stmt = (
+        select(SourceEventLink.source_record_id, SourceEventLink.event_id)
+        .join(Event, Event.event_id == SourceEventLink.event_id)
+        .where(
+            SourceEventLink.source_record_id.in_(record_ids),
+            _visible_event_filter(scope),
         )
-    ).all()
+        .order_by(SourceEventLink.source_record_id, SourceEventLink.id)
+    )
+    if status is not None:
+        stmt = stmt.where(Event.status == status.value)
+    links = (await db.execute(stmt)).all()
     first_event: dict[str, str] = {}
     for rec_id, eid in links:
         if rec_id not in first_event:
@@ -1950,7 +1973,7 @@ async def _fetch_raw_indexed_rows(
     if snapshot_at is not None:
         base_conds.append(SourceObject.created_at <= snapshot_at)
     if filters.status is not None:
-        base_conds.append(_raw_status_predicate(filters.status))
+        base_conds.append(_raw_status_predicate(filters.status, scope))
     if filters.severity is not None:
         base_conds.append(SourceObject.board_severity == filters.severity.value)
     if filters.event_type is not None:
@@ -1977,19 +2000,25 @@ async def _fetch_raw_indexed_rows(
         func.coalesce(SourceObject.board_weight, 1).label("occurrence_count"),
     ]
 
-    if scope is not None and 1 <= len(scope[1]) <= _PER_DEVICE_LATERAL_LIMIT:
+    if (
+        scope is not None
+        and scope[1] is not None
+        and 1 <= len(scope[1]) <= _PER_DEVICE_LATERAL_LIMIT
+    ):
         tenant, devices = scope
         dev_from = select(
             func.unnest(cast(literal(sorted(devices)), ARRAY(String))).label("device_id")
         ).subquery("dev_scope")
+        inner_where = [
+            SourceObject.source_tenant_id == tenant,
+            SourceObject.connector_id == dev_from.c.device_id,
+            *base_conds,
+        ]
+        if probe_access_policy() is not None:
+            inner_where.append(SourceObject.source_product.in_(PROBE_PRODUCTS))
         inner = (
             select(*cols)
-            .where(
-                SourceObject.source_tenant_id == tenant,
-                SourceObject.connector_id == dev_from.c.device_id,
-                SourceObject.source_product.in_(PROBE_PRODUCTS),
-                *base_conds,
-            )
+            .where(*inner_where)
             .order_by(
                 SourceObject.board_last_at.desc(),
                 SourceObject.source_object_id.asc(),
@@ -2042,7 +2071,7 @@ async def _fetch_raw_straddling_rows(
     if snapshot_at is not None:
         conds.append(SourceObject.created_at <= snapshot_at)
     if filters.status is not None:
-        conds.append(_raw_status_predicate(filters.status))
+        conds.append(_raw_status_predicate(filters.status, scope))
     if filters.severity is not None:
         conds.append(SourceObject.board_severity == filters.severity.value)
     if filters.event_type is not None:
@@ -2093,7 +2122,7 @@ async def list_raw_sources_live(
     include_total: bool = True,
 ) -> RawSourcePage:
     """全量慢速基准（用于未补齐历史数据回退及一致性回归比对）。"""
-    if scope is not None and not scope[1]:
+    if _is_empty_scope(scope):
         return RawSourcePage(
             page=filters.page,
             page_size=filters.page_size,
@@ -2116,18 +2145,13 @@ async def list_raw_sources_live(
     )
     count = _source_field("window_agg_count")
     occurrences = case((count.op("~")("^[1-9][0-9]{0,9}$"), cast(count, BigInteger)), else_=1)
-    linked_event = (
-        select(SourceEventLink.event_id)
-        .where(SourceEventLink.source_record_id == SourceObject.source_record_id)
-        .order_by(SourceEventLink.id)
-        .limit(1)
-        .scalar_subquery()
-    )
+    links = _visible_links(scope, filters.status)
+    linked_event = links.order_by(SourceEventLink.id).limit(1).scalar_subquery()
     conditions = _source_scope(scope)
     if snapshot_at is not None:
         conditions.append(SourceObject.created_at <= snapshot_at)
     if filters.status is not None:
-        conditions.append(_raw_status_predicate(filters.status))
+        conditions.append(links.exists())
     if filters.severity is not None:
         conditions.append(severity == filters.severity.value)
     if filters.event_type is not None:
@@ -2225,7 +2249,7 @@ async def count_raw_sources(
     if effective_snapshot is None:
         effective_snapshot = await db.scalar(select(func.clock_timestamp()))
     assert effective_snapshot is not None
-    if scope is not None and not scope[1]:
+    if _is_empty_scope(scope):
         return 0, effective_snapshot
     if await _has_unstamped_sources(db, scope):
         fallback = await list_raw_sources_live(
@@ -2243,7 +2267,7 @@ async def count_raw_sources(
         SourceObject.created_at <= effective_snapshot,
     ]
     if filters.status is not None:
-        base_conds.append(_raw_status_predicate(filters.status))
+        base_conds.append(_raw_status_predicate(filters.status, scope))
     if filters.severity is not None:
         base_conds.append(SourceObject.board_severity == filters.severity.value)
     if filters.event_type is not None:
@@ -2292,7 +2316,7 @@ async def list_raw_sources(
         snapshot_at = await db.scalar(select(func.clock_timestamp()))
     assert snapshot_at is not None
 
-    if scope is not None and not scope[1]:
+    if _is_empty_scope(scope):
         return RawSourcePage(
             page=filters.page,
             page_size=filters.page_size,
@@ -2337,7 +2361,7 @@ async def list_raw_sources(
 
     has_more = len(merged) > offset + filters.page_size
     page_items = merged[offset : offset + filters.page_size]
-    page_items = await _attach_security_event_ids(db, page_items)
+    page_items = await _attach_security_event_ids(db, page_items, scope, status=filters.status)
     next_cursor = (
         encode_raw_cursor(
             page_items[-1].seen_at,

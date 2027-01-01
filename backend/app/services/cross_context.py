@@ -23,6 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql import ColumnElement
 
 from app.core.probe_access import PROBE_PRODUCTS
 from app.db import models as orm
@@ -75,6 +76,17 @@ def readable(ids, tenant: str, devices: frozenset[str]):
         )
         .scalar_subquery()
         .is_(True)
+    )
+
+
+def identity_readable(identity: Any, devices: frozenset[str]) -> ColumnElement[bool]:
+    """冻结的设备范围也必须是当前授权的子集，缺失或损坏的范围不能由相同账号代替。"""
+    fingerprints = identity["device_fingerprints"]
+    allowed = sorted(fingerprint(device) for device in devices)
+    return and_(
+        func.jsonb_typeof(fingerprints) == "array",
+        fingerprints != literal([], type_=JSONB),
+        fingerprints.contained_by(allowed),
     )
 
 

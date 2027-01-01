@@ -98,13 +98,21 @@ class IngestionScheduler:
                     self._event_service,
                     self._session_factory,
                     source_mode=source_mode,
+                    settings=settings,
                 )
                 summary = await ingester.poll(
                     adapter,
-                    _ALL_SOURCE_KINDS,
+                    getattr(adapter, "object_kinds", _ALL_SOURCE_KINDS),
                     batch_size=_DEFAULT_BATCH_SIZE,
                 )
                 await self._record_stats(summary)
+                if summary.pending:
+                    logger.info(
+                        "本次未全部完成 pages=%d deferred=%d budget_exhausted=%s",
+                        summary.pages,
+                        summary.deferred_streams,
+                        summary.budget_exhausted,
+                    )
                 if summary.degraded:
                     logger.warning(
                         "ingestion poll completed with degraded connectors "
@@ -129,13 +137,15 @@ class IngestionScheduler:
                     error_message=str(exc),
                 )
             finally:
-                if adapter is not None:
-                    closer = getattr(adapter, "aclose", None)
-                    if closer is not None:
-                        await closer()
-                await session.execute(
-                    text("SELECT pg_advisory_unlock(:key)").bindparams(key=lock_key)
-                )
+                try:
+                    if adapter is not None:
+                        closer = getattr(adapter, "aclose", None)
+                        if closer is not None:
+                            await closer()
+                finally:
+                    await session.execute(
+                        text("SELECT pg_advisory_unlock(:key)").bindparams(key=lock_key)
+                    )
 
     def _build_source_adapter(self, settings: Settings) -> BaseSourceAdapter:
         return build_source_adapter(settings)
@@ -152,6 +162,21 @@ class IngestionScheduler:
             if not await self._redis_client.ping():
                 return
             redis = self._redis_client.get_client()
+            counters = {
+                "pages": summary.pages,
+                "budget_exhausted": int(summary.budget_exhausted),
+                "deferred_streams": summary.deferred_streams,
+            }
+            if summary.telemetry:
+                counters.update(
+                    telemetry_accepted=summary.telemetry.accepted,
+                    telemetry_duplicate=summary.telemetry.duplicate,
+                    telemetry_rejected=summary.telemetry.rejected,
+                    telemetry_degraded=int(summary.telemetry.degraded),
+                )
+            for name, value in counters.items():
+                if value:
+                    await redis.incrby(f"{_INGESTION_STATS_PREFIX}:{name}", value)
             if summary.accepted:
                 await redis.incrby(f"{_INGESTION_STATS_PREFIX}:accepted", summary.accepted)
             if summary.duplicate:

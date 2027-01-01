@@ -255,7 +255,10 @@ def case_version(incident: orm.ProbeIncident) -> str:
 
 
 def can_confirm(principal: Principal, incident: orm.ProbeIncident) -> bool:
-    if not principal.has_any_role([ROLE_ANALYST]):
+    from app.core.config import get_settings
+    from app.services import incident_work as work
+
+    if not principal.has_any_role([ROLE_ANALYST]) or not work.investigator(principal, get_settings()):
         return False
     policy = probe_access_policy()
     if policy is None:

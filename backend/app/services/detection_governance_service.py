@@ -9,6 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from app.core.auth import ROLE_ADMIN, Principal
 from app.core.errors import ResourceNotFoundError, ValidationError
@@ -40,11 +41,13 @@ _SYSTEM_REVIEWER = "system:detection-governance"
 
 
 def assert_governance_tenant_access(principal: Principal, tenant_id: str) -> None:
-    """Fail closed when a non-admin principal accesses another tenant's records."""
-    if principal.has_any_role([ROLE_ADMIN]):
+    """评测指标只有组织归属，不能按部分设备授权返回全组织的业务数据。"""
+    from app.services.business_scope import scope_for
+
+    scope = scope_for(principal)
+    if scope is None and principal.has_any_role([ROLE_ADMIN]):
         return
-    scoped = principal.tenant_id
-    if not scoped or scoped != tenant_id:
+    if scope is None or scope != (tenant_id, None):
         raise ResourceNotFoundError(
             "detection governance decision not found",
             details={"tenant_id": tenant_id, "reason": "tenant_scope_denied"},
@@ -349,6 +352,7 @@ class DetectionGovernanceService:
         *,
         tenant_id: str | None = None,
         binding_hash: str | None = None,
+        package_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
         principal: Principal | None = None,
@@ -358,18 +362,28 @@ class DetectionGovernanceService:
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
         async with self._session_factory() as session:
+            # 同一响应的总数和记录必须来自同一快照，冻结的包身份从决策载荷读取。
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             filters = []
             if tenant_id is not None:
                 filters.append(DetectionGovernanceDecisionORM.tenant_id == tenant_id)
             if binding_hash is not None:
                 filters.append(DetectionGovernanceDecisionORM.binding_hash == binding_hash)
+            if package_id is not None:
+                refs = DetectionGovernanceDecisionORM.payload["candidate_binding"]["candidate_refs"]
+                filters.append(refs["package_id"].as_string() == package_id)
             count_stmt = select(func.count()).select_from(DetectionGovernanceDecisionORM)
             if filters:
                 count_stmt = count_stmt.where(*filters)
             total = int(await session.scalar(count_stmt) or 0)
+            if safe_offset >= total:
+                return [], total
             stmt = (
                 select(DetectionGovernanceDecisionORM)
-                .order_by(DetectionGovernanceDecisionORM.decided_at.desc())
+                .order_by(
+                    DetectionGovernanceDecisionORM.decided_at.desc(),
+                    DetectionGovernanceDecisionORM.decision_id.desc(),
+                )
                 .offset(safe_offset)
                 .limit(safe_limit)
             )
@@ -398,13 +412,10 @@ class DetectionGovernanceService:
             threshold_binding=threshold_binding,
             policy_version=DETECTION_GOVERNANCE_POLICY_VERSION,
         )
-        now = self._now()
-        chain, _ = await self.list_decisions(
+        active = await self.resolve_active_approval(
             tenant_id=artifact.tenant_id,
             binding_hash=resolved_binding_hash,
-            limit=200,
         )
-        active = _resolve_active_approval(chain, now=now)
         if active is None:
             return DetectionGovernancePromotionGateResult(
                 allowed=False,
@@ -437,19 +448,33 @@ class DetectionGovernanceService:
         binding_hash: str,
     ) -> DetectionGovernanceDecision | None:
         """Return the currently active APPROVE decision for a binding hash, if any."""
-        chain, _ = await self.list_decisions(
-            tenant_id=tenant_id,
-            binding_hash=binding_hash,
-            limit=200,
+        # 展示页的 ID 排序和 200 行上限不能参与准入。先锁定最后一轮人工决定，
+        # 再排除明确撤销的批准，避免旧批准在新批准被撤销后重新生效。
+        decision = DetectionGovernanceDecisionORM
+        withdrawn = aliased(decision)
+        scope = (
+            decision.tenant_id == tenant_id,
+            decision.binding_hash == binding_hash,
+            decision.decision.in_(("approve", "reject")),
         )
-        return _resolve_active_approval(chain, now=self._now())
-
-    async def _find_active_approval(
-        self,
-        binding_hash: str,
-    ) -> DetectionGovernanceDecision | None:
-        chain, _ = await self.list_decisions(binding_hash=binding_hash, limit=200)
-        return _resolve_active_approval(chain, now=self._now())
+        latest = select(func.max(decision.decided_at)).where(*scope).scalar_subquery()
+        superseded = (
+            select(withdrawn.decision_id)
+            .where(
+                withdrawn.tenant_id == tenant_id,
+                withdrawn.binding_hash == binding_hash,
+                withdrawn.supersedes_decision_id == decision.decision_id,
+                withdrawn.decision.in_(("revoke", "expire")),
+            )
+            .exists()
+        )
+        # 同刻驳回或并存多条批准均不得放行。两条结果足以识别歧义。
+        stmt = select(decision).where(*scope, decision.decided_at == latest, ~superseded).limit(2)
+        async with self._session_factory() as session:
+            rows = await session.scalars(stmt)
+            return _resolve_active_approval(
+                [_row_to_decision(row) for row in rows], now=self._now()
+            )
 
     async def _insert_decision(
         self,
@@ -550,30 +575,26 @@ def _resolve_active_approval(
     *,
     now: datetime,
 ) -> DetectionGovernanceDecision | None:
-    if not chain:
+    kind = DetectionGovernanceDecisionKind
+    votes = [record for record in chain if record.decision in (kind.APPROVE, kind.REJECT)]
+    if not votes:
         return None
-    ordered = sorted(chain, key=lambda item: item.decided_at)
-    active: DetectionGovernanceDecision | None = None
-    for record in ordered:
-        if record.decision == DetectionGovernanceDecisionKind.APPROVE:
-            if record.expires_at is not None and record.expires_at <= now:
-                active = None
-                continue
-            active = record
-        elif record.decision in {
-            DetectionGovernanceDecisionKind.REVOKE,
-            DetectionGovernanceDecisionKind.EXPIRE,
-            DetectionGovernanceDecisionKind.REJECT,
-        }:
-            supersedes_active = (
-                record.supersedes_decision_id
-                and active
-                and record.supersedes_decision_id == active.decision_id
-            )
-            if supersedes_active:
-                active = None
-            elif record.decision == DetectionGovernanceDecisionKind.REJECT:
-                active = None
+    latest = max(record.decided_at for record in votes)
+    withdrawn = {
+        record.supersedes_decision_id
+        for record in chain
+        if record.decision in (kind.REVOKE, kind.EXPIRE)
+    }
+    current = [
+        record
+        for record in votes
+        if record.decided_at == latest and record.decision_id not in withdrawn
+    ]
+    if len(current) != 1 or current[0].decision != kind.APPROVE:
+        return None
+    active = current[0]
+    if active.expires_at is not None and active.expires_at <= now:
+        return None
     return active
 
 

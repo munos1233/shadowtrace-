@@ -3629,6 +3629,59 @@
         }
       }
     },
+    "/api/v1/incidents/{incident_id}/work-assignee": {
+      "post": {
+        "summary": "Verify Assignee",
+        "operationId": "verify_assignee_api_v1_incidents__incident_id__work_assignee_post",
+        "parameters": [
+          {
+            "name": "incident_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Incident Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Nomination"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Verify Assignee Api V1 Incidents  Incident Id  Work Assignee Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/incidents/{incident_id}/work": {
       "post": {
         "summary": "Update Work",
@@ -5184,6 +5237,24 @@
             }
           },
           {
+            "name": "package_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Package Id"
+            }
+          },
+          {
             "name": "page",
             "in": "query",
             "required": false,
@@ -5709,6 +5780,24 @@
                 }
               ],
               "title": "Status"
+            }
+          },
+          {
+            "name": "package_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Package Id"
             }
           },
           {
@@ -9638,7 +9727,10 @@
               "review",
               "resolve",
               "reopen",
-              "waive"
+              "waive",
+              "withdraw",
+              "reassign",
+              "takeover"
             ],
             "title": "Operation"
           },
@@ -9676,6 +9768,24 @@
               }
             ],
             "title": "Outcome"
+          },
+          "follow_up_self": {
+            "type": "boolean",
+            "title": "Follow Up Self",
+            "default": false
+          },
+          "follow_up_ticket": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 96,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Follow Up Ticket"
           },
           "evidence_ref": {
             "anyOf": [
@@ -14385,6 +14495,36 @@
         ],
         "title": "NextRecommendedAction",
         "description": "Operator next step hint; never implies hidden auto-execution (ISSUE-103)."
+      },
+      "Nomination": {
+        "properties": {
+          "publication_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Publication Version"
+          },
+          "revision": {
+            "type": "integer",
+            "maximum": 2147483646.0,
+            "minimum": 0.0,
+            "title": "Revision"
+          },
+          "assignee": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Assignee"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "publication_version",
+          "revision",
+          "assignee"
+        ],
+        "title": "Nomination"
       },
       "OutboxDeliveryStatus": {
         "type": "string",

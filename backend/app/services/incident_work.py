@@ -1,16 +1,20 @@
 """端侧案件和业务案件共用人工调查状态。仅追加操作记录，无权修改事件、审核或下发。"""
 
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, literal, select, true, tuple_
+from sqlalchemy import and_, case, false, func, literal, select, true, tuple_
 
+from app.core.auth import ROLE_ANALYST, Principal
+from app.core.config import Settings, configured_grants, configured_investigators, get_settings
 from app.core.probe_access import PROBE_PRODUCTS, probe_access_policy
 from app.db import models as orm
-from app.services.cross_context import readable
+from app.services import business_scope
+from app.services.cross_context import identity_readable, readable
 from app.services.incident_publication import current_evidence
 
 Log = orm.IncidentWorkLog
@@ -208,21 +212,73 @@ async def handoff(db, row, *, previous=False, observation_ids=()):
             row.work_owner = task.owner
 
 
-class Decision(BaseModel):
+class _Version(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     publication_version: int = Field(ge=1, le=2**63 - 1, strict=True)
     revision: int = Field(ge=0, le=2**31 - 2, strict=True)
-    operation: Literal["claim", "release", "escalate", "review", "resolve", "reopen", "waive"]
+
+
+class Nomination(_Version):
+    assignee: str = Field(min_length=1, max_length=256)
+
+
+class Decision(_Version):
+    operation: Literal[
+        "claim",
+        "release",
+        "escalate",
+        "review",
+        "resolve",
+        "reopen",
+        "waive",
+        "withdraw",
+        "reassign",
+        "takeover",
+    ]
     reason: str = Field(default="", max_length=500)
     assignee: str | None = Field(default=None, min_length=1, max_length=256)
     outcome: Literal["no_action", "risk_accepted", "response_required"] | None = None
+    follow_up_self: bool = Field(default=False, strict=True)
+    follow_up_ticket: str | None = Field(default=None, min_length=1, max_length=96)
     evidence_ref: str | None = Field(default=None, min_length=1, max_length=256)
     command_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
+def investigator(principal: Principal, settings: Settings) -> bool:
+    """名册只缩小已有的调查员角色或探针授权，不授予登录、读案或接单权限。"""
+    subject, tenant = principal.subject, principal.tenant_id
+    if (
+        not tenant
+        or not subject.isprintable()
+        or not subject.strip()
+        or subject != subject.strip()
+        or len(subject) > 256
+    ):
+        return False
+    policy = probe_access_policy()
+    if policy is not None:
+        if not policy.grants_for(principal).investigate:
+            return False
+    elif not principal.has_any_role([ROLE_ANALYST]):
+        return False
+    raw = settings.soc_investigators
+    return raw is None or subject in configured_investigators(raw).get(tenant, frozenset())
+
+
+def investigate_scope(principal: Principal) -> frozenset[str] | None:
+    return grants(principal) if investigator(principal, get_settings()) else frozenset()
+
+
 def permission(table, tenant, devices):
+    if devices is None:
+        return true()
+    if not devices or tenant is None:
+        return false()
     if table is Cross:
-        return readable(table.observation_ids, tenant, devices)
+        return and_(
+            identity_readable(table.identity_scope, devices),
+            readable(table.observation_ids, tenant, devices),
+        )
     return table.device_id.in_(devices)
 
 
@@ -349,7 +405,25 @@ def projection(table, stmt, tenant, investigate):
         last.c.owner if table is Urgent else case((current, last.c.owner), else_=table.work_owner)
     )
     assignee = case((last.c.state == "escalated", last.c.details["assignee"].astext))
-    allowed = permission(table, tenant, investigate) if investigate else False
+    sender = case(
+        (
+            last.c.state == "escalated",
+            func.coalesce(last.c.details["from_owner"].astext, last.c.actor),
+        )
+    )
+    review_outcome = case(
+        (
+            current & (last.c.state == "reviewed") & (last.c.operation == "review"),
+            last.c.details["outcome"].astext,
+        )
+    )
+    reviewer = case(
+        (
+            current & (last.c.state == "reviewed") & (last.c.operation == "review"),
+            last.c.actor,
+        )
+    )
+    allowed = permission(table, tenant, investigate)
     joined = table.__table__.outerjoin(last, true()).outerjoin(duty_lat, true())
     return (
         stmt.select_from(joined).add_columns(
@@ -359,6 +433,11 @@ def projection(table, stmt, tenant, investigate):
             owner.label("owner"),
             case((current, last.c.revision)).label("work_revision"),
             assignee.label("assignee"),
+            sender.label("sender"),
+            review_outcome.label("review_outcome"),
+            reviewer.label("reviewer"),
+            last.c.publication_version.label("prior_version"),
+            last.c.revision.label("prior_revision"),
             required.label("response_required"),
             grade(table).label("level"),
             score(table).label("priority"),
@@ -385,6 +464,7 @@ def view(record, subject, policy):
         "overdue": record.overdue,
         "can_work": record.can_work,
         "risk_level": record.level,
+        "risk_score": record.priority,
         "priority_level": record.level,
         "priority_score": record.priority,
     }
@@ -463,8 +543,267 @@ def _access(principal):
 
 
 def grants(principal):
+    policy = probe_access_policy()
+    if policy is not None:
+        return policy.grants_for(principal).investigate
+    return business_scope.grants(principal)
+
+
+async def _listed_target(db, table, row, subject, settings, *, named: bool) -> bool:
+    """定向交接须能核实名册或探针策略。"""
+    tenant = row.source_tenant_id
+    policy = probe_access_policy()
+    if policy is not None:
+        other = policy.subjects.get(subject)
+        if not other or not other.investigate:
+            return False
+        roster = settings.soc_investigators
+        if roster is not None and subject not in configured_investigators(roster).get(
+            tenant, frozenset()
+        ):
+            return False
+        cond = (
+            table.event_id == row.event_id
+            if table is Urgent
+            else and_(
+                table.incident_id == row.incident_id,
+                table.source_tenant_id == tenant,
+                table.publication_version == row.publication_version,
+            )
+        )
+        return bool(
+            await db.scalar(
+                select(table.incident_id).where(cond, permission(table, tenant, other.investigate))
+            )
+        )
+    roster = settings.soc_investigators
+    if roster is None:
+        if named:
+            return False
+    elif subject not in configured_investigators(roster).get(tenant, frozenset()):
+        return False
+    acl = settings.soc_device_grants
+    if acl is None:
+        return True
+    devices = configured_grants(acl).get((tenant, subject), frozenset())
+    cond = (
+        table.event_id == row.event_id
+        if table is Urgent
+        else and_(
+            table.incident_id == row.incident_id,
+            table.source_tenant_id == tenant,
+            table.publication_version == row.publication_version,
+        )
+    )
+    return bool(
+        devices
+        and await db.scalar(
+            select(table.incident_id).where(cond, permission(table, tenant, devices))
+        )
+    )
+
+
+def _can_nominate(settings: Settings, scope: frozenset[str] | None, policy: Any) -> bool:
+    if policy is not None:
+        return True
+    return settings.soc_investigators is not None and (
+        scope is None or settings.soc_device_grants is not None
+    )
+
+
+async def _operations(db, table, record, subject: str, settings: Settings, policy: Any):
+    """详情与实际提交共用操作判定，交接认领不恢复旧版复核结论。"""
+    if not record.can_work:
+        return [], None
+    state = record.work_state
+    if state == "resolved":
+        return ["reopen"], None
+    actions: list[str] = []
+    assigned = record.assignee if state == "escalated" else record.owner
+    independent = bool(
+        policy and policy.independent_review and record.level in ("high", "critical")
+    )
+    valid_review = state == "reviewed" and record.review_outcome in (
+        "no_action",
+        "response_required",
+        "risk_accepted",
+    )
+    if state == "escalated":
+        if record.sender == subject:
+            actions.extend(("withdraw", "reassign"))
+        elif not assigned or subject == assigned:
+            actions.append("claim")
+    elif not assigned:
+        actions.extend(("claim", "escalate"))
+    elif assigned == subject:
+        if valid_review and not independent:
+            actions.append("resolve")
+        actions.extend(("review", "release", "escalate"))
+    if valid_review and independent and record.reviewer != subject and "resolve" not in actions:
+        actions.append("resolve")
+    if record.response_required and policy is not None and "waive" not in actions:
+        actions.append("waive")
+
+    cause = None
+    if assigned and assigned != subject and subject != record.sender:
+        if record.overdue:
+            cause = "overdue"
+        elif not await _listed_target(
+            db, table, record[0], assigned, settings, named=state == "escalated"
+        ):
+            cause = "assignment_unavailable"
+        if cause:
+            actions.append("takeover")
+    return actions, cause
+
+
+async def detail(db, table, record, principal: Principal) -> dict[str, Any]:
+    settings = get_settings()
+    policy = probe_access_policy()
+    task = view(record, principal.subject, policy)
+    actions, basis = await _operations(db, table, record, principal.subject, settings, policy)
+    can_nominate = _can_nominate(settings, grants(principal), policy)
+    task.update(
+        operations=[op for op in actions if op != "reassign" or can_nominate],
+        can_nominate=can_nominate and bool(set(actions) & {"escalate", "reassign"}),
+        sender=record.sender,
+        takeover_basis=basis,
+        review_outcome=record.review_outcome,
+    )
+    await add_pending(db, record[0], task, principal)
+    if not task["can_work"]:
+        task["operations"] = []
+        task["can_nominate"] = False
+    return task
+
+
+def _check_fields(decision: Decision) -> None:
+    op, reason = decision.operation, decision.reason
+    if (op != "claim" and sum(c.isalnum() for c in reason) < 4) or any(
+        "\x00" in field
+        for field in (
+            reason,
+            decision.assignee or "",
+            decision.command_id or "",
+            decision.evidence_ref or "",
+            decision.follow_up_ticket or "",
+        )
+    ):
+        raise HTTPException(422, "请填写至少四个有效文字或数字的调查依据")
+    if decision.assignee and op not in ("escalate", "reassign"):
+        raise HTTPException(422, "交接对象仅适用于升级或改派")
+    if op == "reassign" and not decision.assignee:
+        raise HTTPException(422, "改派须指定新的接手人")
+    if (op == "review") != (decision.outcome is not None):
+        raise HTTPException(422, "复核须明确给出结论，其他操作不得指定结论")
+    if decision.command_id and op not in ("review", "waive"):
+        raise HTTPException(422, "命令引用仅限复核或豁免操作")
+    if decision.evidence_ref and op != "waive":
+        raise HTTPException(422, "变更依据仅限豁免操作")
+    if op != "resolve" and (decision.follow_up_self or decision.follow_up_ticket):
+        raise HTTPException(422, "后续责任仅用于办结")
+
+
+def _resolution(decision: Decision, subject: str, outcome: str) -> dict[str, Any]:
+    ticket = decision.follow_up_ticket
+    details: dict[str, Any] = dict(outcome=outcome, reviewer=subject)
+    if outcome == "response_required":
+        if not decision.follow_up_self and ticket is None:
+            raise HTTPException(422, "要求处置的调查须明确责任人或后续工单")
+        if decision.follow_up_self:
+            details["follow_up_owner"] = subject
+        if ticket is not None:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{2,95}", ticket) or not re.search(
+                r"[0-9]", ticket
+            ):
+                raise HTTPException(422, "请提供有效的后续工单编号")
+            details["follow_up_ticket"] = ticket
+    elif ticket is not None or decision.follow_up_self:
+        raise HTTPException(422, "当前结论无需后续处置")
+    return details
+
+
+async def _verify_target(db, table, record, principal, settings, policy, target: str) -> None:
+    if (
+        target == principal.subject
+        or target == record.assignee
+        or not _can_nominate(settings, grants(principal), policy)
+        or not await _listed_target(db, table, record[0], target, settings, named=True)
+    ):
+        raise HTTPException(422, "接手人须为另一名在册且具备本案全部设备权限的调查员")
+
+
+async def _load_work_record(db, principal, incident_id: str, request: _Version, *, lock: bool):
+    policy = probe_access_policy()
+    settings = get_settings()
+    tenant = principal.tenant_id
+    if not investigator(principal, settings):
+        raise HTTPException(403, "没有设备调查权限")
     access = _access(principal)
-    return access.investigate if access else frozenset()
+    if policy is not None:
+        if not access or not access.investigate:
+            raise HTTPException(403, "没有设备调查权限")
+        scope: frozenset[str] | None = access.investigate
+        read_scope = access.read
+    else:
+        scope = business_scope.grants(principal)
+        read_scope = scope
+    table = Cross if incident_id.startswith("cdinc-") else Probe
+    if incident_id.startswith("alert-"):
+        table = Urgent
+        if lock:
+            ev_q = select(Event.event_id).where(
+                Event.event_id == incident_id[6:],
+                ref["source_tenant_id"].astext == tenant,
+            )
+            if scope is not None:
+                ev_q = ev_q.where(ref["connector_id"].astext.in_(scope))
+            await db.scalar(ev_q.with_for_update())
+        active = standalone(tenant, read_scope)
+    else:
+        active = current_evidence(table.observation_ids)
+        if lock:
+            lock_q = select(table.incident_id).where(
+                table.incident_id == incident_id,
+                table.source_tenant_id == tenant,
+                active,
+                permission(table, tenant, scope),
+            )
+            if not await db.scalar(lock_q.with_for_update()):
+                raise HTTPException(404, "案件不可访问")
+    conditions = (
+        table.incident_id == incident_id,
+        table.source_tenant_id == tenant,
+        active,
+        permission(table, tenant, scope),
+    )
+    stmt, *_ = projection(
+        table,
+        select(table).where(*conditions).execution_options(populate_existing=True),
+        tenant,
+        scope,
+    )
+    record = (await db.execute(stmt)).first()
+    if record is None or not record.can_work:
+        raise HTTPException(404, "案件不可访问")
+    if (
+        record[0].publication_version != request.publication_version
+        or (record.work_revision or 0) != request.revision
+    ):
+        raise HTTPException(409, "案件或调查状态已变更")
+    return table, record, conditions, scope, access, policy, settings
+
+
+async def verify_nomination(db, principal, incident_id: str, request: Nomination) -> dict[str, str]:
+    """只校验指定的接手人，不提供站点名册枚举。提交时重新加锁核验。"""
+    table, record, _conds, _scope, _access_obj, policy, settings = await _load_work_record(
+        db, principal, incident_id, request, lock=False
+    )
+    actions, _ = await _operations(db, table, record, principal.subject, settings, policy)
+    if not set(actions) & {"escalate", "reassign"}:
+        raise HTTPException(409, "当前状态不允许交接")
+    await _verify_target(db, table, record, principal, settings, policy, request.assignee)
+    return {"assignee": request.assignee}
 
 
 def _required_target(response):
@@ -652,88 +991,21 @@ async def require_response(db, row, details, duties, actor):
 
 
 async def transition(db, principal, incident_id, decision):
-    policy = probe_access_policy()
     tenant, subject = principal.tenant_id, principal.subject
-    access = _access(principal)
-    if not access or not access.investigate:
-        raise HTTPException(403, "没有设备调查权限")
-    scope = access.investigate
-    table = Cross if incident_id.startswith("cdinc-") else Probe
-    if incident_id.startswith("alert-"):
-        table = Urgent
-        await db.scalar(
-            select(Event.event_id)
-            .where(
-                Event.event_id == incident_id[6:],
-                ref["source_tenant_id"].astext == tenant,
-                ref["connector_id"].astext.in_(scope),
-            )
-            .with_for_update()
-        )
-        active = standalone(tenant, access.read)
-    else:
-        active = current_evidence(table.observation_ids)
-    conditions = (
-        table.incident_id == incident_id,
-        table.source_tenant_id == tenant,
-        active,
-        permission(table, tenant, scope),
+    table, record, conditions, scope, access, policy, settings = await _load_work_record(
+        db, principal, incident_id, decision, lock=True
     )
-    # 与发布、撤回共用案件行锁。锁后重新读取操作序号，防止并发领取和旧页面越版提交。
-    query = select(table).where(*conditions)
-    row = await db.scalar(query if table is Urgent else query.with_for_update())
-    if row is None:
-        raise HTTPException(404, "案件不可访问")
+    policy_snapshot = (settings.soc_investigators, settings.soc_device_grants)
+    row = record[0]
     version = row.publication_version
-    recent = await db.scalar(
-        select(Log)
-        .where(
-            Log.source_tenant_id == tenant,
-            Log.incident_id == incident_id,
-            Log.publication_version <= version,
-        )
-        .order_by(Log.publication_version.desc(), Log.revision.desc())
-        .limit(1)
-    )
-    old = recent if recent and recent.publication_version == version else None
-    revision = old.revision if old else 0
-    if version != decision.publication_version or revision != decision.revision:
-        raise HTTPException(409, "案件或调查状态已变更")
-    op, reason = decision.operation, decision.reason
-    if (op != "claim" and sum(c.isalnum() for c in reason) < 4) or any(
-        "\x00" in field
-        for field in (
-            reason,
-            decision.assignee or "",
-            decision.command_id or "",
-            decision.evidence_ref or "",
-        )
-    ):
-        raise HTTPException(422, "请填写至少四个有效文字或数字的调查依据")
-    if (
-        (decision.assignee and op != "escalate")
-        or (decision.outcome and op != "review")
-        or (decision.command_id and op not in ("review", "waive"))
-        or (decision.evidence_ref and op != "waive")
-    ):
-        raise HTTPException(422, "交接对象和复核结论仅限对应操作")
-    if not policy:
-        raise HTTPException(403, "没有设备调查权限")
-
-    async def authorized(name):
-        other = policy.subjects.get(name)
-        return bool(
-            other
-            and other.investigate
-            and await db.scalar(
-                select(table.incident_id).where(
-                    *conditions, permission(table, tenant, other.investigate)
-                )
-            )
-        )
-
-    inherited = row.work_owner if table is not Urgent else recent.owner if recent else None
-    owner = old.owner if old else inherited
+    revision = record.work_revision or 0
+    _check_fields(decision)
+    op = decision.operation
+    allowed, basis = await _operations(db, table, record, subject, settings, policy)
+    if op != "waive" and op not in allowed:
+        raise HTTPException(409, "当前状态或交接对象不允许此操作，请刷新案件")
+    if decision.assignee:
+        await _verify_target(db, table, record, principal, settings, policy, decision.assignee)
     duties = list(
         await db.scalars(
             select(Duty)
@@ -746,42 +1018,49 @@ async def transition(db, principal, incident_id, decision):
             .with_for_update()
         )
     )
-    if any(d.binding.get("device_id") not in scope for d in duties):
+    if scope is not None and any(d.binding.get("device_id") not in scope for d in duties):
         raise HTTPException(403, "需要覆盖全部待处置设备的调查授权")
-    state = old.state if old else ("reopened" if owner or duties else "open")
-    if state == "resolved" and duties:
-        state = "reopened"
-    if recent and recent.state == "escalated":
-        state = "escalated"
-    last = recent.details if recent and (old or state == "escalated") else {}
-    details = {}
-    if op == "claim" and owner is None and state != "resolved":
-        target = last.get("assignee")
-        if state == "escalated" and (
-            subject == last.get("from_owner", recent.actor)
-            or target
-            and subject != target
-            and await authorized(target)
-        ):
-            raise HTTPException(409, "请由其他获授权的接手人领取")
-        owner, state = subject, "investigating"
-    elif op == "reopen" and state == "resolved":
+    recent = await db.scalar(
+        select(Log)
+        .where(
+            Log.source_tenant_id == tenant,
+            Log.incident_id == incident_id,
+            Log.publication_version <= version,
+        )
+        .order_by(Log.publication_version.desc(), Log.revision.desc())
+        .limit(1)
+    )
+    old = recent if recent and recent.publication_version == version else None
+    last = recent.details if recent and (old or record.work_state == "escalated") else {}
+    details: dict[str, Any] = {}
+    if record.work_state == "escalated" or op == "takeover":
+        details.update(
+            previous_owner=record.owner,
+            previous_assignee=record.assignee,
+            previous_sender=record.sender,
+            prior_version=record.prior_version,
+            prior_revision=record.prior_revision,
+        )
+    owner: str | None = subject
+    state = record.work_state
+    if op in ("claim", "withdraw", "takeover"):
+        state = "investigating"
+        if op == "takeover":
+            details["takeover_basis"] = basis
+    elif op == "reopen":
         owner, state = None, "reopened"
-    elif op == "escalate" and state not in ("resolved", "escalated"):
-        if owner and owner != subject and await authorized(owner):
-            raise HTTPException(409, "请由当前负责人升级")
-        target = decision.assignee
-        if target and (target == subject or not await authorized(target)):
-            raise HTTPException(422, "接手人需为其他具备完整调查权限的人员")
-        details.update(from_owner=owner, assignee=target)
+    elif op in ("escalate", "reassign"):
+        details.update(from_owner=subject, assignee=decision.assignee)
         owner, state = None, "escalated"
     elif op == "waive":
+        if policy is None or access is None:
+            raise HTTPException(403, "没有设备调查权限")
         duty = next((d for d in duties if d.command_id == decision.command_id), None)
         if not duty or not decision.evidence_ref:
             raise HTTPException(422, "必须指定待核命令和变更依据")
         if (
             duty.actor == subject
-            or owner == subject
+            or record.owner == subject
             or duty.binding["device_id"] not in access.respond
         ):
             raise HTTPException(403, "需由独立且具备处置权限的调查员确认")
@@ -792,81 +1071,82 @@ async def transition(db, principal, incident_id, decision):
         duty.pending = False
         duties.remove(duty)
         details.update(waived=duty.binding, evidence_ref=decision.evidence_ref)
+        owner = record.owner
         state = "reopened"
-    elif op == "resolve" and state == "reviewed":
-        if (
-            last.get("outcome") not in ("response_required", "no_action", "risk_accepted")
-            or sum(c.isalnum() for c in old.reason) < 4
-        ):
-            raise HTTPException(409, "旧复核依据不足，请重新复核")
-        independent = policy.independent_review and await db.scalar(
-            select(grade(table)).where(*conditions)
-        ) in ("high", "critical")
-        if (independent and old.actor == subject) or (not independent and owner != subject):
+    elif op == "resolve":
+        owner = record.owner
+        independent = bool(
+            policy and policy.independent_review and record.level in ("high", "critical")
+        )
+        if independent and record.reviewer == subject:
             raise HTTPException(409, "请按复核制度由独立复核人或负责人办结")
-        details.update(outcome=last.get("outcome", "legacy"), reviewer=old.actor)
-        if last.get("response"):
-            prior = last["response"]
-            response = await _response(db, row, principal, scope, prior["command_id"])
-            if any(
-                prior.get(key) != response[key]
-                for key in (
-                    "device_id",
-                    "event_id",
-                    "action_id",
-                    "approval_id",
-                    "approval_cycle",
-                    "operations",
-                    "watch_digest",
-                    "target_digest",
-                )
+        if last.get("response") or duties:
+            details.update(outcome=last.get("outcome", record.review_outcome), reviewer=record.reviewer)
+            if last.get("response"):
+                prior = last["response"]
+                response = await _response(db, row, principal, scope, prior["command_id"])
+                if any(
+                    prior.get(key) != response[key]
+                    for key in (
+                        "device_id",
+                        "event_id",
+                        "action_id",
+                        "approval_id",
+                        "approval_cycle",
+                        "operations",
+                        "watch_digest",
+                        "target_digest",
+                    )
+                ):
+                    raise HTTPException(409, "命令或审批绑定已变更")
+                details["response"] = response
+            if last.get("outcome") == "response_required" and not details.get("response", {}).get(
+                "effective"
             ):
-                raise HTTPException(409, "命令或审批绑定已变更")
-            details["response"] = response
-        if last.get("outcome") == "response_required" and not details.get("response", {}).get(
-            "effective"
-        ):
+                raise HTTPException(409, "需等待对应命令执行成功并取得有效的后续复核")
+            if duties:
+                if last.get("outcome") != "response_required" or not any(
+                    duty.command_id == details.get("response", {}).get("command_id")
+                    for duty in duties
+                ):
+                    raise HTTPException(409, "仍有待核实的处置要求")
+                proofs = []
+                for duty in duties:
+                    proof = (
+                        details["response"]
+                        if duty.command_id == details["response"]["command_id"]
+                        else await _response(db, row, principal, scope, duty.command_id)
+                    )
+                    if not proof["effective"] or binding(proof) != duty.binding:
+                        raise HTTPException(409, "待核命令未满足冻结审批或持续效果")
+                    proofs.append(proof)
+                if len(proofs) > 1:
+                    details["verified_responses"] = [
+                        p for p in proofs if p["command_id"] != details["response"]["command_id"]
+                    ]
+                for duty in duties:
+                    duty.pending = False
+                duties.clear()
+        elif policy is not None and record.review_outcome == "response_required":
             raise HTTPException(409, "需等待对应命令执行成功并取得有效的后续复核")
-        if duties:
-            if last.get("outcome") != "response_required" or not any(
-                duty.command_id == details["response"]["command_id"] for duty in duties
-            ):
-                raise HTTPException(409, "仍有待核实的处置要求")
-            proofs = []
-            for duty in duties:
-                proof = (
-                    details["response"]
-                    if duty.command_id == details["response"]["command_id"]
-                    else await _response(db, row, principal, scope, duty.command_id)
-                )
-                if not proof["effective"] or binding(proof) != duty.binding:
-                    raise HTTPException(409, "待核命令未满足冻结审批或持续效果")
-                proofs.append(proof)
-            if len(proofs) > 1:
-                details["verified_responses"] = [
-                    p for p in proofs if p["command_id"] != details["response"]["command_id"]
-                ]
-            for duty in duties:
-                duty.pending = False
-            duties.clear()
+        else:
+            details.update(_resolution(decision, subject, record.review_outcome))
         state = "resolved"
-    elif owner != subject or state == "resolved":
-        raise HTTPException(409, "请先领取当前案件")
     elif op == "release":
         owner, state = None, "open"
-    elif op == "review" and state in ("investigating", "reopened", "reviewed"):
-        # 旧客户端只有文字，记录为未分类，不把它解释为明确的“无需处置”。
-        outcome = decision.outcome or "legacy"
-        if outcome == "response_required" and not decision.command_id:
-            raise HTTPException(422, "要求处置时必须引用命令")
-        if decision.command_id:
-            details["response"] = await _response(db, row, principal, scope, decision.command_id)
-        if outcome == "response_required" and (
-            not details["response"]["operations"]
-            or not set(details["response"]["operations"])
-            <= {"ISOLATE_HOST", "RELEASE_HOST_ISOLATION", "UPDATE_WATCH_DIRS"}
-        ):
-            raise HTTPException(422, "此操作无可验证的持续效果，只可用作调查记录")
+    elif op == "review":
+        outcome = decision.outcome
+        if policy is not None:
+            if outcome == "response_required" and not decision.command_id:
+                raise HTTPException(422, "要求处置时必须引用命令")
+            if decision.command_id:
+                details["response"] = await _response(db, row, principal, scope, decision.command_id)
+            if outcome == "response_required" and (
+                not details["response"]["operations"]
+                or not set(details["response"]["operations"])
+                <= {"ISOLATE_HOST", "RELEASE_HOST_ISOLATION", "UPDATE_WATCH_DIRS"}
+            ):
+                raise HTTPException(422, "此操作无可验证的持续效果，只可用作调查记录")
         details["outcome"] = outcome
         state = "reviewed"
     else:
@@ -874,12 +1154,15 @@ async def transition(db, principal, incident_id, decision):
     if op == "review":
         if duties and details["outcome"] != "response_required":
             raise HTTPException(409, "已有待核实的处置要求")
-        if details["outcome"] == "response_required":
+        if policy is not None and details["outcome"] == "response_required":
             await require_response(db, row, details, duties, subject)
-    details["response_required"] = bool(duties)
+    if duties or policy is not None:
+        details["response_required"] = bool(duties)
     if duties:
         details["required_target"] = _required_target(duties[0].binding)
         details["required_commands"] = [d.command_id for d in duties]
+    if table is not Urgent and op != "waive":
+        row.work_owner = owner
     db.add(
         Log(
             source_tenant_id=tenant,
@@ -890,7 +1173,7 @@ async def transition(db, principal, incident_id, decision):
             actor=subject,
             owner=owner,
             state=state,
-            reason=reason,
+            reason=decision.reason,
             details=details,
             created_at=datetime.now(UTC),
         )
@@ -903,12 +1186,20 @@ async def transition(db, principal, incident_id, decision):
             Event.event_id == row.event_id,
             Event.investigation_version == version,
             ref["source_tenant_id"].astext == tenant,
-            ref["connector_id"].astext.in_(scope),
+            *(
+                (ref["connector_id"].astext.in_(scope),)
+                if scope is not None
+                else ()
+            ),
         )
+    now = get_settings()
     if (
         not await db.scalar(check)
         or _access(principal) != access
         or policy != probe_access_policy()
+        or grants(principal) != scope
+        or not investigator(principal, now)
+        or policy_snapshot != (now.soc_investigators, now.soc_device_grants)
     ):
-        raise HTTPException(409, "设备授权或证据已变更")
+        raise HTTPException(409, "设备授权、名册或证据已变更")
     return {"state": state, "revision": revision + 1, "publication_version": version}

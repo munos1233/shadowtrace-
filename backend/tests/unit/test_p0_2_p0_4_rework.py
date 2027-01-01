@@ -250,11 +250,18 @@ async def test_100_refresh_reassign_and_resolve_once(timeline_db, tmp_path, monk
         event.row_version += 1
     await db.kw["bind"].dispose()
     refreshed = await alert(db, reader)
-    assert refreshed["work"] == original["work"] and refreshed["publication_version"] == 1
-    for op, kw in [("resolve", {}), ("review", dict(outcome="no_action")), ("review", {})]:
+    assert (
+        refreshed["work"] == original["work"]
+        and refreshed["publication_version"] == original["publication_version"]
+    )
+    for op, kw, code in [
+        ("resolve", {}, 409),
+        ("review", dict(outcome="no_action"), 409),
+        ("review", {}, 422),
+    ]:
         with pytest.raises(HTTPException) as e:
             await act(db, reader, refreshed, op, **kw)
-        assert e.value.status_code == 409
+        assert e.value.status_code == code
     async with db() as session, session.begin():
         event = await session.get(m.SecurityEvent, "event-sample")
         event.raw_alert_snapshot = {"changed": True}
@@ -315,7 +322,25 @@ async def test_100_refresh_reassign_and_resolve_once(timeline_db, tmp_path, monk
         event.severity = "high"
     fresh = await alert(db, successor)
     assert fresh["work"]["state"] == "reopened" and not fresh["work"]["response_required"]
-    await act(db, successor, fresh, "review")
+    with pytest.raises(HTTPException) as missing_outcome:
+        await act(db, successor, fresh, "review")
+    assert missing_outcome.value.status_code == 422
+    async with db() as session, session.begin():
+        session.add(
+            m.IncidentWorkLog(
+                source_tenant_id=successor.tenant_id,
+                incident_id=fresh["incident_id"],
+                publication_version=fresh["publication_version"],
+                revision=fresh["work"]["revision"] + 1,
+                actor=successor.subject,
+                owner=successor.subject,
+                state="reviewed",
+                operation="review",
+                reason="历史无结论复核记录",
+                details={"outcome": "legacy"},
+                created_at=datetime.now(UTC),
+            )
+        )
     with pytest.raises(HTTPException) as e:
         await act(db, successor, await alert(db, successor), "resolve")
     assert e.value.status_code == 409
@@ -371,8 +396,9 @@ async def test_migration_unfulfilled_closure_preview_and_repair(
     cid = "alert-event-sample"
     async with db() as session, session.begin():
         event = await session.get(m.SecurityEvent, "event-sample")
-        event.row_version = 2
-        review = await session.get(m.IncidentWorkLog, ("ohos", cid, 1, 2))
+        ver = event.investigation_version
+        event.row_version = ver + 1
+        review = await session.get(m.IncidentWorkLog, ("ohos", cid, ver, 2))
         details = {"outcome": "no_action"}
         if legacy in ("different_approval", "fulfilled"):
             proof = {**review.details["response"], "effective": True}
@@ -386,7 +412,7 @@ async def test_migration_unfulfilled_closure_preview_and_repair(
             m.IncidentWorkLog(
                 source_tenant_id="ohos",
                 incident_id=cid,
-                publication_version=2,
+                publication_version=ver + 1,
                 revision=1,
                 actor="reader",
                 owner="reader",
@@ -760,7 +786,9 @@ async def test_conflict_while_assigned_to_successor(timeline_db, tmp_path, monke
     reader, successor, *_ = await prepare(db, tmp_path, monkeypatch)
     cid = "alert-event-sample"
     async with db() as session, session.begin():
-        review = await session.get(m.IncidentWorkLog, ("ohos", cid, 1, 2))
+        event = await session.get(m.SecurityEvent, "event-sample")
+        ver = event.investigation_version
+        review = await session.get(m.IncidentWorkLog, ("ohos", cid, ver, 2))
         proof = {**review.details["response"], "effective": True}
         duty = await session.get(m.IncidentObligation, ("ohos", "cmd-sample"))
         duty.pending = False
@@ -768,7 +796,7 @@ async def test_conflict_while_assigned_to_successor(timeline_db, tmp_path, monke
             m.IncidentWorkLog(
                 source_tenant_id="ohos",
                 incident_id=cid,
-                publication_version=1,
+                publication_version=ver,
                 revision=3,
                 actor="reader",
                 owner="reader",
@@ -778,7 +806,6 @@ async def test_conflict_while_assigned_to_successor(timeline_db, tmp_path, monke
                 details={"outcome": "response_required", "response": proof},
             )
         )
-        event = await session.get(m.SecurityEvent, "event-sample")
         event.raw_alert_snapshot = {"changed": True}
     await act(db, reader, await alert(db, reader), "escalate", assignee="next")
     async with db() as session, session.begin():

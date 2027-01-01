@@ -272,7 +272,7 @@ async def test_urgent_replay_scope_snapshot_and_export(timeline_db, harness):
         assert second["export_rows"][0]["state"] == "escalated"
         assert (await cli.get(next_page + "&risk=high")).status_code == 409
         assert (await cli.get(path)).json()["queue_order"] == second["queue_order"]
-        claim = decision(second["alerts"][0], "claim")
+        claim = decision(second["alerts"][0], "withdraw")
         statuses = await asyncio.gather(*(cli.post(action, json=claim) for _ in range(2)))
         assert sorted(r.status_code for r in statuses) == [200, 409]
         # 普通行更新保留领取状态。实际证据更正才使旧页面失效。

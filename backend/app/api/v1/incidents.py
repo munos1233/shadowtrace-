@@ -303,7 +303,7 @@ def _build_incident_plans(
     *,
     tenant: str,
     devices: frozenset[str] | None,
-    investigate: frozenset[str],
+    investigate: frozenset[str] | None,
     matches: Any,
     device: str | None,
     account: str | None,
@@ -467,7 +467,7 @@ async def list_incidents(
     if (queue_snapshot or export_page) and not priority:
         raise HTTPException(422, "快照和导出仅用于调查队列")
     start = min((page - 1) * page_size, 2**31 - 1 - page_size)
-    investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
+    investigate = work.investigate_scope(principal)
     if since and until and since > until:
         raise HTTPException(422, "起始时间晚于结束时间")
     if any(
@@ -639,7 +639,7 @@ async def list_incidents(
         alert_payloads = await _alert_payloads_in_session(session, alert_rows) if priority else []
         if priority:
             _check_scope(principal, scope)
-            if principal.has_any_role([ROLE_ANALYST]) and work.grants(principal) != investigate:
+            if work.investigate_scope(principal) != investigate:
                 raise HTTPException(403, "调查权限已变更")
             session.expunge_all()
             await session.commit()
@@ -1076,16 +1076,26 @@ async def get_file_activity_evidence(
 
 
 async def _detail(db, table, query, principal):
-    investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
+    investigate = work.investigate_scope(principal)
     query, *_ = work.projection(table, query, principal.tenant_id, investigate)
     result = (await db.execute(query)).first()
     if not result:
         return None
     item = result[0]
-    task = work.view(result, principal.subject, probe_access_policy())
+    task = await work.detail(db, table, result, principal)
     task["history"] = await work.history(db, item)
-    await work.add_pending(db, item, task, principal)
     return item, task
+
+
+@router.post("/incidents/{incident_id}/work-assignee")
+async def verify_assignee(
+    incident_id: str,
+    nomination: work.Nomination,
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+) -> dict[str, str]:
+    async with session_factory() as db, db.begin():
+        return await work.verify_nomination(db, principal, incident_id, nomination)
 
 
 @router.post("/incidents/{incident_id}/work")
