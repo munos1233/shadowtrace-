@@ -9,7 +9,7 @@
 */
 
 import { assessed } from "../../utils/assessment";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { Table, Button, Tag, Tooltip, Typography, Space } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { ExperimentOutlined } from "@ant-design/icons";
@@ -31,7 +31,13 @@ import {
 import InvestigationTaskBadge from "./InvestigationTaskBadge";
 import { isTerminalTaskState } from "../../utils/investigationTaskTracking";
 
+type SortColumn = "created_at" | "risk_score" | "severity";
+type SortOrder = "asc" | "desc";
+
 export interface EventTableProps {
+  sortBy?: SortColumn;
+  sortOrder?: SortOrder;
+  onSort: (field?: SortColumn, order?: SortOrder) => void;
   items: EventListItem[];
   loading: boolean;
   total: number;
@@ -54,11 +60,18 @@ export default function EventTable({
   page,
   pageSize,
   onPageChange,
+  sortBy,
+  sortOrder,
+  onSort,
   onTriggerInvestigation,
   triggeringIds,
   tracksByEventId,
   onRowClick,
 }: EventTableProps) {
+  const sorting = useCallback((column: SortColumn) => ({
+    sorter: true,
+    sortOrder: sortBy !== column ? null : sortOrder === "asc" ? "ascend" as const : "descend" as const,
+  }), [sortBy, sortOrder]);
   const columns: ColumnsType<EventListItem> = useMemo(
     () => [
       {
@@ -105,12 +118,7 @@ export default function EventTable({
         render: (severity: EventListItem["severity"]) => (
           <SeverityTag severity={severity} />
         ),
-        sorter: (a, b) => {
-          const order = { low: 0, medium: 1, high: 2, critical: 3 };
-          return (
-            (order[a.severity] ?? 0) - (order[b.severity] ?? 0)
-          );
-        },
+        ...sorting("severity"),
       },
       {
         title: "状态（本地）",
@@ -177,8 +185,7 @@ export default function EventTable({
         key: "risk_score",
         width: 90,
         align: "right" as const,
-        sorter: (a, b) => (assessed(a.assessment_score, a.risk_score) ?? -1)
-          - (assessed(b.assessment_score, b.risk_score) ?? -1),
+        ...sorting("risk_score"),
         render: (_, record) => {
           const score = assessed(record.assessment_score, record.risk_score);
           if (score === undefined) return <Typography.Text type="secondary">未评估</Typography.Text>;
@@ -222,11 +229,7 @@ export default function EventTable({
           ) : (
             <Typography.Text type="secondary">—</Typography.Text>
           ),
-        sorter: (a, b) => {
-          const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
-          const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
-          return ta - tb;
-        },
+        ...sorting("created_at"),
       },
       {
         title: "操作",
@@ -269,7 +272,7 @@ export default function EventTable({
         },
       },
     ],
-    [onRowClick, onTriggerInvestigation, triggeringIds, tracksByEventId],
+    [onRowClick, onTriggerInvestigation, triggeringIds, tracksByEventId, sorting],
   );
 
   return (
@@ -289,7 +292,17 @@ export default function EventTable({
         showQuickJumper: true,
         showTotal: (t) => `共 ${t} 条`,
         pageSizeOptions: ["10", "20", "50"],
-        onChange: (p, ps) => onPageChange(p, ps),
+      }}
+      onChange={(paging, _filters, sorter, extra) => {
+        if (extra.action === "paginate") {
+          onPageChange(paging.current ?? 1, paging.pageSize ?? pageSize);
+        } else if (extra.action === "sort" && !Array.isArray(sorter)) {
+          const field = sorter.columnKey;
+          if (!sorter.order) onSort();
+          else if (field === "severity" || field === "created_at" || field === "risk_score") {
+            onSort(field, sorter.order === "ascend" ? "asc" : "desc");
+          }
+        }
       }}
       onRow={(record) => ({
         onClick: () => onRowClick?.(record.event_id),

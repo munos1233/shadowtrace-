@@ -14,7 +14,6 @@ from sqlalchemy import (
     case,
     cast,
     column,
-    exists,
     extract,
     false,
     func,
@@ -475,6 +474,20 @@ def _source_scope(scope: Scope) -> list[Any]:
     return [source_filter(scope)] if scope is not None else []
 
 
+def _visible_links(scope: Scope, status: EventStatus | None = None) -> Any:
+    """来源与事件分别授权。只允许可见关联影响 ID、状态命中和是否属于遥测。"""
+    links = (
+        select(SourceEventLink.event_id)
+        .join(Event, Event.event_id == SourceEventLink.event_id)
+        .where(
+            SourceEventLink.source_record_id == SourceObject.source_record_id,
+            event_filter(scope),
+        )
+        .correlate(SourceObject)
+    )
+    return links.where(Event.status == status.value) if status is not None else links
+
+
 def _source_windows(
     filters: BoardFilters, conditions: list[Any], seen: Any, occurrences: Any
 ) -> tuple[Any, ...]:
@@ -539,7 +552,7 @@ def _source_windows(
 def _telemetry_rows(
     scope: Scope, filters: BoardFilters, bucket_start: datetime | None = None
 ) -> Any:
-    """未提升的来源。状态筛选无法匹配遥测，因为它们没有案件状态。"""
+    """没有可见关联事件的来源。遥测没有可见案件状态。"""
     seen = _source_seen()
     name = func.coalesce(_source_field("source_event_name"), SourceObject.source_object_id)
     raw_type = func.coalesce(_source_field("event_type"), "other")
@@ -556,14 +569,7 @@ def _telemetry_rows(
     pid = case((and_(bundle.is_(None), process.is_(None)), _source_field("pid")))
     count = _source_field("window_agg_count")
     occurrences = case((count.op("~")("^[1-9][0-9]{0,9}$"), cast(count, BigInteger)), else_=1)
-    conditions = [
-        *_source_scope(scope),
-        ~exists(
-            select(SourceEventLink.id).where(
-                SourceEventLink.source_record_id == SourceObject.source_record_id
-            )
-        ),
-    ]
+    conditions = [*_source_scope(scope), ~_visible_links(scope).exists()]
     if filters.status is not None:
         conditions.append(false())
     if filters.severity is not None:
@@ -724,25 +730,11 @@ async def list_raw_sources(db: AsyncSession, scope: Scope, filters: BoardFilters
     )
     count = _source_field("window_agg_count")
     occurrences = case((count.op("~")("^[1-9][0-9]{0,9}$"), cast(count, BigInteger)), else_=1)
-    linked_event = (
-        select(SourceEventLink.event_id)
-        .where(SourceEventLink.source_record_id == SourceObject.source_record_id)
-        .order_by(SourceEventLink.id)
-        .limit(1)
-        .scalar_subquery()
-    )
+    links = _visible_links(scope, filters.status)
+    linked_event = links.order_by(SourceEventLink.id).limit(1).scalar_subquery()
     conditions = _source_scope(scope)
     if filters.status is not None:
-        conditions.append(
-            exists(
-                select(SourceEventLink.id)
-                .join(Event, Event.event_id == SourceEventLink.event_id)
-                .where(
-                    SourceEventLink.source_record_id == SourceObject.source_record_id,
-                    Event.status == filters.status.value,
-                )
-            )
-        )
+        conditions.append(links.exists())
     if filters.severity is not None:
         conditions.append(severity == filters.severity.value)
     if filters.event_type is not None:
@@ -763,7 +755,7 @@ async def list_raw_sources(db: AsyncSession, scope: Scope, filters: BoardFilters
         )
         .select_from(table)
         .where(*conditions)
-        .order_by(last.desc(), SourceObject.source_object_id)
+        .order_by(last.desc(), SourceObject.source_object_id, SourceObject.source_record_id)
     )
     rows, total = await _page(db, stmt, filters)
     return RawSourcePage(

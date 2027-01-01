@@ -4,6 +4,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Descriptions,
   Empty,
   Input,
@@ -18,8 +19,9 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import { ReloadOutlined } from "@ant-design/icons";
 import { Link } from "react-router-dom";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { canDecideDetectionGovernance } from "../config/auth";
+import { useGovernancePage, type GovernanceScope } from "../hooks/useGovernancePage";
 import { ApiError } from "../services/apiClient";
 import {
   assessEligibility,
@@ -34,7 +36,6 @@ import {
 } from "../services/detectionGovernanceApi";
 import type {
   DetectionCandidate,
-  SequenceWeakContext,
   DetectionEvaluationArtifact,
   DetectionGovernanceDecision,
   DetectionGovernanceEligibility,
@@ -74,7 +75,7 @@ function describeLoadFailure(err: unknown): string {
     if (err.status === 403 || isForbiddenError(err)) return "影子制品需要租户治理授权，设备范围访问不开放全局制品。";
     return err.message || "加载失败";
   }
-  return "请确认 confined 相对路径位于 data/evaluation 下。";
+  return err instanceof Error ? err.message : "请确认制品相对路径位于 data/evaluation 下。";
 }
 
 function formatRate(value: number | null | undefined): string {
@@ -84,24 +85,187 @@ function formatRate(value: number | null | undefined): string {
   return `${Math.round(value * 100)}%`;
 }
 
+interface LoadedArtifact {
+  artifact: DetectionEvaluationArtifact;
+  path: string;
+  generation: number;
+  scope: GovernanceScope;
+}
+
 export default function DetectionGovernancePage() {
   const [artifactPath, setArtifactPath] = useState(DEFAULT_ARTIFACT_PATH);
-  const [manifestPath, setManifestPath] = useState(DEFAULT_THRESHOLD_MANIFEST_PATH);
-  const [loadedPath, setLoadedPath] = useState<string | null>(null);
-  const [artifact, setArtifact] = useState<DetectionEvaluationArtifact | null>(null);
-  const [tenantId, setTenantId] = useState("");
-  const [eligibility, setEligibility] = useState<DetectionGovernanceEligibility | null>(
-    null,
-  );
-  const [gate, setGate] = useState<DetectionGovernancePromotionGate | null>(null);
-  const [decisions, setDecisions] = useState<DetectionGovernanceDecision[]>([]);
-  const [candidates, setCandidates] = useState<DetectionCandidate[]>([]);
-  const [weakContexts, setWeakContexts] = useState<SequenceWeakContext[]>([]);
-  const [promotions, setPromotions] = useState<DetectionPromotionRecord[]>([]);
-  const [reasonNote, setReasonNote] = useState("");
+  const [loaded, setLoaded] = useState<LoadedArtifact | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [relatedError, setRelatedError] = useState<string | null>(null);
+  const active = useRef<AbortController>();
+  const delay = useRef<number>();
+  const selectedPath = useRef(DEFAULT_ARTIFACT_PATH);
+  const generation = useRef(0);
+
+  const clear = useCallback((error: string | null = null) => {
+    window.clearTimeout(delay.current);
+    active.current?.abort();
+    setLoaded(null);
+    setLoadError(error);
+    setLoading(false);
+  }, []);
+  const invalidate = useCallback(() => clear("授权范围已变化，已清空旧结果，请重新加载。"), [clear]);
+
+  const loadArtifact = useCallback(async () => {
+    clear();
+    const path = selectedPath.current.trim();
+    if (!path || document.hidden) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    setLoading(true);
+    try {
+      const response = await getEvaluationArtifactByPath(path, signal);
+      if (signal.aborted) return;
+      const { artifact, path: canonical } = response.data;
+      const stamp = response.headers?.["x-soc-scope"];
+      if (typeof stamp !== "string" || !/^v1\.[a-f0-9]{64}$/.test(stamp)) return invalidate();
+      if (!artifact?.tenant_id || !canonical) throw new Error("制品缺少组织或路径。");
+      setLoaded({
+        artifact,
+        path: canonical,
+        generation: ++generation.current,
+        scope: {
+          tenantId: artifact.tenant_id,
+          packageId: packageIdFrom(artifact),
+          stamp, signal, invalidate,
+        },
+      });
+    } catch (err: unknown) {
+      if (!signal.aborted) setLoadError(describeLoadFailure(err));
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [clear, invalidate]);
+
+  useEffect(() => {
+    const visibility = () => {
+      if (document.hidden) clear();
+      else void loadArtifact();
+    };
+    document.addEventListener("visibilitychange", visibility);
+    void loadArtifact();
+    return () => {
+      window.clearTimeout(delay.current);
+      active.current?.abort();
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [clear, loadArtifact]);
+
+  const artifact = loaded?.artifact;
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <div>
+        <Typography.Title level={3} style={{ marginBottom: 4 }}>
+          影子治理
+        </Typography.Title>
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+          加载评测制品、记录治理决策，并在门禁通过后升进影子候选。批准不等于升进。
+        </Typography.Paragraph>
+      </div>
+
+      {loadError && (
+        <Alert
+          type="error"
+          showIcon
+          message={loadError?.includes("无权") || loadError?.includes("授权") ? "当前账号无权查看影子治理" : "制品加载失败"}
+          description={loadError}
+          action={
+            <Button data-testid="detection-governance-retry" onClick={() => void loadArtifact()}>
+              重试
+            </Button>
+          }
+        />
+      )}
+
+      <Card title="制品" size="small">
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input
+            aria-label="制品相对路径"
+            value={artifactPath}
+            onChange={(event) => {
+              clear();
+              selectedPath.current = event.target.value;
+              setArtifactPath(event.target.value);
+              delay.current = window.setTimeout(() => void loadArtifact(), 300);
+            }}
+            onPressEnter={() => void loadArtifact()}
+            style={{ width: 420 }}
+          />
+          <Button
+            type="primary"
+            icon={<ReloadOutlined />}
+            loading={loading}
+            onClick={() => void loadArtifact()}
+            data-testid="load-artifact"
+          >
+            加载
+          </Button>
+        </Space>
+        {artifact ? (
+          <Descriptions
+            size="small"
+            column={{ xs: 1, sm: 2, lg: 3 }}
+            bordered
+            data-testid="artifact-summary"
+          >
+            <Descriptions.Item label="路径">{loaded?.path}</Descriptions.Item>
+            <Descriptions.Item label="evaluation_id">
+              {artifact.evaluation_id}
+            </Descriptions.Item>
+            <Descriptions.Item label="tenant_id">{artifact.tenant_id}</Descriptions.Item>
+            <Descriptions.Item label="策略包">{packageIdFrom(artifact) ?? "未绑定"}</Descriptions.Item>
+            <Descriptions.Item label="status">{artifact.status}</Descriptions.Item>
+            <Descriptions.Item label="gate">
+              {artifact.gate?.verdict ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="pass_rate">
+              {formatRate(artifact.aggregates?.pass_rate)}
+            </Descriptions.Item>
+            <Descriptions.Item label="case_count">
+              {artifact.aggregates?.case_count ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="reason_codes">
+              {(artifact.gate?.reason_codes ?? []).join(", ") || "—"}
+            </Descriptions.Item>
+          </Descriptions>
+        ) : (
+          !loading && <Empty description="尚未加载制品" />
+        )}
+      </Card>
+
+      {loaded && <GovernanceTables key={loaded.generation} {...loaded} />}
+    </Space>
+  );
+}
+
+function GovernanceTables({ artifact, path: loadedPath, scope }: LoadedArtifact) {
+  const [manifestPath, setManifestPath] = useState(DEFAULT_THRESHOLD_MANIFEST_PATH);
+  const [eligibility, setEligibility] = useState<DetectionGovernanceEligibility | null>(null);
+  const [gate, setGate] = useState<DetectionGovernancePromotionGate | null>(null);
+  const [allPackages, setAllPackages] = useState(false);
+  const decisions = useGovernancePage(scope, "决策", 20, listGovernanceDecisions, allPackages);
+  const candidates = useGovernancePage(scope, "候选", 50, listDetectionCandidates);
+  const promotions = useGovernancePage(scope, "升进", 20, listPromotions, allPackages);
+  const weakContexts = candidates.data?.weak_contexts ?? [];
+  const { tenantId, signal } = scope;
+  const { reload: reloadDecisions } = decisions;
+  const { reload: reloadPromotions } = promotions;
+  const { reload: reloadCandidates } = candidates;
+
+  const refresh = useCallback((written: "decision" | "promotion") => {
+    setGate(null);
+    reloadDecisions(written === "decision");
+    reloadCandidates();
+    reloadPromotions(written === "promotion");
+  }, [reloadDecisions, reloadCandidates, reloadPromotions]);
+
+  const [reasonNote, setReasonNote] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [promotingId, setPromotingId] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<DetectionGovernanceDecision | null>(
@@ -110,79 +274,30 @@ export default function DetectionGovernancePage() {
   const [revokeReason, setRevokeReason] = useState("");
   const [revokeSubmitting, setRevokeSubmitting] = useState(false);
   const [canDecide, setCanDecide] = useState(() => canDecideDetectionGovernance());
-
-  const loadRelated = useCallback(
-    async (tenant: string, packageId?: string) => {
-      if (!tenant) {
-        setDecisions([]);
-        setCandidates([]);
-        setWeakContexts([]);
-        setPromotions([]);
-        setRelatedError(null);
-        return;
-      }
-      try {
-        const [decisionRes, candidateRes, promotionRes] = await Promise.all([
-          listGovernanceDecisions({ tenant_id: tenant }),
-          listDetectionCandidates({ tenant_id: tenant, package_id: packageId }),
-          listPromotions({ tenant_id: tenant }),
-        ]);
-        setDecisions(decisionRes.data.items);
-        setCandidates(candidateRes.data.items);
-        setWeakContexts(candidateRes.data.weak_contexts ?? []);
-        setPromotions(promotionRes.data.items);
-        setRelatedError(null);
-      } catch (err: unknown) {
-        setDecisions([]);
-        setCandidates([]);
-        setWeakContexts([]);
-        setPromotions([]);
-        setRelatedError(describeLoadFailure(err));
-      }
-    },
-    [],
-  );
-
-  const loadArtifact = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    setRelatedError(null);
-    setEligibility(null);
-    setGate(null);
-    try {
-      const response = await getEvaluationArtifactByPath(artifactPath.trim());
-      const nextArtifact = response.data.artifact;
-      setArtifact(nextArtifact);
-      setLoadedPath(response.data.path);
-      setTenantId(nextArtifact.tenant_id);
-      await loadRelated(nextArtifact.tenant_id, packageIdFrom(nextArtifact));
-    } catch (err: unknown) {
-      setArtifact(null);
-      setLoadedPath(null);
-      setLoadError(describeLoadFailure(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [artifactPath, loadRelated]);
-
-  useEffect(() => {
-    void loadArtifact();
-  }, [loadArtifact]);
+  const busy = actionBusy || revokeSubmitting || promotingId != null;
 
   const handleForbidden = useCallback((err: unknown): boolean => {
-    if (!isForbiddenError(err)) {
+    if (err instanceof ApiError && (err.status === 401 || err.details?.reason === "tenant_scope_denied")) {
+      scope.invalidate();
+      return true;
+    }
+    if (!isForbiddenError(err) && !(err instanceof ApiError && err.status === 403)) {
       return false;
     }
+    setRevokeTarget(null);
+    setRevokeReason("");
     setCanDecide(false);
     message.error("当前账号无权操作影子治理，已隐藏写操作按钮");
     return true;
-  }, []);
+  }, [scope]);
 
   const handleAssess = useCallback(async () => {
     if (!artifact) {
       return;
     }
     setActionBusy(true);
+    setEligibility(null);
+    setGate(null);
     try {
       const [eligibilityRes, gateRes] = await Promise.all([
         assessEligibility({
@@ -191,18 +306,20 @@ export default function DetectionGovernancePage() {
         }),
         evaluatePromotionGate({ artifact }),
       ]);
+      if (signal.aborted) return;
       setEligibility(eligibilityRes.data);
       setGate(gateRes.data);
     } catch (err: unknown) {
-      if (!handleForbidden(err) && err instanceof ApiError) {
+      if (signal.aborted || handleForbidden(err)) return;
+      if (err instanceof ApiError) {
         message.error(err.message || err.error_code || "资格评估失败");
-      } else if (!handleForbidden(err)) {
+      } else {
         message.error("资格评估失败");
       }
     } finally {
       setActionBusy(false);
     }
-  }, [artifact, handleForbidden, manifestPath]);
+  }, [artifact, handleForbidden, signal, manifestPath]);
 
   const handleDecide = useCallback(
     async (decision: "approve" | "reject") => {
@@ -222,33 +339,25 @@ export default function DetectionGovernancePage() {
           threshold_manifest_path:
             decision === "approve" ? manifestPath.trim() : undefined,
         });
+        if (signal.aborted) return;
         message.success(decision === "approve" ? "已批准" : "已驳回");
-        if (tenantId) {
-          await loadRelated(tenantId, packageIdFrom(artifact));
-        }
+        refresh("decision");
       } catch (err: unknown) {
-        if (!handleForbidden(err) && err instanceof ApiError) {
+        if (signal.aborted || handleForbidden(err)) return;
+        if (err instanceof ApiError) {
           message.error(err.message || err.error_code || "决策失败");
-        } else if (!handleForbidden(err)) {
+        } else {
           message.error("决策失败");
         }
       } finally {
         setActionBusy(false);
       }
     },
-    [
-      artifact,
-      handleForbidden,
-      loadedPath,
-      loadRelated,
-      manifestPath,
-      reasonNote,
-      tenantId,
-    ],
+    [handleForbidden, loadedPath, refresh, signal, manifestPath, reasonNote],
   );
 
   const handleRevoke = useCallback(async () => {
-    if (!revokeTarget || !tenantId) {
+    if (!revokeTarget || !tenantId || busy || !canDecide || signal.aborted) {
       return;
     }
     if (!revokeReason.trim()) {
@@ -262,24 +371,26 @@ export default function DetectionGovernancePage() {
         tenantId,
         revokeReason.trim(),
       );
+      if (signal.aborted) return;
       message.success("决策已撤销");
       setRevokeTarget(null);
       setRevokeReason("");
-      await loadRelated(tenantId, packageIdFrom(artifact));
+      refresh("decision");
     } catch (err: unknown) {
-      if (!handleForbidden(err) && err instanceof ApiError) {
+      if (signal.aborted || handleForbidden(err)) return;
+      if (err instanceof ApiError) {
         message.error(err.message || err.error_code || "撤销失败");
-      } else if (!handleForbidden(err)) {
+      } else {
         message.error("撤销失败");
       }
     } finally {
       setRevokeSubmitting(false);
     }
-  }, [artifact, handleForbidden, loadRelated, revokeReason, revokeTarget, tenantId]);
+  }, [busy, canDecide, handleForbidden, refresh, signal, revokeReason, revokeTarget, tenantId]);
 
   const handlePromote = useCallback(
     async (candidateId: string) => {
-      if (!loadedPath || !tenantId) {
+      if (!loadedPath || !tenantId || busy || !canDecide || signal.aborted) {
         return;
       }
       setPromotingId(candidateId);
@@ -289,15 +400,16 @@ export default function DetectionGovernancePage() {
           candidate_detection_id: candidateId,
           artifact_path: loadedPath,
         });
+        if (signal.aborted) return;
         const projectionError = result.data.context_projection_error;
         if (projectionError) {
           message.warning(`升进上下文投影失败：${projectionError.message || projectionError.reason}`);
         } else {
           message.success(`升进已提交（${result.data.status}）`);
         }
-        await loadRelated(tenantId, packageIdFrom(artifact));
+        refresh("promotion");
       } catch (err: unknown) {
-        if (handleForbidden(err)) {
+        if (signal.aborted || handleForbidden(err)) {
           return;
         }
         if (err instanceof ApiError) {
@@ -311,12 +423,19 @@ export default function DetectionGovernancePage() {
         setPromotingId(null);
       }
     },
-    [artifact, handleForbidden, loadedPath, loadRelated, tenantId],
+    [busy, canDecide, handleForbidden, loadedPath, refresh, signal, tenantId],
   );
 
   const decisionColumns: ColumnsType<DetectionGovernanceDecision> = useMemo(() => {
     const columns: ColumnsType<DetectionGovernanceDecision> = [
       { title: "决策 ID", dataIndex: "decision_id", key: "decision_id" },
+      {
+        title: "策略包", key: "package",
+        render: (_, row) => {
+          const refs = row.candidate_binding.candidate_refs as { package_id?: string };
+          return refs?.package_id ?? "—";
+        },
+      },
       {
         title: "结论",
         dataIndex: "decision",
@@ -341,6 +460,7 @@ export default function DetectionGovernancePage() {
               type="link"
               size="small"
               danger
+              disabled={busy}
               data-testid={`revoke-${record.decision_id}`}
               onClick={() => {
                 setRevokeTarget(record);
@@ -353,7 +473,7 @@ export default function DetectionGovernancePage() {
       });
     }
     return columns;
-  }, [canDecide]);
+  }, [busy, canDecide]);
 
   const candidateColumns: ColumnsType<DetectionCandidate> = useMemo(() => {
     const columns: ColumnsType<DetectionCandidate> = [
@@ -384,7 +504,7 @@ export default function DetectionGovernancePage() {
         render: (value: boolean) => (value ? "是" : "否"),
       },
     ];
-    if (canDecide) {
+    if (canDecide && scope.packageId) {
       columns.push({
         title: "操作",
         key: "actions",
@@ -398,6 +518,7 @@ export default function DetectionGovernancePage() {
             <Button
               type="link"
               size="small"
+              disabled={busy}
               loading={promotingId === record.candidate_detection_id}
               data-testid={`promote-${record.candidate_detection_id}`}
             >
@@ -408,10 +529,11 @@ export default function DetectionGovernancePage() {
       });
     }
     return columns;
-  }, [canDecide, handlePromote, promotingId]);
+  }, [busy, canDecide, handlePromote, promotingId, scope.packageId]);
 
   const promotionColumns: ColumnsType<DetectionPromotionRecord> = [
     { title: "升进 ID", dataIndex: "promotion_id", key: "promotion_id" },
+    { title: "策略包", dataIndex: "package_id", key: "package_id" },
     {
       title: "Saga",
       dataIndex: "status",
@@ -467,15 +589,6 @@ export default function DetectionGovernancePage() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <div>
-        <Typography.Title level={3} style={{ marginBottom: 4 }}>
-          影子治理
-        </Typography.Title>
-        <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-          加载评测制品、记录治理决策，并在门禁通过后升进影子候选。批准不等于升进。
-        </Typography.Paragraph>
-      </div>
-
       {!canDecide && (
         <Alert
           type="warning"
@@ -484,85 +597,44 @@ export default function DetectionGovernancePage() {
         />
       )}
 
-      {loadError && (
-        <Alert
-          type="error"
-          showIcon
-          message={loadError?.includes("无权") || loadError?.includes("授权") ? "当前账号无权查看影子治理" : "制品加载失败"}
-          description={loadError}
-          action={
-            <Button data-testid="detection-governance-retry" onClick={() => void loadArtifact()}>
-              重试
-            </Button>
-          }
-        />
+      {scope.packageId ? (
+        <Checkbox
+          checked={allPackages}
+          onChange={event => {
+            setRevokeTarget(null);
+            setRevokeReason("");
+            setAllPackages(event.target.checked);
+            reloadDecisions(true);
+            reloadPromotions(true);
+          }}
+        >
+          查看本组织全部策略包的决策和升进记录
+        </Checkbox>
+      ) : (
+        <Alert type="warning" message="制品未绑定策略包，仅显示本组织记录，禁止升进。" />
       )}
-
-      {relatedError && !loadError && (
+      {[decisions, candidates, promotions].map(table => table.error && (
         <Alert
+          key={table.name}
           type="warning"
-          showIcon
           data-testid="related-load-error"
-          message="决策/候选列表加载失败"
-          description={relatedError}
+          message={table.name + "列表加载失败"}
+          description={describeLoadFailure(table.error)}
+          action={<Button onClick={() => table.reload()}>重新获取{table.name}</Button>}
         />
-      )}
-
-      <Card title="制品" size="small">
-        <Space wrap style={{ marginBottom: 12 }}>
-          <Input
-            aria-label="制品相对路径"
-            value={artifactPath}
-            onChange={(event) => setArtifactPath(event.target.value)}
-            style={{ width: 420 }}
-          />
-          <Button
-            type="primary"
-            icon={<ReloadOutlined />}
-            loading={loading}
-            onClick={() => void loadArtifact()}
-            data-testid="load-artifact"
-          >
-            加载
-          </Button>
-        </Space>
-        {artifact ? (
-          <Descriptions
-            size="small"
-            column={{ xs: 1, sm: 2, lg: 3 }}
-            bordered
-            data-testid="artifact-summary"
-          >
-            <Descriptions.Item label="路径">{loadedPath}</Descriptions.Item>
-            <Descriptions.Item label="evaluation_id">
-              {artifact.evaluation_id}
-            </Descriptions.Item>
-            <Descriptions.Item label="tenant_id">{artifact.tenant_id}</Descriptions.Item>
-            <Descriptions.Item label="status">{artifact.status}</Descriptions.Item>
-            <Descriptions.Item label="gate">
-              {artifact.gate?.verdict ?? "—"}
-            </Descriptions.Item>
-            <Descriptions.Item label="pass_rate">
-              {formatRate(artifact.aggregates?.pass_rate)}
-            </Descriptions.Item>
-            <Descriptions.Item label="case_count">
-              {artifact.aggregates?.case_count ?? "—"}
-            </Descriptions.Item>
-            <Descriptions.Item label="reason_codes">
-              {(artifact.gate?.reason_codes ?? []).join(", ") || "—"}
-            </Descriptions.Item>
-          </Descriptions>
-        ) : (
-          !loading && <Empty description="尚未加载制品" />
-        )}
-      </Card>
+      ))}
 
       <Card title="决策" size="small">
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
           <Input
             aria-label="threshold_manifest_path"
             value={manifestPath}
-            onChange={(event) => setManifestPath(event.target.value)}
+            disabled={actionBusy}
+            onChange={(event) => {
+              setEligibility(null);
+              setGate(null);
+              setManifestPath(event.target.value);
+            }}
             placeholder="批准必填：threshold_manifest_path"
           />
           <Input.TextArea
@@ -576,7 +648,7 @@ export default function DetectionGovernancePage() {
             <Button
               onClick={() => void handleAssess()}
               loading={actionBusy}
-              disabled={!artifact}
+              disabled={busy}
               data-testid="assess-eligibility"
             >
               评估资格
@@ -587,7 +659,7 @@ export default function DetectionGovernancePage() {
                   type="primary"
                   onClick={() => void handleDecide("approve")}
                   loading={actionBusy}
-                  disabled={!artifact}
+                  disabled={busy}
                   data-testid="approve-decision"
                 >
                   批准
@@ -596,7 +668,7 @@ export default function DetectionGovernancePage() {
                   danger
                   onClick={() => void handleDecide("reject")}
                   loading={actionBusy}
-                  disabled={!artifact}
+                  disabled={busy}
                   data-testid="reject-decision"
                 >
                   驳回
@@ -634,8 +706,9 @@ export default function DetectionGovernancePage() {
             size="small"
             rowKey="decision_id"
             columns={decisionColumns}
-            dataSource={decisions}
-            pagination={false}
+            dataSource={decisions.data?.items ?? []}
+            loading={decisions.loading}
+            pagination={decisions.pagination}
             locale={{ emptyText: "暂无治理决策" }}
           />
         </Space>
@@ -666,8 +739,9 @@ export default function DetectionGovernancePage() {
           size="small"
           rowKey="candidate_detection_id"
           columns={candidateColumns}
-          dataSource={candidates}
-          pagination={false}
+          dataSource={candidates.data?.items ?? []}
+          loading={candidates.loading}
+          pagination={candidates.pagination}
           locale={{ emptyText: "暂无影子候选" }}
           style={{ marginBottom: 16 }}
         />
@@ -675,8 +749,9 @@ export default function DetectionGovernancePage() {
           size="small"
           rowKey="promotion_id"
           columns={promotionColumns}
-          dataSource={promotions}
-          pagination={false}
+          dataSource={promotions.data?.items ?? []}
+          loading={promotions.loading}
+          pagination={promotions.pagination}
           locale={{ emptyText: "暂无升进 saga 记录" }}
         />
       </Card>

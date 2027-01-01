@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.adapters.source.base import TELEMETRY_TYPE
 from app.core.errors import GuardrailViolationError, ValidationError
 from app.db import models as orm
 from app.models.enums import ConnectorStatus, SourceDisposition, SourceObjectKind
@@ -117,7 +118,7 @@ class _ProjectionRow:
 @dataclass(slots=True)
 class _ConnectorProjectionState:
     connector_id: str
-    object_kind: SourceObjectKind
+    object_kind: str
     status: ConnectorStatus
     last_sync_at: datetime | None
     watermark: dict[str, Any] | None
@@ -546,7 +547,9 @@ class EvidenceProjection:
                 _row_from_orm(
                     row,
                     connectors.get(row.connector_id),
-                    checkpoints.get((row.connector_id, row.source_kind)),
+                    checkpoints.get(
+                        (row.connector_id, _stream(row.source_object_type, row.source_kind))
+                    ),
                 )
                 for row in objects
                 if (row.normalized or {}).get("withdrawn") is not True
@@ -631,6 +634,9 @@ class EvidenceProjection:
                 and connector_id in scope.connector_ids
                 and kind in kinds
             ]
+        streams = {kind.value for kind in kinds}
+        if source != "history_cases":
+            streams.update(("telemetry", "evidence_snapshot"))
         async with self._session_factory() as session:
             connectors = {
                 row.connector_id: row
@@ -646,43 +652,34 @@ class EvidenceProjection:
                 await session.scalars(
                     select(orm.SourceCheckpoint).where(
                         orm.SourceCheckpoint.connector_id.in_(scope.connector_ids),
-                        orm.SourceCheckpoint.object_kind.in_([kind.value for kind in kinds]),
+                        orm.SourceCheckpoint.object_kind.in_(streams),
                     )
                 )
             ).all()
-            checkpoints = {
-                (connector_id, SourceObjectKind(object_kind)): checkpoint
-                for (connector_id, object_kind), checkpoint in _checkpoint_index(
-                    checkpoint_rows
-                ).items()
-            }
+            checkpoints = _checkpoint_index(checkpoint_rows)
         states: list[_ConnectorProjectionState] = []
         for connector_id in sorted(scope.connector_ids):
             connector = connectors.get(connector_id)
-            for kind in kinds:
+            for kind in sorted(streams):
                 checkpoint = checkpoints.get((connector_id, kind))
-                status = _connector_status(
-                    checkpoint.status
-                    if checkpoint is not None
-                    else (connector.status if connector is not None else None)
-                )
+                if checkpoint is None and kind in {"telemetry", "evidence_snapshot"}:
+                    continue
                 states.append(
                     _ConnectorProjectionState(
                         connector_id=connector_id,
                         object_kind=kind,
-                        status=status,
+                        status=_stream_status(checkpoint, connector),
                         last_sync_at=(
                             checkpoint.last_sync_at
                             if checkpoint is not None
                             else (connector.last_sync_at if connector is not None else None)
                         ),
-                        watermark=(
-                            dict(checkpoint.watermark)
-                            if checkpoint is not None and checkpoint.watermark is not None
-                            else None
-                        ),
+                        watermark=_committed(checkpoint),
                         degraded_reason=(
-                            checkpoint.degraded_reason if checkpoint is not None else None
+                            checkpoint.degraded_reason
+                            or ("scan_in_progress" if checkpoint.cursor else None)
+                            if checkpoint is not None
+                            else None
                         ),
                     )
                 )
@@ -867,6 +864,28 @@ def bind_evidence_query_scope(scope: EvidenceQueryScope) -> Iterator[None]:
         _scope_override.reset(token)
 
 
+def _stream(object_type: str | None, kind: str) -> str:
+    return "telemetry" if object_type == TELEMETRY_TYPE else kind
+
+
+def _stream_status(
+    checkpoint: orm.SourceCheckpoint | None, connector: orm.SourceConnector | None = None
+) -> ConnectorStatus:
+    if checkpoint is None:
+        return _connector_status(connector.status if connector is not None else None)
+    status = _connector_status(checkpoint.status)
+    if status == ConnectorStatus.ONLINE and checkpoint.cursor:
+        return ConnectorStatus.DEGRADED
+    return status
+
+
+def _committed(checkpoint: orm.SourceCheckpoint | None) -> dict[str, Any] | None:
+    # 证据查询只发布整轮完成的变更时间。上游游标和未提交的最大值只供轮询进程使用。
+    if checkpoint is None or checkpoint.watermark is None:
+        return None
+    return {"updated_after": checkpoint.watermark.get("updated_after")}
+
+
 def _row_from_orm(
     row: orm.SourceObject,
     connector: orm.SourceConnector | None,
@@ -903,11 +922,6 @@ def _row_from_orm(
         ingested_at=row.ingested_at,
         raw_payload_hash=None if revised else row.raw_payload_hash,
     )
-    status = _connector_status(
-        checkpoint.status
-        if checkpoint is not None
-        else (connector.status if connector is not None else None)
-    )
     return _ProjectionRow(
         source_record_id=row.source_record_id,
         channel=channel,
@@ -916,7 +930,7 @@ def _row_from_orm(
         event_time=_record_time(payload, row.source_updated_at),
         ingested_at=_as_utc(row.ingested_at or row.created_at),
         indexed_at=_as_utc(row.created_at),
-        connector_status=status,
+        connector_status=_stream_status(checkpoint, connector),
         last_sync_at=(
             _as_utc(checkpoint.last_sync_at)
             if checkpoint is not None and checkpoint.last_sync_at is not None
@@ -924,11 +938,7 @@ def _row_from_orm(
             if connector is not None and connector.last_sync_at is not None
             else None
         ),
-        watermark=(
-            dict(checkpoint.watermark)
-            if checkpoint is not None and checkpoint.watermark is not None
-            else None
-        ),
+        watermark=_committed(checkpoint),
     )
 
 
@@ -1055,11 +1065,18 @@ def _unique_references(rows: Sequence[_ProjectionRow]) -> list[SourceReference]:
 def _watermark_projection(rows: Sequence[_ProjectionRow]) -> dict[str, Any] | None:
     if not rows:
         return None
-    connectors: dict[str, dict[str, Any] | None] = {}
+    streams: dict[str, dict[str, dict[str, Any] | None]] = {}
     for row in rows:
-        connectors[row.source_reference.connector_id] = (
-            dict(row.watermark) if row.watermark is not None else None
-        )
+        ref = row.source_reference
+        values = streams.setdefault(ref.connector_id, {})
+        name = _stream(ref.source_object_type, ref.source_kind.value)
+        if name not in values:
+            values[name] = dict(row.watermark) if row.watermark is not None else None
+    # 同一连接器可以用普通日志和补充遥测同时提供该类证据，不以任意末行覆盖另一条流。
+    connectors = {
+        connector: next(iter(values.values())) if len(values) == 1 else {"streams": values}
+        for connector, values in streams.items()
+    }
     latest = _max_datetime(row.event_time for row in rows)
     return {
         "connectors": connectors,
@@ -1168,8 +1185,8 @@ def _checkpoint_index(
         if current is None:
             selected[key] = row
             continue
-        row_rank = priority[_connector_status(row.status)]
-        current_rank = priority[_connector_status(current.status)]
+        row_rank = priority[_stream_status(row)]
+        current_rank = priority[_stream_status(current)]
         if row_rank > current_rank or (
             row_rank == current_rank
             and (row.last_sync_at or row.updated_at) > (current.last_sync_at or current.updated_at)

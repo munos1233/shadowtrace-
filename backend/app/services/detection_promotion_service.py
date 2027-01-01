@@ -255,9 +255,12 @@ class DetectionPromotionService:
                     "messages": gate.messages,
                 },
             )
-        decision_id = request.decision_id or gate.decision_id
+        # 历史分页里看到的批准可能已被撤销，显式选择必须仍为本轮门禁读回的批准。
+        decision_id = gate.decision_id
         if decision_id is None:
             raise ValidationError("promotion blocked: no active governance decision")
+        if request.decision_id is not None and request.decision_id != decision_id:
+            raise ValidationError("promotion blocked: decision does not match active approval")
 
         decision = await self._governance.get_decision(
             decision_id,
@@ -925,27 +928,36 @@ class DetectionPromotionService:
         *,
         tenant_id: str,
         candidate_detection_id: str | None = None,
+        package_id: str | None = None,
         status: DetectionPromotionStatus | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[DetectionPromotionRecord], int]:
         filters = [DetectionPromotionORM.tenant_id == tenant_id]
+        if package_id is not None:
+            filters.append(DetectionPromotionORM.package_id == package_id)
         if candidate_detection_id:
             filters.append(DetectionPromotionORM.candidate_detection_id == candidate_detection_id)
         if status is not None:
             filters.append(DetectionPromotionORM.status == status.value)
         async with self._session_factory() as session:
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             total = int(
                 await session.scalar(
                     select(func.count()).select_from(DetectionPromotionORM).where(*filters)
                 )
                 or 0
             )
+            if offset >= total:
+                return [], total
             rows = list(
                 await session.scalars(
                     select(DetectionPromotionORM)
                     .where(*filters)
-                    .order_by(DetectionPromotionORM.updated_at.desc())
+                    .order_by(
+                        DetectionPromotionORM.updated_at.desc(),
+                        DetectionPromotionORM.promotion_id.desc(),
+                    )
                     .offset(offset)
                     .limit(limit)
                 )

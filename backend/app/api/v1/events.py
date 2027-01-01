@@ -25,11 +25,12 @@ from fastapi import (
     status,
 )
 from sqlalchemy import exc as sa_exc
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1 import schemas as s
+from app.api.v1.dashboard_scope import mark_scope
 from app.api.v1.deps import (
     _get_context_store,
     _get_session_factory,
@@ -643,7 +644,7 @@ async def create_event(
 async def _list_writeback_envelopes(
     events: list[Any],
     *,
-    session_factory: Any | None = None,
+    session: AsyncSession,
     scope: business_scope.Scope = None,
 ) -> dict[str, Any]:
     """Project writeback envelopes for one list page (one query set, not N+1)."""
@@ -657,21 +658,19 @@ async def _list_writeback_envelopes(
         return {}
     policy_by_id = {event.event_id: event.disposition_policy for event in required_events}
     try:
-        effective_session_factory = session_factory or _get_session_factory()
-        async with effective_session_factory() as session:
-            rows_by_event = await load_writeback_rows_for_events(
-                session, list(policy_by_id), scope=scope
+        rows_by_event = await load_writeback_rows_for_events(
+            session, list(policy_by_id), scope=scope
+        )
+        envelopes = {
+            event_id: project_writeback_envelope(
+                policy_by_id[event_id],
+                actions,
+                outboxes,
+                receipts,
             )
-            envelopes = {
-                event_id: project_writeback_envelope(
-                    policy_by_id[event_id],
-                    actions,
-                    outboxes,
-                    receipts,
-                )
-                for event_id, (actions, outboxes, receipts) in rows_by_event.items()
-                if event_id in policy_by_id
-            }
+            for event_id, (actions, outboxes, receipts) in rows_by_event.items()
+            if event_id in policy_by_id
+        }
         return envelopes
     except Exception:
         logger.warning("list writeback envelope projection failed", exc_info=True)
@@ -700,34 +699,35 @@ async def list_events(
     sort_order: Literal["asc", "desc"] | None = None,
     event_service: EventService = Depends(get_event_service),
 ) -> s.EventListResponse:
-    from app.api.v1.dashboard_scope import mark_scope
 
     scope = business_scope.scope_for(principal, settings)
     mark_scope(response, principal, scope)
-    result = await event_service.list_events(
-        source_scope=scope,
-        status=status,
-        severity=severity,
-        event_type=event_type,
-        final_verdict=final_verdict,
-        keyword=keyword,
-        occurred_after=start_time,
-        occurred_before=end_time,
-        page=page,
-        page_size=page_size,
-        sort_by=sort_by,
-        sort_order=sort_order,
-    )
-    from app.services.risk_verdict_projection import (
-        assessment_values,
-        risk_observability_from_snapshot,
-    )
+    async with event_service.session_factory() as session:
+        result = await event_service.list_events(
+            source_scope=scope,
+            snapshot=session,
+            status=status,
+            severity=severity,
+            event_type=event_type,
+            final_verdict=final_verdict,
+            keyword=keyword,
+            occurred_after=start_time,
+            occurred_before=end_time,
+            page=page,
+            page_size=page_size,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+        from app.services.risk_verdict_projection import (
+            assessment_values,
+            risk_observability_from_snapshot,
+        )
 
-    envelopes = await _list_writeback_envelopes(
-        result.items,
-        scope=scope,
-        session_factory=event_service.session_factory,
-    )
+        envelopes = await _list_writeback_envelopes(
+            result.items,
+            scope=scope,
+            session=session,
+        )
     items: list[s.EventListView] = []
     for event in result.items:
         wb_required = _writeback_required(event.disposition_policy)
@@ -793,34 +793,46 @@ async def list_events(
 @router.get("/events/raw-sources", response_model=board.RawSourcePage)
 async def list_raw_sources(
     principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     filters: Annotated[board.BoardFilters, Query()],
     event_service: EventService = Depends(get_event_service),
 ) -> board.RawSourcePage:
-    scope = _board_scope(principal)
+    scope = business_scope.scope_for(principal, settings)
+    mark_scope(response, principal, scope)
     async with event_service.session_factory() as db:
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         return await board.list_raw_sources(db, scope, filters)
 
 
 @router.get("/events/alert-groups", response_model=board.AlertGroupPage)
 async def list_alert_groups(
     principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     filters: Annotated[board.GroupFilters, Query()],
     event_service: EventService = Depends(get_event_service),
 ) -> board.AlertGroupPage:
-    scope = _board_scope(principal)
+    scope = business_scope.scope_for(principal, settings)
+    mark_scope(response, principal, scope)
     async with event_service.session_factory() as db:
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         return await board.list_groups(db, scope, filters)
 
 
 @router.get("/events/alert-groups/{group_id}/members", response_model=board.GroupMemberPage)
 async def list_alert_group_members(
     principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     group_id: Annotated[str, Path(pattern=r"^[at]\.-?[0-9]{1,9}\.[0-9a-f]{64}$")],
     filters: Annotated[board.BoardFilters, Query()],
     event_service: EventService = Depends(get_event_service),
 ) -> board.GroupMemberPage:
-    scope = _board_scope(principal)
+    scope = business_scope.scope_for(principal, settings)
+    mark_scope(response, principal, scope)
     async with event_service.session_factory() as db:
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         return await board.list_members(db, scope, filters, group_id)
 
 

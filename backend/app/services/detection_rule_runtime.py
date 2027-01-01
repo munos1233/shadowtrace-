@@ -624,15 +624,23 @@ class DetectionRuleRuntimeService:
             filters.append(orm.CandidateDetection.rule_id == query.rule_id)
 
         async with self._session_factory() as session:
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             total = await session.scalar(
                 select(func.count()).select_from(orm.CandidateDetection).where(and_(*filters))
             )
             offset = (query.page - 1) * query.page_size
+            if offset >= (total or 0):
+                return CandidateDetectionListResult(
+                    total=int(total or 0), page=query.page, page_size=query.page_size, items=[]
+                )
             rows = list(
                 await session.scalars(
                     select(orm.CandidateDetection)
                     .where(and_(*filters))
-                    .order_by(orm.CandidateDetection.cutoff_at.desc())
+                    .order_by(
+                        orm.CandidateDetection.cutoff_at.desc(),
+                        orm.CandidateDetection.candidate_detection_id.desc(),
+                    )
                     .offset(offset)
                     .limit(query.page_size)
                 )

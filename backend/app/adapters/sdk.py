@@ -8,7 +8,12 @@ from datetime import datetime
 from typing import Literal
 
 from app.adapters.disposition.base import BaseDispositionAdapter, DispositionAdapterCapabilities
-from app.adapters.source.base import BaseSourceAdapter, SourceEvidencePage, SourcePage
+from app.adapters.source.base import (
+    BaseSourceAdapter,
+    CursorExpiredError,
+    SourceEvidencePage,
+    SourcePage,
+)
 from app.audit_export.identity import (
     ADAPTER_OBSERVATION,
     PlatformIdentity,
@@ -152,6 +157,7 @@ __all__ = [
     "EvidenceQueryRequest",
     "EvidenceRecord",
     "BaseSourceAdapter",
+    "CursorExpiredError",
     "SourcePage",
     "SourceEvidencePage",
     "BaseDispositionAdapter",

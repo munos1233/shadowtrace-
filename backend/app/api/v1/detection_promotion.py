@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 
 from app.api.v1 import schemas as s
+from app.api.v1.dashboard_scope import mark_scope
 from app.api.v1.deps import DetectionPromotionDep
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
 from app.core.errors import ValidationError
@@ -16,6 +17,7 @@ from app.models.detection_promotion import (
     DetectionPromotionRequest,
     DetectionPromotionStatus,
 )
+from app.services.business_scope import scope_for
 from app.services.detection_governance_service import assert_governance_tenant_access
 
 router = APIRouter(tags=["detection-promotion"])
@@ -72,11 +74,13 @@ async def create_detection_promotion(
     response_model=s.DetectionPromotionListResponse,
 )
 async def list_detection_promotions(
+    response: Response,
     tenant_id: Annotated[str, Query(min_length=1, max_length=128)],
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     promotion: DetectionPromotionDep,
     candidate_detection_id: str | None = Query(default=None, max_length=128),
     status: str | None = Query(default=None, max_length=32),
+    package_id: str | None = Query(default=None, min_length=1, max_length=128),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
 ) -> s.DetectionPromotionListResponse:
@@ -84,11 +88,13 @@ async def list_detection_promotions(
     offset = (page - 1) * page_size
     items, total = await promotion.list_promotions(
         tenant_id=tenant_id,
+        package_id=package_id,
         candidate_detection_id=candidate_detection_id,
         status=_parse_status(status),
         limit=page_size,
         offset=offset,
     )
+    mark_scope(response, principal, scope_for(principal))
     return s.DetectionPromotionListResponse(
         total=total,
         page=page,

@@ -1,20 +1,11 @@
-/** EventListPage — event board with filters, pagination, realtime & trigger (ISSUE-068).
-
-  Features:
-  1. List loading with status / severity / event_type filters + pagination.
-     Filter & page params are synced to URL query (refresh-preserving).
-  2. Socket subscription (global): event_created inserts a new row at top,
-     state_change updates the row's local status in place,
-     writeback_updated does not rewrite event-level overall writeback status.
-  3. "触发研判" button calls triggerInvestigation; on 409 shows a hint toast.
-  4. Falls back to polling when socket is unavailable (ISSUE-067 mechanism).
-*/
+/** 事件看板。推送只唤醒当前筛选页，研判草案和任务跟踪限定在已核验的授权范围。 */
 
 import { usableChannel } from "../utils/adapterChannel";
 import AdapterStatus from "../components/event/AdapterStatus";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
+  Alert,
   Card,
   Checkbox,
   Col,
@@ -26,11 +17,10 @@ import {
   Space,
   Typography,
   Button as AntButton,
-  App,
+  message as messages,
 } from "antd";
 import { ReloadOutlined, FilterOutlined } from "@ant-design/icons";
 import type {
-  EventListItem,
   EventListParams,
   EventStatus,
   EventType,
@@ -38,7 +28,6 @@ import type {
 } from "../types/event";
 import {
   getInvestigationCapability,
-  listEvents,
   triggerInvestigation,
   type InvestigationCapability,
 } from "../services/eventApi";
@@ -48,11 +37,10 @@ import {
   isTerminalTaskState,
   labelTaskState,
 } from "../utils/investigationTaskTracking";
-import { socketClient } from "../services/socketClient";
+import { useEventBoard, type BoardFilter, type BoardView } from "../hooks/useEventBoard";
 import { ApiError } from "../services/apiClient";
 import EventTable from "../components/event/EventTable";
 import AlertGroupList from "../components/event/AlertGroupList";
-import { type GroupCategory } from "../services/alertGroupApi";
 import {
   SEVERITY_FILTER_OPTIONS,
   STATUS_FILTER_OPTIONS,
@@ -60,7 +48,6 @@ import {
 } from "../components/event/constants";
 
 const DEFAULT_PAGE_SIZE = 20;
-type BoardView = GroupCategory | "all";
 
 /** Parse a numeric query param. */
 function parseNum(v: string | null, fallback: number): number {
@@ -68,33 +55,25 @@ function parseNum(v: string | null, fallback: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-/** Read filter+page params from URL search params. */
-interface ResolvedParams {
-  page: number;
-  page_size: number;
-  status?: EventStatus;
-  severity?: Severity;
-  event_type?: EventType;
-}
-
-function paramsFromURL(sp: URLSearchParams): ResolvedParams {
+function paramsFromURL(sp: URLSearchParams): BoardFilter {
   const status = sp.get("status");
   const severity = sp.get("severity");
   const event_type = sp.get("event_type");
+  const sort = sp.get("sort_by");
   return {
     page: Math.min(parseNum(sp.get("page"), 1), 10_000_000),
     page_size: Math.min(parseNum(sp.get("page_size"), DEFAULT_PAGE_SIZE), 100),
     status: status ? (status as EventStatus) : undefined,
     severity: severity ? (severity as Severity) : undefined,
     event_type: event_type ? (event_type as EventType) : undefined,
+    ...(sort === "created_at" || sort === "severity" || sort === "risk_score"
+      ? { sort_by: sort, sort_order: sp.get("sort_order") === "asc" ? "asc" : "desc" }
+      : {}),
   };
 }
 
 export default function EventListPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const navigate = useNavigate();
-  const { message } = App.useApp();
-
+  const [searchParams] = useSearchParams();
   const filters = useMemo(() => paramsFromURL(searchParams), [searchParams]);
   const requested = searchParams.get("view");
   const view: BoardView = requested === "all" || requested === "alerts" || requested === "telemetry"
@@ -102,11 +81,20 @@ export default function EventListPage() {
     : "all";
   const daysParam = searchParams.get("days");
   const days = daysParam && ["0", "7", "30"].includes(daysParam) ? Number(daysParam) : 1;
-  const [groupRefresh, setGroupRefresh] = useState(0);
+  const board = useEventBoard(view, filters, days);
+  return <Board key={board.scope ?? "pending"} board={board} view={view} filters={filters} days={days} />;
+}
 
-  const [items, setItems] = useState<EventListItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+function Board({ board, view, filters, days }: {
+  board: ReturnType<typeof useEventBoard>; view: BoardView; filters: BoardFilter; days: number;
+}) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  // 提示可能含事件及任务编号，随授权范围一起卸载。
+  const [message, notices] = messages.useMessage();
+  const { page, loading, failed } = board;
+  const raw = page?.view === "all" ? page.data : undefined;
+  const active = useRef(false);
   const [triggeringIds, setTriggeringIds] = useState<Set<string>>(new Set());
   const [pendingInvestigateEventId, setPendingInvestigateEventId] = useState<string | null>(null);
   const [capability, setCapability] = useState<InvestigationCapability | null>(null);
@@ -116,134 +104,18 @@ export default function EventListPage() {
   const fullLoopAvailable = canAnalyze && usableChannel(capability) && capability.can_propose_response === true && completeCoverage(capability) &&
     capability.analysis_mode === "full_loop" && capability.orchestration_mode !== "analysis_only";
   const [includeResponseExecution, setIncludeResponseExecution] = useState(false);
-  // Default ON so investigate can leave REPORTING and reach CLOSED (API default).
   const [generateReport, setGenerateReport] = useState(true);
-
 
   const notifiedTerminalTasksRef = useRef<Set<string>>(new Set());
   const notifiedPollInterruptedRef = useRef<Set<string>>(new Set());
 
-  // Keep latest items in a ref so the socket handler (registered once) can
-  // mutate without stale-closure issues.
-  const itemsRef = useRef<EventListItem[]>(items);
-  itemsRef.current = items;
-  const filtersRef = useRef(filters);
-  filtersRef.current = filters;
-  const requestRef = useRef(0);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
-  // ---- Data loading ----------------------------------------------------
-  const loadEvents = useCallback(
-    async (params: EventListParams) => {
-      const request = ++requestRef.current;
-      setLoading(true);
-      try {
-        const res = await listEvents(params);
-        if (request !== requestRef.current) return;
-        setItems(res.data.items);
-        setTotal(res.data.total);
-      } catch {
-        if (request === requestRef.current) {
-          setItems([]);
-          setTotal(0);
-        }
-      } finally {
-        if (request === requestRef.current) setLoading(false);
-      }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    if (view === "all") void loadEvents(filters);
-    else {
-      requestRef.current++;
-      setItems([]);
-      setTotal(0);
-    }
-  }, [filters, loadEvents, view]);
-
-  const refreshBoard = useCallback(() => {
-    if (view === "all") void loadEvents(filtersRef.current);
-    else setGroupRefresh((n) => n + 1);
-  }, [view, loadEvents]);
-
-  const { tracksByEventId, registerTrack, clearTrack, refreshSoon } = useInvestigationTasks(true, refreshBoard);
-
-  // ---- Socket subscription (global) ------------------------------------
-  useEffect(() => {
-    // Re-join global if a prior detail-page subscribe left it (ISSUE-085).
-    socketClient.ensureGlobalRoom();
-    let refreshTimer: number | undefined;
-    const unsub = socketClient.onEvent((evt) => {
-      // A socket envelope cannot establish device visibility or group membership.
-      // Coalesce bursts into a single scoped server refresh.
-      if (view !== "all") {
-        if ((evt.type === "event_created" || evt.type === "state_change") && refreshTimer === undefined) {
-          refreshTimer = window.setTimeout(() => {
-            refreshTimer = undefined;
-            refreshBoard();
-          }, 2000);
-        }
-        return;
-      }
-      const current = itemsRef.current;
-      if (evt.type === "event_created") {
-        // Insert a new row at top — only if not already present.
-        const newId = evt.payload.event_id;
-        if (current.some((it) => it.event_id === newId)) return;
-        const newItem: EventListItem = {
-          event_id: newId,
-          event_type: (evt.payload.event_type as EventType) ?? "other",
-          title: "（新建事件）",
-          status: "new",
-          severity: (evt.payload.severity as Severity) ?? "low",
-          risk_score: 0,
-          final_verdict: "none",
-          writeback_required: false,
-          writeback_readiness: "not_required",
-          writeback_overall_status: null,
-          pending_writeback_count: 0,
-          created_at: evt.payload.created_at ?? new Date().toISOString(),
-          updated_at: null,
-          occurred_at: null,
-        };
-        setItems((prev) => [newItem, ...prev]);
-        setTotal((t) => t + 1);
-        message.info(`新事件已到达：${newId}`, 3);
-      } else if (evt.type === "state_change") {
-        const toStatus = evt.payload.to_status as EventStatus;
-        const externalUnsynced =
-          typeof evt.payload.external_unsynced === "boolean"
-            ? evt.payload.external_unsynced
-            : undefined;
-        setItems((prev) =>
-          prev.map((it) =>
-            it.event_id === evt.event_id
-              ? {
-                  ...it,
-                  status: toStatus,
-                  updated_at: new Date().toISOString(),
-                  ...(externalUnsynced !== undefined
-                    ? { external_unsynced: externalUnsynced }
-                    : {}),
-                }
-              : it,
-          ),
-        );
-      }
-    });
-
-    // Scoped deployments may suppress global broadcasts even while connected.
-    const poll = window.setInterval(() => {
-      if (!socketClient.isConnected) refreshBoard();
-    }, 10_000);
-
-    return () => {
-      unsub();
-      window.clearTimeout(refreshTimer);
-      window.clearInterval(poll);
-    };
-  }, [view, refreshBoard, message]);
+  const { tracksByEventId, registerTrack, clearTrack, refreshSoon } =
+    useInvestigationTasks(!!board.scope, board.reconcile);
 
   // ---- Filter & pagination handlers -----------------------------------
   const updateParams = useCallback(
@@ -289,13 +161,13 @@ export default function EventListPage() {
     setCapabilityError("");
     try {
       const { data } = await getInvestigationCapability(eventId);
-      if (request !== capabilityRequest.current) return;
+      if (!active.current || request !== capabilityRequest.current) return;
       if (!validCapability(data, eventId)) throw new Error("invalid investigation capability");
       if (data.active_task) registerTrack(data.active_task);
       else clearTrack(eventId);
       setCapability(data);
     } catch (error) {
-      if (request !== capabilityRequest.current) return;
+      if (!active.current || request !== capabilityRequest.current) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status ?? 0)) {
         clearTrack(eventId);
         refreshSoon();
@@ -313,6 +185,8 @@ export default function EventListPage() {
     setPendingInvestigateEventId(null);
     setCapability(null);
   }, []);
+
+  useLayoutEffect(() => { closeModal(); }, [filters, closeModal]);
 
   // Surface terminal celery task states once (do not infer event success from task).
   useEffect(() => {
@@ -365,6 +239,7 @@ export default function EventListPage() {
           evidenceVersion: allowed.evidence_version,
           policyVersion: allowed.policy_version,
         });
+        if (!active.current) return;
         const track = acceptedTask(res.data, eventId);
         refreshSoon();
         if (!track) {
@@ -376,6 +251,7 @@ export default function EventListPage() {
         const channel = track.task_mode === "celery" ? "Celery" : "后台任务";
         message.success(`事件 ${eventId} 已受理${mode}（${channel}）`);
       } catch (err: unknown) {
+        if (!active.current) return;
         refreshSoon();
         if (
           err instanceof ApiError &&
@@ -398,7 +274,7 @@ export default function EventListPage() {
           );
         }
       } finally {
-        setTriggeringIds((prev) => {
+        if (active.current) setTriggeringIds((prev) => {
           const next = new Set(prev);
           next.delete(eventId);
           return next;
@@ -424,6 +300,7 @@ export default function EventListPage() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
+      {notices}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <Typography.Title level={3} style={{ margin: 0 }}>
           事件看板
@@ -431,8 +308,8 @@ export default function EventListPage() {
         <Space>
           <AntButton
             icon={<ReloadOutlined />}
-            onClick={refreshBoard}
-            loading={view === "all" && loading}
+            onClick={board.refresh}
+            loading={loading}
           >
             刷新
           </AntButton>
@@ -529,15 +406,20 @@ export default function EventListPage() {
         </Form>
       </Card>
 
+      {failed && <Alert type="error" showIcon
+        message="无法核实当前授权或事件列表，已清空旧数据，请刷新重试。" />}
       {view === "all" ? (
         <Card variant="outlined" styles={{ body: { padding: 0 } }}>
           <EventTable
-            items={items}
+            items={raw?.items ?? []}
             loading={loading}
-            total={total}
+            total={raw?.total ?? 0}
             page={filters.page}
             pageSize={filters.page_size}
             onPageChange={handlePageChange}
+            sortBy={filters.sort_by}
+            sortOrder={filters.sort_order}
+            onSort={(sort_by, sort_order) => updateParams({ sort_by, sort_order })}
             onTriggerInvestigation={handleTrigger}
             triggeringIds={triggeringIds}
             tracksByEventId={tracksByEventId}
@@ -548,9 +430,9 @@ export default function EventListPage() {
         <AlertGroupList
           key={searchParams.toString()}
           category={view}
-          params={filters}
-          days={days}
-          refresh={groupRefresh}
+          result={page?.view === view ? page : undefined}
+          loading={loading}
+          onScopeChange={board.invalidate}
           onPageChange={handlePageChange}
           onInvestigate={handleTrigger}
           tracksByEventId={tracksByEventId}

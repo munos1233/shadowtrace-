@@ -15,6 +15,61 @@ const original: IncidentRevision = {
 
 beforeEach(() => { vi.resetAllMocks(); });
 
+const transfer = {
+  operation: "escalate", actor: "bob", at: "2026-12-22T10:00:00Z", revision: 2,
+  details: { assignee: "alice" }, reason: "需要核实上传来源",
+};
+
+it("按旧证据版本只读追溯升级原因、更早记录和旧复核，拒权即清空旧数据", async () => {
+  get.mockResolvedValueOnce({ data: { before: null, history: [
+    { ...original, revision: 2, work_state: null },
+    { ...original, revision: 1, risk_score: 59, work_state: "escalated" },
+  ] } }).mockResolvedValueOnce({ data: { before: 2, history: [transfer] } })
+    .mockResolvedValueOnce({ data: { before: null, history: [{
+      ...transfer, revision: 1, operation: "review", details: { outcome: "legacy" },
+    }] } })
+    .mockRejectedValueOnce({ status: 404 });
+  render(<IncidentHistory incidentId="case/a" />);
+  fireEvent.click(screen.getByText("查看历史版本"));
+  const inspect = await screen.findByRole("button", { name: "查看版本 1 的调查记录" });
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("button", { name: "查看版本 2 的调查记录" })).toBeNull();
+  fireEvent.click(inspect);
+  expect(await screen.findByText(/bob · 升级调查 → alice · 需要核实上传来源/)).toBeInTheDocument();
+  expect(get).toHaveBeenLastCalledWith("/incidents/case%2Fa/work-history",
+    expect.objectContaining({ params: { version: 1, before: undefined } }));
+  fireEvent.click(screen.getByText("更早调查记录"));
+  expect(await screen.findByText(/历史复核未明确结论/)).toBeInTheDocument();
+  expect(get).toHaveBeenLastCalledWith("/incidents/case%2Fa/work-history",
+    expect.objectContaining({ params: { version: 1, before: 2 } }));
+  fireEvent.click(screen.getByRole("button", { name: "收起版本 1 的调查记录" }));
+  expect(screen.queryByText(/需要核实上传来源/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "查看版本 1 的调查记录" }));
+  expect(await screen.findByText("历史版本暂不可用")).toBeInTheDocument();
+  expect(screen.queryByText(/原风险|bob|alice/)).toBeNull();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
+it("旧页的交接记录迟到，不影响已翻到的历史页", async () => {
+  let finish!: () => void;
+  get.mockResolvedValueOnce({ data: { before: 3, history: [original] } })
+    .mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ data: { before: null, history: [transfer] } });
+    }))
+    .mockResolvedValueOnce({ data: { before: null, history: [
+      { ...original, revision: 1, risk_score: 59 },
+    ] } });
+  render(<IncidentHistory incidentId="case" />);
+  fireEvent.click(screen.getByText("查看历史版本"));
+  fireEvent.click(await screen.findByRole("button", { name: "查看版本 3 的调查记录" }));
+  fireEvent.click(screen.getByText("更早版本"));
+  expect(await screen.findByText("原风险 59 分")).toBeInTheDocument();
+  await act(async () => { finish(); });
+  expect(screen.queryByText(/bob|alice/)).toBeNull();
+  expect(screen.getByRole("button", { name: "查看版本 1 的调查记录" })).toBeVisible();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
 it("按归档版本展示原风险、评分依据与变更原因，不提供处置操作", async () => {
   get.mockResolvedValueOnce({ data: {
     before: 3,

@@ -31,6 +31,7 @@ from app.adapters.sdk import (
     SourcePage,
     SourceReference,
 )
+from app.adapters.source.base import TELEMETRY_TYPE, EvidenceMode
 from app.core.config import Settings
 from app.core.errors import ConfigurationError
 
@@ -218,7 +219,7 @@ class ScopedSource(BaseSourceAdapter):
                 if isinstance(ref, SourceReference) and (
                     not matches(self.scope, ref)
                     or not ref.source_object_id.strip()
-                    or ref.source_object_type == "trusted-audit-v1"
+                    or ref.source_object_type in {"trusted-audit-v1", TELEMETRY_TYPE}
                     or (
                         ref.source_updated_at is not None
                         and ref.source_updated_at.utcoffset() is None
@@ -278,12 +279,52 @@ class ScopedSource(BaseSourceAdapter):
                 raise ValueError("adapter_object_id")
         return item
 
+    @property
+    def evidence_mode(self) -> EvidenceMode:
+        # 包装器具备两个转发方法，但实际支持范围仅由加载的来源决定。
+        return self.plugin.source.evidence_mode
+
     async def list_evidence_records(
         self, *, updated_after: datetime | None = None
     ) -> SourceEvidencePage | None:
         page = await self.plugin.source.list_evidence_records(updated_after=updated_after)
         if page is not None and (
-            not matches(self.scope, page) or page.schema_version not in {"1", "2"}
+            not isinstance(page, SourceEvidencePage)
+            or not matches(self.scope, page)
+            or page.schema_version not in {"1", "2"}
+            or page.has_more
+            or page.next_cursor is not None
         ):
             raise ValueError("adapter_evidence_scope")
         return page
+
+    async def list_evidence_page(
+        self,
+        *,
+        connector_id: str,
+        cursor: str | None,
+        updated_after: datetime | None,
+        limit: int,
+    ) -> SourceEvidencePage:
+        from app.ingestion.telemetry_page import validate_cursor, validate_telemetry
+
+        if (
+            self.evidence_mode != "paged"
+            or connector_id != self.scope.connector_id
+            or type(limit) is not int
+            or not 1 <= limit <= 1000
+            or (updated_after is not None and updated_after.utcoffset() is None)
+        ):
+            raise ValueError("adapter_evidence_scope")
+        validate_cursor(cursor)
+        page = await self.plugin.source.list_evidence_page(
+            connector_id=connector_id, cursor=cursor, updated_after=updated_after, limit=limit
+        )
+        if (
+            not isinstance(page, SourceEvidencePage)
+            or not matches(self.scope, page)
+            or (page.has_more and page.next_cursor == cursor)
+        ):
+            raise ValueError("adapter_evidence_scope")
+        validate_telemetry(page, connector_id=connector_id, limit=limit)
+        return page.model_copy(deep=True)

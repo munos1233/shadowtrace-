@@ -14,7 +14,7 @@ vi.mock("../../src/services/apiClient", async () => ({
   default: http,
 }));
 vi.mock("../../src/services/socketClient", () => ({
-  socketClient: { ensureGlobalRoom: vi.fn(), isConnected: true, onEvent: () => () => {} },
+  socketClient: { disconnect: vi.fn(), ensureGlobalRoom: vi.fn(), isConnected: true, onEvent: () => () => {} },
 }));
 
 type Scenario = {
@@ -53,18 +53,19 @@ function replay(scenario: Scenario) {
     status:"new", severity:"high", final_verdict:"none", pending_writeback_count:0,
     writeback_required:false, writeback_readiness:"not_required", created_at:"2026-06-05T01:00:00Z",
   };
+  const headers = { "x-soc-scope": "v1." + "a".repeat(64) };
   const page = { items:[event], page:1, page_size:20, total:1 };
   const queue = retry ? [started, retry, terminal] : [started,terminal];
   let allow!: (result: {data: InvestigationCapability}) => void;
   const preview = new Promise(resolve => { allow = resolve; });
   http.get.mockImplementation(async (path:string) => {
-    if (path === "/events") return {data:page};
-    if (path === "/events/alert-groups") return {data:{...page,items:[{
+    if (path === "/events") return {headers, data:page};
+    if (path === "/events/alert-groups") return {headers, data:{...page,category:"alerts",items:[{
       group_id:"group", event_count:1, tenant_id:"lab", device_id:"lab-device", event_name:"group-1",
       event_type:event.event_type, severity:event.severity, occurrence_count:1,
       first_seen:event.created_at,last_seen:event.created_at,
     }]}};
-    if (path === "/events/alert-groups/group/members") return {data:page};
+    if (path === "/events/alert-groups/group/members") return {headers, data:{...page,page_size:5}};
     if (path === `/events/${event.event_id}/investigation-capability`) return preview;
     if (path === `/investigation-intents/${accepted.intent_id}`) {
       const result = queue.shift();

@@ -202,7 +202,7 @@ async def list_incidents(
     devices = scope[1] if scope else None
     aliases = {cross_context.fingerprint(d): d for d in devices} if devices is not None else None
     start = (page - 1) * page_size
-    investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
+    investigate = work.investigate_scope(principal)
     if since and until and since > until:
         raise HTTPException(422, "起始时间晚于结束时间")
     if any(
@@ -249,7 +249,12 @@ async def list_incidents(
                     .exists()
                 )
             if investigator:
-                filters.append(last.owner == investigator)
+                filters.append(
+                    or_(
+                        query.selected_columns.owner == investigator,
+                        query.selected_columns.assignee == investigator,
+                    )
+                )
             if state:
                 filters.append(status == state)
             if risk:
@@ -372,16 +377,27 @@ async def list_incidents(
 async def _detail(
     db: AsyncSession, table: type[orm.CrossDomainIncident], query: Select[Any], principal: Principal
 ) -> tuple[orm.CrossDomainIncident, dict[str, Any]] | None:
-    investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
+    investigate = work.investigate_scope(principal)
     query = query.where(work.permission(table, principal.tenant_id, work.grants(principal)))
     query, *_ = work.projection(table, query, principal.tenant_id, investigate)
     result = (await db.execute(query)).first()
     if not result:
         return None
     item = result[0]
-    task = work.view(result, principal.subject)
+    task = await work.detail(db, result, principal)
     task["history"] = await work.history(db, item)
     return item, task
+
+
+@router.post("/incidents/{incident_id}/work-assignee")
+async def verify_assignee(
+    incident_id: str,
+    nomination: work.Nomination,
+    principal: Annotated[Principal, require_roles(ROLE_ANALYST)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
+) -> dict[str, str]:
+    async with session_factory() as db, db.begin():
+        return await work.verify_nomination(db, principal, incident_id, nomination)
 
 
 @router.post("/incidents/{incident_id}/work")

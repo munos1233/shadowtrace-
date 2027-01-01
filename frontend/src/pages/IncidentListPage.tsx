@@ -1,5 +1,5 @@
 import IncidentModelReviewPanel from "../components/IncidentModelReviewPanel";
-import IncidentWorkPanel, { EventReferences, WorkStatus } from "../components/IncidentWorkPanel";
+import IncidentWorkPanel, { EventReferences, WorkHistory, WorkStatus } from "../components/IncidentWorkPanel";
 import MappingContext from "../components/event/MappingContext";
 import { formatWhen } from "../utils/formatWhen";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -241,6 +241,11 @@ function RevisionPanel({ incidentId }: { incidentId: string }) {
     setFailed(false);
     setQuery(next);
   };
+  const accessLost = () => {
+    setPage(null);
+    setQuery(null);
+    setFailed(true);
+  };
 
   return (
     <div style={{ marginTop: 16 }}>
@@ -260,6 +265,8 @@ function RevisionPanel({ incidentId }: { incidentId: string }) {
               {item.work_state && ` · 人工调查 ${statusText[item.work_state]}`}
               {item.review_conclusion && ` · ${item.review_simulated ? "历史模拟研判" : "历史研判"} ${conclusionLabel[item.review_conclusion] ?? "待人工判断"}`}
               <RevisionRisk item={item} />
+              {item.work_state && <WorkHistory id={incidentId} version={item.revision}
+                archived onAccessLost={accessLost} />}
             </Typography.Paragraph>
           ))}
           {page.before != null && (

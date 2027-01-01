@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,12 +22,19 @@ from app.models.source import (
     SourceLog,
 )
 
+TELEMETRY_TYPE = "supplemental-telemetry-v1"
+EvidenceMode = Literal["paged", "snapshot", "none"]
+
+
+class CursorExpiredError(RuntimeError):
+    """上游快照已过期。调用方须保留已提交位点，丢弃尚未完成的扫描进度。"""
+
 
 class SourcePage(BaseModel):
     """One object-kind page from a SourceAdapter.
 
-    A page never combines kinds: schema and cursor therefore describe exactly
-    one independently checkpointed stream.
+    list_objects always returns one kind. The internal telemetry page uses
+    LOG as a transport envelope for its independent, mixed log/asset stream.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -54,6 +61,8 @@ class SourceEvidencePage(BaseModel):
     source_tenant_id: str
     connector_id: str
     schema_version: str = "1"
+    next_cursor: str | None = None
+    has_more: bool = Field(default=False, strict=True)
 
 
 class BaseSourceAdapter(ABC):
@@ -61,6 +70,24 @@ class BaseSourceAdapter(ABC):
 
     name: str = "base"
     checkpoint_scope: str = ""
+
+    @property
+    def evidence_mode(self) -> EvidenceMode:
+        """优先使用实际实现的分页接口，不能将原有整份快照当作可恢复分页。"""
+        paged = self.list_evidence_page
+        if (
+            callable(paged)
+            and getattr(paged, "__func__", paged) is not BaseSourceAdapter.list_evidence_page
+        ):
+            return "paged"
+        snapshot = self.list_evidence_records
+        if (
+            callable(snapshot)
+            and getattr(snapshot, "__func__", snapshot)
+            is not BaseSourceAdapter.list_evidence_records
+        ):
+            return "snapshot"
+        return "none"
 
     @abstractmethod
     def capabilities(self) -> dict[ConnectorCapability, CapabilityState]:
@@ -99,8 +126,24 @@ class BaseSourceAdapter(ABC):
         *,
         updated_after: datetime | None = None,
     ) -> SourceEvidencePage | None:
-        """Optional deep-telemetry projection page. Default: unavailable."""
+        """Optional complete legacy snapshot, without cursor support."""
         return None
+
+    async def list_evidence_page(
+        self,
+        *,
+        connector_id: str,
+        cursor: str | None,
+        updated_after: datetime | None,
+        limit: int,
+    ) -> SourceEvidencePage:
+        """按变更时间扫描。游标须绑定同一快照和下界，跨分组总数不得超过 limit。
+
+        同时间的不同 ID 必须全部可达。重放同一记录必须保持相同的 ID、类型、
+        变更时间和内容。更正和撤回应递增 source_updated_at，logged_at 表示实际
+        发生时间。快照失效抛 CursorExpiredError，禁止把过期伪装成空尾页。
+        """
+        raise NotImplementedError("adapter_evidence_paging_unavailable")
 
     @abstractmethod
     async def health_check(self) -> ConnectorStatus:

@@ -22,10 +22,10 @@ export function listEvaluationArtifacts(root = "detection_shadow_v1") {
   );
 }
 
-export function getEvaluationArtifactByPath(path: string) {
+export function getEvaluationArtifactByPath(path: string, signal?: AbortSignal) {
   return apiClient.get<DetectionEvaluationArtifactResponse>(
     "/detection/evaluation/artifacts/by-path",
-    { params: { path } },
+    { params: { path }, signal, skipGlobalErrorToast: true },
   );
 }
 
@@ -35,9 +35,9 @@ export function listDetectionCandidates(params: {
   detection_scope_id?: string;
   page?: number;
   page_size?: number;
-}) {
+}, signal?: AbortSignal) {
   return apiClient.get<DetectionCandidateListResponse>("/detection/candidates", {
-    params,
+    params, signal, skipGlobalErrorToast: true,
   });
 }
 
@@ -62,13 +62,14 @@ export function recordDecisionFromPath(body: RecordDecisionFromPathRequest) {
 
 export function listGovernanceDecisions(params: {
   tenant_id: string;
+  package_id?: string;
   binding_hash?: string;
   page?: number;
   page_size?: number;
-}) {
+}, signal?: AbortSignal) {
   return apiClient.get<DetectionGovernanceDecisionListResponse>(
     "/detection/governance/decisions",
-    { params, skipGlobalErrorToast: true },
+    { params, signal, skipGlobalErrorToast: true },
   );
 }
 
@@ -97,13 +98,14 @@ export function evaluatePromotionGate(body: {
 
 export function listPromotions(params: {
   tenant_id: string;
+  package_id?: string;
   candidate_detection_id?: string;
   status?: string;
   page?: number;
   page_size?: number;
-}) {
+}, signal?: AbortSignal) {
   return apiClient.get<DetectionPromotionListResponse>("/detection/promotions", {
-    params,
+    params, signal, skipGlobalErrorToast: true,
   });
 }
 

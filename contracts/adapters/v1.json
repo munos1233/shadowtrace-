@@ -1364,7 +1364,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "One object-kind page from a SourceAdapter.\n\nA page never combines kinds: schema and cursor therefore describe exactly\none independently checkpointed stream.",
+      "description": "One object-kind page from a SourceAdapter.\n\nlist_objects always returns one kind. The internal telemetry page uses\nLOG as a transport envelope for its independent, mixed log/asset stream.",
       "properties": {
         "items": {
           "items": {
@@ -1482,6 +1482,23 @@
           "default": "1",
           "title": "Schema Version",
           "type": "string"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Next Cursor"
+        },
+        "has_more": {
+          "default": false,
+          "title": "Has More",
+          "type": "boolean"
         }
       },
       "required": [

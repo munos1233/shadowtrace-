@@ -187,7 +187,7 @@ async def _snapshot(
         target = latest.details.get("assignee")
         assigned = bool(
             (target and target != principal.subject)
-            or principal.subject == latest.details.get("from_owner", latest.actor)
+            or principal.subject == (latest.details.get("from_owner") or latest.actor)
         )
     now = (await db.execute(select(func.clock_timestamp()))).scalar_one()
     simulated = settings.llm_mode.strip().lower() == "mock"
@@ -256,7 +256,7 @@ async def _snapshot(
     elif active and active.lease_until > now:
         view.update(eligible=True, in_progress=True)
     else:
-        view.update(eligible=True, can_confirm=principal.has_any_role([ROLE_ANALYST]))
+        view.update(eligible=True, can_confirm=work.investigator(principal, settings))
     return snapshot
 
 
@@ -302,7 +302,7 @@ async def review_incident(
     reason: str,
 ) -> dict[str, Any]:
     reason = valid_reason(reason)
-    if not principal.has_any_role([ROLE_ANALYST]):
+    if not work.investigator(principal, settings):
         raise IncidentReviewConflict("forbidden")
     async with factory() as db, db.begin():
         basis = await _snapshot(db, incident_id, principal, settings, lock=True)
@@ -352,7 +352,7 @@ async def review_incident(
                 or attempt is None
                 or attempt.review_id != review_id
                 or attempt.actor != principal.subject
-                or not principal.has_any_role([ROLE_ANALYST])
+                or not work.investigator(principal, settings)
             ):
                 raise IncidentReviewConflict()
             attempt.state = "completed"

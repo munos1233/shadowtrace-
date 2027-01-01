@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 
 from app.api.v1 import schemas as s
+from app.api.v1.dashboard_scope import mark_scope
 from app.api.v1.deps import DetectionGovernanceDep, DetectionRuleRuntimeDep
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
 from app.core.errors import ResourceNotFoundError
@@ -23,6 +24,7 @@ from app.models.detection_governance import (
     DetectionGovernanceRevokeRequest,
 )
 from app.models.detection_rule import CandidateDetectionQuery
+from app.services.business_scope import scope_for
 from app.services.detection_governance_service import assert_governance_tenant_access
 
 router = APIRouter(tags=["detection-governance"])
@@ -96,21 +98,25 @@ async def get_detection_governance_decision(
     response_model=s.DetectionGovernanceDecisionListResponse,
 )
 async def list_detection_governance_decisions(
+    response: Response,
     tenant_id: Annotated[str, Query(min_length=1, max_length=128)],
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     governance: DetectionGovernanceDep,
     binding_hash: str | None = None,
+    package_id: str | None = Query(default=None, min_length=1, max_length=128),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
 ) -> s.DetectionGovernanceDecisionListResponse:
     offset = (page - 1) * page_size
     items, total = await governance.list_decisions(
         tenant_id=tenant_id,
+        package_id=package_id,
         binding_hash=binding_hash,
         limit=page_size,
         offset=offset,
         principal=principal,
     )
+    mark_scope(response, principal, scope_for(principal))
     return s.DetectionGovernanceDecisionListResponse(
         total=total,
         page=page,
@@ -185,11 +191,13 @@ async def list_detection_evaluation_artifacts(
     response_model=s.DetectionEvaluationArtifactResponse,
 )
 async def get_detection_evaluation_artifact_by_path(
+    response: Response,
     path: Annotated[str, Query(min_length=1, max_length=512)],
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
 ) -> s.DetectionEvaluationArtifactResponse:
     artifact, relative = load_evaluation_artifact(path)
     assert_governance_tenant_access(principal, artifact.tenant_id)
+    mark_scope(response, principal, scope_for(principal))
     return s.DetectionEvaluationArtifactResponse(
         path=relative,
         artifact=artifact.model_dump(mode="json"),
@@ -201,6 +209,7 @@ async def get_detection_evaluation_artifact_by_path(
     response_model=s.DetectionCandidateListResponse,
 )
 async def list_detection_candidates(
+    response: Response,
     tenant_id: Annotated[str, Query(min_length=1, max_length=128)],
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     runtime: DetectionRuleRuntimeDep,
@@ -219,6 +228,7 @@ async def list_detection_candidates(
             page_size=page_size,
         )
     )
+    mark_scope(response, principal, scope_for(principal))
     return s.DetectionCandidateListResponse(
         total=result.total,
         page=result.page,

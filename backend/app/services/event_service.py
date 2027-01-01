@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
@@ -16,7 +17,8 @@ from typing import Any, Protocol, cast
 import orjson
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import and_, case, delete, func, inspect, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, inspect, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1049,8 +1051,21 @@ class EventService:
         "created_at": orm.SecurityEvent.created_at,
         "updated_at": orm.SecurityEvent.updated_at,
         "occurred_at": orm.SecurityEvent.occurred_at,
-        "severity": orm.SecurityEvent.severity,
-        "risk_score": orm.SecurityEvent.risk_score,
+        "severity": case(
+            {"critical": 4, "high": 3, "medium": 2, "low": 1},
+            value=orm.SecurityEvent.severity,
+            else_=0,
+        ),
+        # 与详情展示一致，明确评估为零与默认缺值分别参与全局排序。
+        "risk_score": case(
+            (orm.SecurityEvent.risk_score != 0, orm.SecurityEvent.risk_score),
+            (
+                orm.SecurityEvent.event_context_snapshot["risk_assessment"]["risk_score"]
+                == literal(0, type_=JSONB),
+                0,
+            ),
+            else_=-1,
+        ),
         "status": orm.SecurityEvent.status,
         "event_type": orm.SecurityEvent.event_type,
     }
@@ -1070,6 +1085,7 @@ class EventService:
         sort_by: str | None = None,
         sort_order: str | None = None,
         source_scope: Scope = None,
+        snapshot: AsyncSession | None = None,
     ) -> EventListResult:
         page = max(1, page)
         page_size = min(max(1, page_size), 200)
@@ -1117,10 +1133,16 @@ class EventService:
         sort_col = self._SORT_COLUMN_MAP.get(sort_by or "created_at", orm.SecurityEvent.created_at)
         descending = (sort_order or "desc") != "asc"
 
-        async with self._session_factory() as session:
+        async with (
+            nullcontext(snapshot) if snapshot is not None else self._session_factory()
+        ) as session:
+            await session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
             count_stmt = select(func.count()).select_from(orm.SecurityEvent)
             list_stmt = select(orm.SecurityEvent).order_by(
-                sort_col.desc() if descending else sort_col.asc()
+                sort_col.desc() if descending else sort_col.asc(),
+                orm.SecurityEvent.event_id,
             )
             if filters:
                 count_stmt = count_stmt.where(and_(*filters))

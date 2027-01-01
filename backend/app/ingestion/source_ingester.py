@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.adapters.source.base import BaseSourceAdapter, SourcePage
+from app.adapters.source.base import BaseSourceAdapter, CursorExpiredError
 from app.agents.rules.entity_validation import fqdn_if_valid
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.errors import ValidationError
 from app.db import models as orm
+from app.ingestion.poll_progress import Scan
+from app.ingestion.telemetry_page import TELEMETRY_TYPE, normalize_telemetry
 from app.models.enums import (
     ConnectorStatus,
     DispositionPolicy,
@@ -64,34 +69,47 @@ _EVENT_SOURCE_TYPES = (SourceIncident, SourceAlert)
 _SUPPORTING_SOURCE_TYPES = (SourceAsset, SourceLog)
 
 
-class IngestionKindSummary(BaseModel):
-    """One independently checkpointed object-kind ingestion result."""
+class _ExtraStream(StrEnum):
+    TELEMETRY = "telemetry"
+    SNAPSHOT = "evidence_snapshot"
 
+
+_Stream = SourceObjectKind | _ExtraStream
+
+
+class StreamSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    accepted: int = 0
+    duplicate: int = 0
+    rejected: int = 0
+    pages: int = 0
+    pending: bool = False
+    watermark_before: dict[str, Any] | None = None
+    watermark_after: dict[str, Any] | None = None
+    degraded: bool = False
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_serializer("watermark_before", "watermark_after", when_used="json")
+    def _public_watermark(self, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        # Celery 结果只携带已提交时间，续读游标仅供本地轮询进程使用。
+        if value is None:
+            return None
+        return {"updated_after": value.get("updated_after"), "pending": bool(value.get("cursor"))}
+
+
+class IngestionKindSummary(StreamSummary):
     object_kind: SourceObjectKind
-    accepted: int = 0
-    duplicate: int = 0
-    rejected: int = 0
-    watermark_before: dict[str, Any] | None = None
-    watermark_after: dict[str, Any] | None = None
-    degraded: bool = False
-    errors: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class IngestionSummary(BaseModel):
-    """Aggregate poll result with independently checkpointed kind details."""
+class IngestionSummary(StreamSummary):
+    """对象计数保留原口径，遥测独立计数。pages 包括所有尝试。"""
 
-    model_config = ConfigDict(extra="forbid")
-
-    accepted: int = 0
-    duplicate: int = 0
-    rejected: int = 0
-    watermark_before: dict[str, Any] | None = None
-    watermark_after: dict[str, Any] | None = None
-    degraded: bool = False
-    errors: list[dict[str, Any]] = Field(default_factory=list)
     kind_summaries: dict[str, IngestionKindSummary] = Field(default_factory=dict)
+    telemetry: StreamSummary | None = None
+    budget_exhausted: bool = False
+    deferred_streams: int = 0
+    _resume_connector: str | None = PrivateAttr(default=None)
 
 
 @dataclass(slots=True)
@@ -163,13 +181,15 @@ class SourceIngester:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         source_mode: str | None = None,
+        settings: Settings | None = None,
         supported_schema_versions: frozenset[str] = SUPPORTED_SCHEMA_VERSIONS,
         evidence_projection: EvidenceProjection | None = None,
         behavior_observation_projection: BehaviorObservationProjection | None = None,
     ) -> None:
         self._events = event_service
         self._session_factory = session_factory
-        self._source_mode = (source_mode or get_settings().source_mode).strip().lower()
+        self._settings = settings or get_settings()
+        self._source_mode = (source_mode or self._settings.source_mode).strip().lower()
         self._supported_schema_versions = (
             supported_schema_versions | {"2"}
             if self._source_mode == "adapter"
@@ -234,10 +254,14 @@ class SourceIngester:
         kinds = _normalize_object_kinds(object_types)
         stream_scope = adapter.checkpoint_scope
         aggregate = IngestionSummary()
+        clock = asyncio.get_running_loop()
+        deadline = clock.time() + self._settings.ingestion_poll_budget_s
 
         try:
-            health = await adapter.health_check()
+            async with asyncio.timeout_at(deadline):
+                health = await adapter.health_check()
         except Exception as exc:  # noqa: BLE001 — health failure is degradation
+            aggregate.budget_exhausted = clock.time() >= deadline
             health = ConnectorStatus.OFFLINE
             aggregate.errors.append(
                 {
@@ -247,6 +271,7 @@ class SourceIngester:
                 }
             )
         if health is not ConnectorStatus.ONLINE:
+            aggregate.pending = True
             aggregate.degraded = True
             aggregate.errors.append(
                 {
@@ -261,25 +286,39 @@ class SourceIngester:
                 error_category="connector_unavailable",
             )
             connector_ids = {row.connector_id for row in await self._adapter_connectors(adapter)}
-            for kind in kinds:
+            unavailable: list[_Stream] = [*kinds]
+            if adapter.evidence_mode != "none":
+                unavailable.append(
+                    _ExtraStream.TELEMETRY
+                    if adapter.evidence_mode == "paged"
+                    else _ExtraStream.SNAPSHOT
+                )
+                aggregate.telemetry = StreamSummary(
+                    degraded=True, pending=True, errors=list(aggregate.errors)
+                )
+            for stream in unavailable:
                 for connector_id in connector_ids:
                     await self._mark_kind_checkpoint(
                         connector_id,
-                        kind,
+                        stream,
                         health,
                         stream_scope=stream_scope,
                         error_category="connector_unavailable",
                     )
+            for kind in kinds:
                 aggregate.kind_summaries[kind.value] = IngestionKindSummary(
                     object_kind=kind,
+                    pending=True,
                     degraded=True,
                     errors=list(aggregate.errors),
                 )
             return aggregate
 
         try:
-            await self._refresh_adapter_connectors(adapter)
+            await self._refresh_adapter_connectors(adapter, deadline=deadline)
         except Exception as exc:  # noqa: BLE001 — connector discovery is transport
+            aggregate.pending = True
+            aggregate.budget_exhausted = clock.time() >= deadline
             aggregate.degraded = True
             aggregate.errors.append(
                 {
@@ -306,76 +345,134 @@ class SourceIngester:
             if scope
             else {row.connector_id for row in await self._adapter_connectors(adapter)}
         )
-        for kind in kinds:
-            result = await self._poll_kind(
-                adapter,
-                kind,
-                batch_size,
-                connector_ids=connector_ids,
-                stream_scope=stream_scope,
-            )
-            kind_result = IngestionKindSummary(
-                object_kind=kind,
-                accepted=result.accepted,
-                duplicate=result.duplicate,
-                rejected=result.rejected,
-                watermark_before=result.watermark_before,
-                watermark_after=result.watermark_after,
-                degraded=result.degraded,
-                errors=result.errors,
-            )
-            aggregate.kind_summaries[kind.value] = kind_result
-            aggregate.accepted += result.accepted
-            aggregate.duplicate += result.duplicate
-            aggregate.rejected += result.rejected
-            aggregate.degraded = aggregate.degraded or result.degraded
-            aggregate.errors.extend(result.errors)
+        # 先让每条流获得一页，再轮转续页。预算小于流数时，重启后也从最久未尝试的流开始。
+        targets: list[str | None] = [*sorted(connector_ids)] or [None]
+        jobs: list[tuple[str | None, _Stream]] = [(cid, kind) for kind in kinds for cid in targets]
+        mode = adapter.evidence_mode
+        if mode == "paged":
+            jobs.extend((cid, _ExtraStream.TELEMETRY) for cid in sorted(connector_ids))
+            if not connector_ids:
+                aggregate.degraded = True
+                aggregate.errors.append(
+                    {"stage": "evidence_projection", "error_category": "missing_scope"}
+                )
+        elif mode == "snapshot":
+            jobs.append((min(connector_ids, default=None), _ExtraStream.SNAPSHOT))
+        if connector_ids and len(jobs) > 1:
+            row = orm.SourceCheckpoint
+            async with self._session_factory() as session:
+                rows = await session.execute(
+                    select(row.connector_id, row.object_kind, row.updated_at).where(
+                        row.connector_id.in_(connector_ids), row.stream_scope == stream_scope
+                    )
+                )
+                touched = {(cid, code): stamp for cid, code, stamp in rows}
+            jobs.sort(key=lambda job: touched.get(job, datetime.min.replace(tzinfo=UTC)))
+        queue = deque(jobs)
+        aggregate.kind_summaries = {
+            kind.value: IngestionKindSummary(object_kind=kind) for kind in kinds
+        }
+        if mode != "none":
+            aggregate.telemetry = StreamSummary()
+        while (
+            queue
+            and aggregate.pages < self._settings.ingestion_max_pages
+            and clock.time() < deadline
+        ):
+            cid, stream = queue.popleft()
+            if stream is _ExtraStream.SNAPSHOT:
+                result = await self._poll_snapshot(adapter, cid, stream_scope, deadline)
+            else:
+                result = await self._poll_kind(
+                    adapter,
+                    stream,
+                    batch_size,
+                    connector_id=cid,
+                    stream_scope=stream_scope,
+                    deadline=deadline,
+                )
+            aggregate.pages += 1
+            detail: StreamSummary
+            if isinstance(stream, SourceObjectKind):
+                detail = aggregate.kind_summaries[stream.value]
+                _merge_counts(aggregate, result)
+            else:
+                assert aggregate.telemetry is not None
+                detail = aggregate.telemetry
+                aggregate.errors.extend(result.errors)
+                aggregate.degraded |= result.degraded
+            _merge_counts(detail, result)
+            if len(connector_ids) <= 1 or stream is _ExtraStream.SNAPSHOT:
+                if not detail.pages:
+                    detail.watermark_before = result.watermark_before
+                detail.watermark_after = result.watermark_after
+            detail.pages += 1
+            if result.pending:
+                queue.append((result._resume_connector or cid, stream))
+            if result.degraded:
+                detail.pending = True
+            aggregate.budget_exhausted |= result.budget_exhausted
+        for _, stream in queue:
+            if isinstance(stream, SourceObjectKind):
+                aggregate.kind_summaries[stream.value].pending = True
+            elif aggregate.telemetry:
+                aggregate.telemetry.pending = True
+        aggregate.deferred_streams = len(queue)
+        aggregate.budget_exhausted |= bool(queue)
+        aggregate.pending = bool(queue) or aggregate.degraded
         if len(kinds) == 1:
             only = aggregate.kind_summaries[kinds[0].value]
             aggregate.watermark_before = _copy_watermark(only.watermark_before)
             aggregate.watermark_after = _copy_watermark(only.watermark_after)
-        await self._project_adapter_evidence(adapter, summary=aggregate)
         return aggregate
+
+    async def _poll_snapshot(
+        self, adapter: BaseSourceAdapter, cid: str | None, scope: str, deadline: float
+    ) -> IngestionSummary:
+        # 旧版只支持整份快照，不复用对象流下界。只记调度位置，不捏造时间进度。
+        summary = IngestionSummary()
+        kind = _ExtraStream.SNAPSHOT
+        state = await self._load_checkpoint(cid, kind, stream_scope=scope) if cid else None
+        await self._project_adapter_evidence(adapter, summary=summary, deadline=deadline)
+        if cid and state:
+            if summary.degraded:
+                await self._mark_kind_checkpoint(
+                    cid,
+                    kind,
+                    ConnectorStatus.DEGRADED,
+                    stream_scope=scope,
+                    expected_version=state.row_version or 0,
+                    error_category="projection_failed",
+                )
+            else:
+                try:
+                    await self._commit_checkpoint(
+                        connector_id=cid,
+                        object_kind=kind,
+                        stream_scope=scope,
+                        watermark={"cursor": None, "updated_after": None},
+                        schema_version="1",
+                        expected_watermark=state.watermark,
+                        expected_row_version=state.row_version,
+                    )
+                except CheckpointConflictError:
+                    summary.degraded = True
+                    summary.errors.append(
+                        {"stage": "evidence_projection", "error_category": "checkpoint_conflict"}
+                    )
+        return summary
 
     async def _poll_kind(
         self,
         adapter: BaseSourceAdapter,
-        object_kind: SourceObjectKind,
-        batch_size: int,
-        *,
-        connector_ids: set[str],
-        stream_scope: str,
-    ) -> IngestionSummary:
-        """Poll one kind separately for every connector scope."""
-        summaries = [
-            await self._poll_connector_kind(
-                adapter,
-                object_kind,
-                batch_size,
-                connector_id=connector_id,
-                stream_scope=stream_scope,
-            )
-            for connector_id in (sorted(connector_ids) if connector_ids else [None])
-        ]
-        aggregate = IngestionSummary()
-        for summary in summaries:
-            _merge_counts(aggregate, summary)
-        if len(summaries) == 1:
-            aggregate.watermark_before = _copy_watermark(summaries[0].watermark_before)
-            aggregate.watermark_after = _copy_watermark(summaries[0].watermark_after)
-        return aggregate
-
-    async def _poll_connector_kind(
-        self,
-        adapter: BaseSourceAdapter,
-        object_kind: SourceObjectKind,
+        object_kind: _Stream,
         batch_size: int,
         *,
         connector_id: str | None,
         stream_scope: str,
+        deadline: float,
     ) -> IngestionSummary:
-        """Poll and commit exactly one connector/kind stream."""
-        object_types = [object_kind]
+        """每次只申请一页。网络读有截止时间，入库开始后允许本页完整提交。"""
         checkpoint = (
             await self._load_checkpoint(connector_id, object_kind, stream_scope=stream_scope)
             if connector_id is not None
@@ -386,215 +483,223 @@ class SourceIngester:
             watermark_before=_copy_watermark(before),
             watermark_after=_copy_watermark(before),
         )
-        cursor = _watermark_cursor(before)
-        updated_after = _watermark_time(before)
-        seen_cursors: set[str | None] = set()
+        scan = Scan.resume(before, self._settings.ingestion_overlap_s)
         checkpoint_connector_id = connector_id
-        checkpoint_version = checkpoint.row_version
-
-        while True:
-            if cursor in seen_cursors:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "cursor_loop",
-                    {"cursor": cursor},
-                    connector_id=checkpoint_connector_id,
-                    stream_scope=stream_scope,
-                    rejected=1,
-                )
-                break
-            seen_cursors.add(cursor)
-
-            try:
-                kwargs: dict[str, Any] = {
-                    "cursor": cursor,
-                    "updated_after": updated_after,
-                    "limit": batch_size,
+        try:
+            async with asyncio.timeout_at(deadline):
+                if object_kind is _ExtraStream.TELEMETRY:
+                    assert connector_id is not None
+                    telemetry = await adapter.list_evidence_page(
+                        connector_id=connector_id,
+                        cursor=scan.cursor,
+                        updated_after=scan.lower,
+                        limit=batch_size,
+                    )
+                    page = normalize_telemetry(
+                        telemetry, connector_id=connector_id, limit=batch_size
+                    )
+                else:
+                    page = await adapter.list_objects(
+                        [object_kind],
+                        connector_id=connector_id,
+                        cursor=scan.cursor,
+                        updated_after=scan.lower,
+                        limit=batch_size,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            summary.degraded = True
+            summary.budget_exhausted = (
+                isinstance(exc, TimeoutError) and asyncio.get_running_loop().time() >= deadline
+            )
+            category = "adapter_unavailable"
+            if isinstance(exc, CursorExpiredError) and scan.cursor:
+                category = "cursor_expired"
+            if category == "cursor_expired":
+                summary.watermark_after = scan.reset()
+            summary.errors.append(
+                {
+                    "stage": "adapter_poll",
+                    "error_category": category,
+                    "detail": {"type": type(exc).__name__, "message": str(exc)},
                 }
-                if connector_id is not None:
-                    kwargs["connector_id"] = connector_id
-                page = await adapter.list_objects(object_types, **kwargs)
-            except Exception as exc:  # noqa: BLE001 — poll reports degradation
-                summary.degraded = True
-                summary.errors.append(
-                    {
-                        "stage": "adapter_poll",
-                        "error_category": "adapter_unavailable",
-                        "detail": {"type": type(exc).__name__, "message": str(exc)},
-                    }
-                )
-                await self._record_quality(
-                    stage="adapter_poll",
-                    error_category="adapter_unavailable",
-                    detail={"adapter": adapter.name, "type": type(exc).__name__},
-                )
-                if checkpoint_connector_id is not None:
-                    await self._mark_kind_checkpoint(
-                        checkpoint_connector_id,
-                        object_kind,
-                        ConnectorStatus.DEGRADED,
-                        stream_scope=stream_scope,
-                        error_category="adapter_unavailable",
-                    )
-                break
-
-            page_connector_ids = {
-                item_connector
-                for item in page.items
-                if (item_connector := _connector_id(item)) is not None
-            }
-            if page.connector_id is not None:
-                page_connector_ids.add(page.connector_id)
-            if connector_id is not None and page_connector_ids - {connector_id}:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "page_connector_mismatch",
-                    {
-                        "expected_connector_id": connector_id,
-                        "actual_connector_ids": sorted(page_connector_ids),
-                    },
-                    connector_id=connector_id,
-                    stream_scope=stream_scope,
-                    rejected=max(1, len(page.items)),
-                )
-                break
-            if connector_id is None and len(page_connector_ids) > 1:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "page_connector_mismatch",
-                    {"actual_connector_ids": sorted(page_connector_ids)},
-                    connector_id=None,
-                    stream_scope=stream_scope,
-                    rejected=max(1, len(page.items)),
-                )
-                break
-            if checkpoint_connector_id is None and page_connector_ids:
-                checkpoint_connector_id = next(iter(page_connector_ids))
-
-            if page.object_kind is not object_kind:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "page_kind_mismatch",
-                    {
-                        "expected_kind": object_kind.value,
-                        "actual_kind": page.object_kind.value,
-                    },
-                    connector_id=checkpoint_connector_id,
-                    stream_scope=stream_scope,
-                    rejected=max(1, len(page.items)),
-                )
-                break
-            if any(
-                isinstance(ref := getattr(item, "reference", None), SourceReference)
-                and ref.source_kind is not object_kind
-                for item in page.items
-            ):
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "page_item_kind_mismatch",
-                    {"expected_kind": object_kind.value},
-                    connector_id=checkpoint_connector_id,
-                    stream_scope=stream_scope,
-                    rejected=max(1, len(page.items)),
-                )
-                break
-            if page.malformed_items:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "malformed_payload",
-                    {"malformed_items": page.malformed_items},
-                    connector_id=checkpoint_connector_id,
-                    stream_scope=stream_scope,
-                    rejected=page.malformed_items,
-                )
-                break
-            if page.schema_version not in self._supported_schema_versions:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "schema_unsupported",
-                    {"schema_version": page.schema_version},
-                    connector_id=checkpoint_connector_id,
-                    stream_scope=stream_scope,
-                    rejected=max(1, len(page.items)),
-                )
-                break
-
-            page_summary, page_connectors = await self.ingest_items(
-                page.items,
-                source_type=adapter.name,
             )
-            _merge_counts(summary, page_summary)
-            if checkpoint_connector_id is None and len(page_connectors) == 1:
-                checkpoint_connector_id = next(iter(page_connectors))
-
-            if page_summary.rejected:
-                if checkpoint_connector_id is not None:
-                    await self._mark_kind_checkpoint(
-                        checkpoint_connector_id,
-                        object_kind,
-                        ConnectorStatus.DEGRADED,
-                        stream_scope=stream_scope,
-                        error_category="object_rejected",
-                    )
-                # Accepted objects remain idempotent; no watermark advance means
-                # a retry can safely replay the page and recover rejected items.
-                break
-
-            if page.has_more and not page.next_cursor:
-                await self._reject_page(
-                    summary,
-                    object_kind,
-                    "invalid_pagination",
-                    {"reason": "has_more_without_next_cursor"},
-                    connector_id=checkpoint_connector_id,
-                    stream_scope=stream_scope,
-                    rejected=1,
-                )
-                break
-
-            if checkpoint_connector_id is None:
-                # An empty unscoped page has no durable connector identity.
-                # Replaying it is safer than inventing an adapter-wide cursor.
-                break
-
-            after = _next_watermark(
-                before=summary.watermark_after,
-                page=page,
+            await self._record_quality(
+                stage="adapter_poll",
+                error_category=category,
+                detail={"adapter": adapter.name, "type": type(exc).__name__},
             )
-            try:
-                committed = await self._commit_checkpoint(
-                    connector_id=checkpoint_connector_id,
-                    object_kind=object_kind,
+            if connector_id is not None:
+                await self._mark_kind_checkpoint(
+                    connector_id,
+                    object_kind,
+                    ConnectorStatus.DEGRADED,
                     stream_scope=stream_scope,
-                    watermark=after,
-                    schema_version=page.schema_version,
-                    expected_watermark=summary.watermark_after,
-                    expected_row_version=checkpoint_version,
+                    error_category=category,
+                    expected_version=checkpoint.row_version or 0,
+                    rewind=scan.reset() if category == "cursor_expired" else None,
                 )
-            except CheckpointConflictError as exc:
-                summary.degraded = True
-                summary.errors.append(
-                    {
-                        "stage": "checkpoint_commit",
-                        "error_category": "checkpoint_conflict",
-                        "detail": {"kind": object_kind.value, "message": str(exc)},
-                    }
+            return summary
+
+        page_connector_ids = {
+            item_connector
+            for item in page.items
+            if (item_connector := _connector_id(item)) is not None
+        }
+        if page.connector_id is not None:
+            page_connector_ids.add(page.connector_id)
+        if connector_id is not None and page_connector_ids - {connector_id}:
+            await self._reject_page(
+                summary,
+                object_kind,
+                "page_connector_mismatch",
+                {
+                    "expected_connector_id": connector_id,
+                    "actual_connector_ids": sorted(page_connector_ids),
+                },
+                connector_id=connector_id,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=max(1, len(page.items)),
+            )
+            return summary
+        if connector_id is None and len(page_connector_ids) > 1:
+            await self._reject_page(
+                summary,
+                object_kind,
+                "page_connector_mismatch",
+                {"actual_connector_ids": sorted(page_connector_ids)},
+                connector_id=None,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=max(1, len(page.items)),
+            )
+            return summary
+        if checkpoint_connector_id is None and page_connector_ids:
+            checkpoint_connector_id = next(iter(page_connector_ids))
+
+        if isinstance(object_kind, SourceObjectKind) and page.object_kind is not object_kind:
+            await self._reject_page(
+                summary,
+                object_kind,
+                "page_kind_mismatch",
+                {
+                    "expected_kind": object_kind.value,
+                    "actual_kind": page.object_kind.value,
+                },
+                connector_id=checkpoint_connector_id,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=max(1, len(page.items)),
+            )
+            return summary
+        if isinstance(object_kind, SourceObjectKind) and any(
+            isinstance(ref := getattr(item, "reference", None), SourceReference)
+            and ref.source_kind is not object_kind
+            for item in page.items
+        ):
+            await self._reject_page(
+                summary,
+                object_kind,
+                "page_item_kind_mismatch",
+                {"expected_kind": object_kind.value},
+                connector_id=checkpoint_connector_id,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=max(1, len(page.items)),
+            )
+            return summary
+        if page.malformed_items:
+            await self._reject_page(
+                summary,
+                object_kind,
+                "malformed_payload",
+                {"malformed_items": page.malformed_items},
+                connector_id=checkpoint_connector_id,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=page.malformed_items,
+            )
+            return summary
+        if page.schema_version not in self._supported_schema_versions:
+            await self._reject_page(
+                summary,
+                object_kind,
+                "schema_unsupported",
+                {"schema_version": page.schema_version},
+                connector_id=checkpoint_connector_id,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=max(1, len(page.items)),
+            )
+            return summary
+
+        try:
+            after = scan.advance(page)
+        except ValueError as exc:
+            await self._reject_page(
+                summary,
+                object_kind,
+                str(exc),
+                {},
+                connector_id=checkpoint_connector_id,
+                stream_scope=stream_scope,
+                expected_version=checkpoint.row_version or 0,
+                rejected=1,
+            )
+            return summary
+
+        page_summary, page_connectors = await self.ingest_items(
+            page.items,
+            source_type=adapter.name,
+        )
+        _merge_counts(summary, page_summary)
+        if checkpoint_connector_id is None and len(page_connectors) == 1:
+            checkpoint_connector_id = next(iter(page_connectors))
+
+        if page_summary.rejected or page_summary.degraded:
+            summary.degraded = True
+            if checkpoint_connector_id is not None:
+                await self._mark_kind_checkpoint(
+                    checkpoint_connector_id,
+                    object_kind,
+                    ConnectorStatus.DEGRADED,
+                    stream_scope=stream_scope,
+                    expected_version=checkpoint.row_version or 0,
+                    error_category="object_rejected"
+                    if page_summary.rejected
+                    else "projection_failed",
                 )
-                break
-            summary.watermark_after = _copy_watermark(committed.watermark)
-            checkpoint_version = committed.row_version
+            # Accepted objects remain idempotent; no watermark advance means
+            # a retry can safely replay the page and recover rejected items.
+            return summary
 
-            if not page.has_more:
-                break
-            cursor = page.next_cursor
+        if checkpoint_connector_id is None:
+            # 无归属的空页不能跨连接器保存断点。
+            return summary
 
+        try:
+            committed = await self._commit_checkpoint(
+                connector_id=checkpoint_connector_id,
+                object_kind=object_kind,
+                stream_scope=stream_scope,
+                watermark=after,
+                schema_version=page.schema_version,
+                expected_watermark=before,
+                expected_row_version=checkpoint.row_version,
+            )
+        except CheckpointConflictError as exc:
+            summary.degraded = True
+            summary.errors.append(
+                {
+                    "stage": "checkpoint_commit",
+                    "error_category": "checkpoint_conflict",
+                    "detail": {"kind": object_kind.value, "message": str(exc)},
+                }
+            )
+            return summary
+        summary.watermark_after = _copy_watermark(committed.watermark)
+        summary.pending = page.has_more
+        summary._resume_connector = checkpoint_connector_id
         return summary
 
     async def ingest_items(
@@ -681,26 +786,30 @@ class SourceIngester:
         adapter: BaseSourceAdapter,
         *,
         summary: IngestionSummary,
+        deadline: float | None = None,
     ) -> None:
         behavior_failures: list[dict[str, Any]] = []
         try:
-            # Evidence has its own idempotent identities. Until adapters expose
-            # a dedicated evidence watermark, replay the page rather than reuse
-            # the SourceObject watermark and risk permanently skipping a failed
-            # projection write.
-            page = await adapter.list_evidence_records(updated_after=None)
+            async with asyncio.timeout_at(deadline):
+                page = await adapter.list_evidence_records(updated_after=None)
+            if page is not None and (page.has_more or page.next_cursor is not None):
+                raise ValueError("snapshot_cannot_paginate")
             if page is None:
                 return
             if page.schema_version not in self._supported_schema_versions:
                 raise ValueError(f"unsupported evidence schema_version={page.schema_version}")
-            await self._evidence_projection.ingest_records(
+            inserted = await self._evidence_projection.ingest_records(
                 page.records_by_source,
                 source_product=page.source_product,
                 source_tenant_id=page.source_tenant_id,
                 connector_id=page.connector_id,
                 schema_version=page.schema_version,
-                watermark=summary.watermark_after,
+                watermark=None,
                 on_persisted=self._behavior_on_persisted(behavior_failures),
+            )
+            summary.accepted += inserted
+            summary.duplicate += (
+                sum(len(rows) for rows in page.records_by_source.values()) - inserted
             )
             for failure in behavior_failures:
                 self._mark_behavior_projection_failure(
@@ -708,6 +817,11 @@ class SourceIngester:
                     source_record_id=str(failure["source_record_id"]),
                 )
         except Exception as exc:  # noqa: BLE001 — project gap degrades, never fabricates
+            summary.budget_exhausted = (
+                isinstance(exc, TimeoutError)
+                and deadline is not None
+                and asyncio.get_running_loop().time() >= deadline
+            )
             summary.degraded = True
             summary.errors.append(
                 {
@@ -803,6 +917,12 @@ class SourceIngester:
                 if existing is not None:
                     from app.audit_export.identity import ADAPTER_OBSERVATION
 
+                    record_id = existing.source_record_id
+                    if (
+                        TELEMETRY_TYPE in (existing.source_object_type, ref.source_object_type)
+                        and existing.source_object_type != ref.source_object_type
+                    ):
+                        raise ValueError("telemetry_type_conflict")
                     if (
                         ADAPTER_OBSERVATION in (existing.source_object_type, ref.source_object_type)
                         and existing.source_object_type != ref.source_object_type
@@ -1020,7 +1140,7 @@ class SourceIngester:
     async def _load_checkpoint(
         self,
         connector_id: str,
-        object_kind: SourceObjectKind,
+        object_kind: _Stream,
         *,
         stream_scope: str,
     ) -> _CheckpointState:
@@ -1046,7 +1166,7 @@ class SourceIngester:
         self,
         *,
         connector_id: str,
-        object_kind: SourceObjectKind,
+        object_kind: _Stream,
         stream_scope: str,
         watermark: dict[str, Any],
         schema_version: str,
@@ -1167,16 +1287,36 @@ class SourceIngester:
     async def _mark_kind_checkpoint(
         self,
         connector_id: str,
-        object_kind: SourceObjectKind,
+        object_kind: _Stream,
         status: ConnectorStatus,
         *,
         stream_scope: str,
         error_category: str,
+        expected_version: int | None = None,
+        rewind: dict[str, Any] | None = None,
     ) -> None:
         async with self._session_factory() as session:
             async with session.begin():
                 connector = await session.get(orm.SourceConnector, connector_id)
                 if connector is None:
+                    return
+                if rewind is not None:
+                    await session.execute(
+                        update(orm.SourceCheckpoint)
+                        .where(
+                            orm.SourceCheckpoint.connector_id == connector_id,
+                            orm.SourceCheckpoint.object_kind == object_kind.value,
+                            orm.SourceCheckpoint.stream_scope == stream_scope,
+                            orm.SourceCheckpoint.row_version == expected_version,
+                        )
+                        .values(
+                            watermark=rewind,
+                            cursor=None,
+                            status=status.value,
+                            degraded_reason=error_category,
+                            row_version=orm.SourceCheckpoint.row_version + 1,
+                        )
+                    )
                     return
                 statement = (
                     pg_insert(orm.SourceCheckpoint)
@@ -1195,8 +1335,12 @@ class SourceIngester:
                             orm.SourceCheckpoint.object_kind,
                             orm.SourceCheckpoint.stream_scope,
                         ],
+                        where=orm.SourceCheckpoint.row_version == expected_version
+                        if expected_version is not None
+                        else None,
                         set_={
                             "status": status.value,
+                            "updated_at": func.now(),
                             "degraded_reason": error_category or None,
                             "row_version": orm.SourceCheckpoint.row_version + 1,
                         },
@@ -1204,8 +1348,12 @@ class SourceIngester:
                 )
                 await session.execute(statement)
 
-    async def _refresh_adapter_connectors(self, adapter: BaseSourceAdapter) -> None:
-        for connector in await adapter.list_connectors():
+    async def _refresh_adapter_connectors(
+        self, adapter: BaseSourceAdapter, *, deadline: float
+    ) -> None:
+        async with asyncio.timeout_at(deadline):
+            connectors = await adapter.list_connectors()
+        for connector in connectors:
             if not isinstance(connector, SourceConnector):
                 raise TypeError("list_connectors must return SourceConnector items")
             await self._persist_connector(connector, adapter_name=adapter.name)
@@ -1228,13 +1376,14 @@ class SourceIngester:
     async def _reject_page(
         self,
         summary: IngestionSummary,
-        object_kind: SourceObjectKind,
+        object_kind: _Stream,
         category: str,
         detail: dict[str, Any],
         *,
         connector_id: str | None,
         stream_scope: str,
         rejected: int,
+        expected_version: int,
     ) -> None:
         summary.rejected += rejected
         summary.degraded = True
@@ -1257,6 +1406,7 @@ class SourceIngester:
                 ConnectorStatus.DEGRADED,
                 stream_scope=stream_scope,
                 error_category=category,
+                expected_version=expected_version,
             )
 
     async def _record_quality(
@@ -1284,58 +1434,6 @@ class SourceIngester:
                 "FileSourceAdapter requires explicit SOURCE_MODE=file; "
                 "automatic fallback is forbidden"
             )
-
-
-def _item_source_updated_at(item: Any) -> datetime | None:
-    reference = getattr(item, "reference", None)
-    stamp = getattr(reference, "source_updated_at", None) if reference is not None else None
-    return stamp if isinstance(stamp, datetime) else None
-
-
-def _max_item_updated_after(page: SourcePage) -> str | None:
-    stamps = [stamp for stamp in (_item_source_updated_at(item) for item in page.items) if stamp]
-    if not stamps:
-        return None
-    return max(stamps).isoformat()
-
-
-def _later_updated_after(left: str | None, right: str | None) -> str | None:
-    if left is None:
-        return right
-    if right is None:
-        return left
-    left_dt = _watermark_time({"updated_after": left})
-    right_dt = _watermark_time({"updated_after": right})
-    if left_dt is None:
-        return right
-    if right_dt is None:
-        return left
-    return right if right_dt >= left_dt else left
-
-
-def _next_watermark(
-    *,
-    before: dict[str, Any] | None,
-    page: SourcePage,
-) -> dict[str, Any]:
-    previous_updated = (before or {}).get("updated_after")
-    if isinstance(previous_updated, datetime):
-        previous_updated = previous_updated.isoformat()
-    elif previous_updated is not None:
-        previous_updated = str(previous_updated)
-    if page.has_more:
-        updated_after = previous_updated
-    elif page.items:
-        updated_after = _later_updated_after(previous_updated, _max_item_updated_after(page))
-    else:
-        # Empty terminal page: never jump to wall-clock server_time. Mock XDR
-        # sets server_time=now, which would skip historical gold seeds on the
-        # next poll.
-        updated_after = previous_updated
-    return {
-        "cursor": page.next_cursor,
-        "updated_after": updated_after,
-    }
 
 
 def _watermark_cursor(watermark: dict[str, Any] | None) -> str | None:
@@ -1384,7 +1482,7 @@ def _normalize_object_kinds(
     return kinds
 
 
-def _merge_counts(target: IngestionSummary, source: IngestionSummary) -> None:
+def _merge_counts(target: StreamSummary, source: StreamSummary) -> None:
     target.accepted += source.accepted
     target.duplicate += source.duplicate
     target.rejected += source.rejected
