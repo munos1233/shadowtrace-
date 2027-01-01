@@ -88,6 +88,10 @@ def check_workflows(root: Path = ROOT) -> int:
         "backend-regression-test": (
             "test_cross_session_regression.py",
             "test_business_audit_export.py",
+            "test_correlation_release_b3.py",
+            "test_correlation_history.py",
+            "test_sequence_metering.py",
+            "test_sequence_selection.py",
         ),
         "backend-test": ("release_migration --upgrade", "pytest tests -o addopts=", "--junit "),
         "backend-test-gates": ("--fail-under=75", "SHADOWTRACE_TEST_SHUFFLE_SEED"),

@@ -28,7 +28,9 @@ from app.detection.sequences.releases import (
     TRANSFER_RULES,
     SequenceRelease,
     eligible_rows,
+    eligible_step,
     execution_policy,
+    frozen_release,
     transfer_trust_matches,
 )
 from app.detection.sequences.selection import select_evidence
@@ -43,6 +45,12 @@ _IndexKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 
 
 def _matches_step(row: BehaviorObservation | _StepRef, step: dict[str, object]) -> bool:
+    # 仅对已冻结的动作并集逐项匹配，不能跳过类别或其他条件。
+    actions = step.get("action")
+    if isinstance(actions, str) and "|" in actions:
+        if not row.action or row.action not in actions.split("|"):
+            return False
+        step = {**step, "action": row.action}
     if isinstance(row, _StepRef):
         # 冻结的影子规则只使用动作与类别。入索引前已对完整观察执行准入判断。
         return step == {"action": row.action, "category": row.category}
@@ -76,7 +84,7 @@ def _resolve_sequence_release(rule: DetectionRuleDefinition) -> tuple[SequenceRe
             "event_sequence requires sequence_id in match_criteria",
             details={"rule_id": rule.rule_id},
         )
-    release = _KNOWN_SEQUENCE_RELEASES.get(sequence_id)
+    release = frozen_release(sequence_id, criteria.get("sequence_hash"))
     if release is None:
         raise ValidationError(
             "unsupported sequence package",
@@ -230,7 +238,14 @@ def selected_sequences(
         return
     base_rows = _dedupe_observations(observations)
     if steps[-1]["action"] == "egress":
-        base_rows = metered(base_rows)
+        # 计量身份按整段分区核对，随后恢复各条规则精确的目的地准入条件。
+        base_rows = [
+            r
+            for r in metered(base_rows)
+            if r.action != "egress"
+            or not r.normalized_attributes.get("volume_kind")
+            or eligible_step(release, r)
+        ]
     rows = [o for o in base_rows if any(_matches_step(o, s) for s in steps)]
     if release in PRIVILEGE_RULES:
         rows = list(resolve_grants(rows))
@@ -292,7 +307,7 @@ def weak_host_contexts(
     """Same host without one user is context only, not a completed chain."""
     by_host: dict[str, list[BehaviorObservation]] = {}
     for observation in _dedupe_observations(observations):
-        if steps and not any(observation_matches_criteria(observation, step) for step in steps):
+        if steps and not any(_matches_step(observation, step) for step in steps):
             continue
         hosts = {
             ref.entity_id.strip()
@@ -408,7 +423,7 @@ class EventSequenceOperator:
                 handle_missing_group_key(rule)
                 continue
             if release not in TRANSFER_RULES and not any(
-                observation_matches_criteria(observation, step) for step in steps
+                _matches_step(observation, step) for step in steps
             ):
                 continue
             partition = sequence_subject(observation)
@@ -433,6 +448,7 @@ class EventSequenceOperator:
                             "new_device",
                             "resource_alias",
                             "audit_issuer",
+                            "trusted_device_fingerprint",
                             "task_alias",
                             "session_instance",
                             "destination_alias",

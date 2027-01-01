@@ -7,7 +7,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { Alert, Button, Card, Checkbox, Form, Input, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import {
-  riskText, statusText, admissionLabel, conclusionLabel,
+  riskText, riskReasons, statusText, admissionLabel, conclusionLabel,
   getIncident,
   listIncidents,
   getPendingSources,
@@ -183,25 +183,71 @@ export default function IncidentListPage() {
   );
 }
 
-// 只有主动查看才取历史，归档结果与当前模型确认状态独立。
+const revisionCauses: Record<string, string> = {
+  no_current_match: "当前证据不再满足规则",
+  risk_policy: "评分策略变更",
+  rules: "关联规则变更",
+  evidence: "证据引用变更",
+  selection: "计分证据变更",
+  risk: "风险分或评分依据变更",
+  evidence_contract: "证据契约变更",
+};
+
+function archivedLabels(labels: Record<string, string>, codes?: string[]) {
+  return codes?.map(code => Object.prototype.hasOwnProperty.call(labels, code) ? labels[code] : code)
+    .join("、") || "未记录";
+}
+
+function RevisionRisk({ item }: { item: IncidentRevision }) {
+  // 历史等级和分值各自按归档展示，不用当前策略倒推旧结论。
+  const summary = [
+    item.risk_level && archivedLabels(riskText, [item.risk_level]),
+    item.risk_score != null && `${item.risk_score} 分`,
+  ].filter(Boolean).join(" · ");
+  return <>
+    <div>原风险 {summary || "未记录"}
+      {item.policy_version != null && ` · 评分策略 v${item.policy_version}`}
+    </div>
+    <div>原评分依据 {archivedLabels(riskReasons, item.risk_reasons)}</div>
+    <div>变更原因 {archivedLabels(revisionCauses, item.revision_causes)}</div>
+  </>;
+}
+
+// 切换案号时立即丢弃上个案件的归档、分页游标和进行中的请求。
 export function IncidentHistory({ incidentId }: { incidentId: string }) {
+  return <RevisionPanel key={incidentId} incidentId={incidentId} />;
+}
+
+function RevisionPanel({ incidentId }: { incidentId: string }) {
   const [page, setPage] = useState<{ before: number | null; history: IncidentRevision[] } | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState<{ before?: number } | null>(null);
   const [failed, setFailed] = useState(false);
-  const load = (before?: number) => {
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    listIncidentRevisions(incidentId, query.before, controller.signal)
+      .then(({ data }) => {
+        if (!controller.signal.aborted) setPage(data);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setQuery(null);
+        setFailed(true);
+      });
+    return () => controller.abort();
+  }, [incidentId, query]);
+  const show = (next: typeof query) => {
+    setPage(null);
     setFailed(false);
-    setLoading(true);
-    listIncidentRevisions(incidentId, before)
-      .then(({ data }) => setPage(data))
-      .catch(() => { setPage(null); setFailed(true); })
-      .finally(() => setLoading(false));
+    setQuery(next);
   };
 
   return (
     <div style={{ marginTop: 16 }}>
-      <Button loading={loading} onClick={() => page ? setPage(null) : load()}>
-        {page ? "收起历史版本" : "查看历史版本"}
+      <Button aria-expanded={Boolean(query)} onClick={() => show(query ? null : {})}>
+        {query ? "收起历史版本" : "查看历史版本"}
       </Button>
+      {query && !page && <Typography.Text role="status"> 正在读取历史版本</Typography.Text>}
       {failed && <Alert type="warning" message="历史版本暂不可用" />}
       {page && (
         <Card size="small" title="历史版本 · 仅供追溯，不能用于处置">
@@ -209,13 +255,15 @@ export function IncidentHistory({ incidentId }: { incidentId: string }) {
           {page.history.map((item) => (
             <Typography.Paragraph key={item.revision}>
               版本 {item.revision} · {item.reason === "withdrawn" ? "已撤回" : "已替代"}
-              {" · "}{new Date(item.retired_at).toLocaleString()} · 观察 {item.observation_ids.length} 条
+              {" · "}{formatWhen(item.retired_at)}
+              {item.observation_ids && ` · 观察 ${item.observation_ids.length} 条`}
               {item.work_state && ` · 人工调查 ${statusText[item.work_state]}`}
               {item.review_conclusion && ` · ${item.review_simulated ? "历史模拟研判" : "历史研判"} ${conclusionLabel[item.review_conclusion] ?? "待人工判断"}`}
+              <RevisionRisk item={item} />
             </Typography.Paragraph>
           ))}
-          {page.before !== null && (
-            <Button loading={loading} onClick={() => load(page.before ?? undefined)}>更早版本</Button>
+          {page.before != null && (
+            <Button onClick={() => show({ before: page.before ?? undefined })}>更早版本</Button>
           )}
         </Card>
       )}

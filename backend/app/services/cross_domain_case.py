@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import AsyncIterator, Collection, Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -32,7 +33,7 @@ from app.detection.sequences.releases import (
     eligible_rows,
     execution_policy,
 )
-from app.detection.sequences.volume import windows
+from app.detection.sequences.volume import redundant_upload_ids, windows
 from app.ingestion.audit_sources import AUDIT_PRODUCTS, local_user
 from app.models.detection_rule import (
     CandidateDetectionProvenance,
@@ -48,7 +49,7 @@ from app.services import cross_context as context
 from app.services import incident_publication as publication
 from app.services.audit_interpretation import interpret
 from app.services.behavior_observation_service import row_to_behavior_observation
-from app.services.detection_rule_resolver import build_candidate_detection
+from app.services.detection_rule_resolver import build_candidate_detection, compile_rule_package
 
 _RELEASES = tuple(SEQUENCES.values())
 _BASELINE_LIMIT = 32
@@ -845,10 +846,14 @@ async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _
     # 仅准备候选。延迟提交到案件、基线及失效回收共用的事务边界。
     await _bind_published(session, matches)
     planned = {}
+    compiled: dict[tuple[str, str], DetectionRulePackage] = {}
     for match in matches:
         release: SequenceRelease = match["release"]
-        rule = _rule(release, match["tenant"])
-        package = _package(match["tenant"], rule)
+        package_key = (match["tenant"], release.sequence_hash)
+        if package_key not in compiled:
+            compiled[package_key] = _package(match["tenant"], _rule(release, match["tenant"]))
+        package = compiled[package_key]
+        rule = package.rules[0]
         ordered = [
             {
                 "observation_id": item.observation_id,
@@ -917,39 +922,62 @@ async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _
     return planned
 
 
-async def _cases(
+@dataclass
+class CaseDraft:
+    body: dict[str, Any]
+    passive: set[str]
+    preview: list[dict[str, Any]]
+    endpoints: list[str]
+
+    def revises(self, existing: orm.CrossDomainIncident) -> bool:
+        body, passive = self.body, self.passive
+        # 旧库仅移走已确认的背景引用时，原复核结论仍有效。任何更正或撤回都不能走此分支。
+        old = set(existing.observation_ids)
+        new = set(body["observation_ids"])
+        cleaned = (
+            bool(old - new)
+            and (old - new) <= passive
+            and new <= old
+            and _same_remaining_steps(existing.timeline, body["timeline"], new)
+            and _decision_baseline(existing.baseline_state)
+            == _decision_baseline(body["baseline_state"])
+            and all(
+                getattr(existing, k) == body[k]
+                for k in (
+                    "candidate_ids",
+                    "identity_scope",
+                    "risk_score",
+                    "risk_level",
+                    "risk_reasons",
+                    "sequence_ids",
+                    "sequence_hashes",
+                )
+            )
+        )
+        # 仅增加脱敏别名和解释标签时保持原人工结论。旧版证据、分值或候选
+        # 有任何实质变化都必须归档，不能以策略升级掩盖反证。
+        return not (
+            cleaned or _metadata_upgrade(existing, body) or _background_only_change(existing, body)
+        )
+
+
+async def case_drafts(
     session: AsyncSession,
-    observations: list[Any],
     matches: list[dict[str, Any]],
     plan: _Plan,
-    *,
-    scopes: set[publication.Scope],
-    expected: publication.Versions,
-    incremental: bool = False,
-    session_keys: set[tuple[str, str, str]] | None = None,
     probe_delta: list[Any] | None = None,
-) -> tuple[int, int]:
-    versions = await publication.reserve(session, "cross", scopes, expected=expected)
-    if incremental != (session_keys is not None):
-        raise _StaleSnapshot()
-    if not incremental:
-        await _validate_audit(session, observations)
-    if probe_delta is None:
-        await _write_baselines(session, observations, affected=scopes, sessions=session_keys)
+) -> AsyncIterator[CaseDraft]:
+    # 试算与在线发布共用同一个只读投影。每次只持有一个案件的端侧上下文。
     candidate_ids = {key: item["candidate_detection_id"] for key, item in plan.items()}
     grouped = defaultdict(list)
     for match in matches:
         grouped[_case_key(match)].append(match)
-    created = 0
-    updated = 0
-    live: set[str] = set()
     corrections = await _counterevidence(
         session, (o for group in grouped.values() for o in group[0]["context"])
     )
     for key, items in grouped.items():
         tenant, account, session_id, _ = key
         identity = items[0].get("identity") or _identity(key)
-        live.add(identity)
         passive: set[str] = set()
         chosen = _business_steps(
             items[0]["context"], items, tenant, account, session_id, passive, corrections
@@ -971,14 +999,6 @@ async def _cases(
             for row in probe_delta
         ):
             continue
-        # 范围时钟只仲裁并发。展示版本按案件递进，重算和同账号其他会话不占号。
-        if (tenant, account) not in versions:
-            raise _StaleSnapshot()
-        existing = await session.scalar(
-            select(orm.CrossDomainIncident)
-            .where(orm.CrossDomainIncident.identity_key == identity)
-            .with_for_update()
-        )
         # 不把旧时间线拼接到新计算上。按已命中的会话索引补齐全部强证据。
         endpoint = []
         strong = context.context_query(window, strong=True)
@@ -1054,6 +1074,47 @@ async def _cases(
             "first_seen": min(moments),
             "last_seen": max(moments),
         }
+        yield CaseDraft(body, passive, preview, [o.observation_id for o in endpoint])
+
+
+async def _cases(
+    session: AsyncSession,
+    observations: list[Any],
+    matches: list[dict[str, Any]],
+    plan: _Plan,
+    *,
+    scopes: set[publication.Scope],
+    expected: publication.Versions,
+    incremental: bool = False,
+    session_keys: set[tuple[str, str, str]] | None = None,
+    probe_delta: list[Any] | None = None,
+) -> tuple[int, int]:
+    versions = await publication.reserve(session, "cross", scopes, expected=expected)
+    if incremental != (session_keys is not None):
+        raise _StaleSnapshot()
+    if not incremental:
+        await _validate_audit(session, observations)
+    if probe_delta is None:
+        await _write_baselines(session, observations, affected=scopes, sessions=session_keys)
+    created = 0
+    updated = 0
+    # 端侧增量只重建相交的窗口，未相交的同会话分区仍然存活。
+    live = {m.get("identity") or _identity(_case_key(m)) for m in matches}
+    async for draft in case_drafts(session, matches, plan, probe_delta):
+        body, preview, passive = draft.body, draft.preview, draft.passive
+        tenant, account, identity = (
+            body["source_tenant_id"],
+            body["account_id"],
+            body["identity_key"],
+        )
+        # 范围时钟只仲裁并发。展示版本按案件递进，重算和同账号其他会话不占号。
+        if (tenant, account) not in versions:
+            raise _StaleSnapshot()
+        existing = await session.scalar(
+            select(orm.CrossDomainIncident)
+            .where(orm.CrossDomainIncident.identity_key == identity)
+            .with_for_update()
+        )
         if existing is None:
             record = orm.IncidentRevision
             retired = await session.scalar(
@@ -1071,9 +1132,7 @@ async def _cases(
                 publication_version=(retired or 0) + 1,
                 weak_context=preview,
             )
-            await incident_work.handoff(
-                session, current, observation_ids=[o.observation_id for o in endpoint]
-            )
+            await incident_work.handoff(session, current, observation_ids=draft.endpoints)
             session.add(current)
             created += 1
         else:
@@ -1084,43 +1143,16 @@ async def _cases(
                 if field != "incident_id"
             )
             if changed:
-                # 旧库仅移走已确认的背景引用时，原复核结论仍有效。任何更正或撤回都不能走此分支。
-                old = set(existing.observation_ids)
-                new = set(body["observation_ids"])
-                cleaned = (
-                    bool(old - new)
-                    and (old - new) <= passive
-                    and new <= old
-                    and _same_remaining_steps(existing.timeline, body["timeline"], new)
-                    and _decision_baseline(existing.baseline_state)
-                    == _decision_baseline(body["baseline_state"])
-                    and all(
-                        getattr(existing, k) == body[k]
-                        for k in (
-                            "candidate_ids",
-                            "identity_scope",
-                            "risk_score",
-                            "risk_level",
-                            "risk_reasons",
-                            "sequence_ids",
-                            "sequence_hashes",
-                        )
-                    )
-                )
-                # 仅增加脱敏别名和解释标签时保持原人工结论。旧版证据、分值或候选
-                # 有任何实质变化都必须归档，不能以策略升级掩盖反证。
-                if (
-                    not cleaned
-                    and not _metadata_upgrade(existing, body)
-                    and not _background_only_change(existing, body)
-                ):
+                if draft.revises(existing):
                     revision = existing.publication_version + 1
-                    await publication.archive_cross(session, existing, revision, "replaced")
+                    await publication.archive_cross(
+                        session, existing, revision, "replaced", successor=body
+                    )
                     await incident_work.handoff(
                         session,
                         existing,
                         previous=True,
-                        observation_ids=[o.observation_id for o in endpoint],
+                        observation_ids=draft.endpoints,
                     )
                     existing.publication_version = revision
                     existing.updated_at = datetime.now(UTC)
@@ -1272,6 +1304,7 @@ def _business_steps(
         if item.category in ("data_access", "data_exfiltration")
         and (alias := item.normalized_attributes.get("task_alias"))
     }
+    redundant = redundant_upload_ids(observations)
     match_times = [item.observed_at for item in chosen.values()]
     span_start = min(match_times) - timedelta(days=1) if match_times else None
     span_end = max(match_times) + timedelta(days=1) if match_times else None
@@ -1288,7 +1321,8 @@ def _business_steps(
                 or observation.source_ref.source_revision == 1
             )
             and (
-                _passive(observation, large_reads)
+                observation.observation_id in redundant
+                or _passive(observation, large_reads)
                 or (
                     matched_tasks
                     and observation.category in ("data_access", "data_exfiltration")
@@ -1446,6 +1480,14 @@ def _step(observation: Any, relation: str) -> dict[str, Any]:
         ):
             if key in attrs:
                 details[key] = attrs[key]
+        if action in ("sensitive_access", "bulk_read") and attrs.get("audit_issuer"):
+            classification = attrs.get("object_class")
+            if classification in ("sensitive", "restricted"):
+                statement = "批量读取敏感对象" if action == "bulk_read" else "敏感访问"
+            elif classification == "ordinary":
+                statement = "批量读取普通对象" if action == "bulk_read" else "普通读取"
+            else:
+                statement = "批量读取，密级待核" if action == "bulk_read" else "读取，密级待核"
         if action in ("anomalous_login", "login"):
             details["binding_status"] = "attested" if attrs.get("binding_key") else "unbound"
             if attrs.get("binding"):
@@ -1530,7 +1572,7 @@ def _read_bucket(quantity: int) -> str:
 def _rule(release: SequenceRelease, tenant: str) -> DetectionRuleDefinition:
     return DetectionRuleDefinition(
         rule_id=release.sequence_id,
-        rule_version=1,
+        rule_version=2,
         operator=RuleOperatorKind.EVENT_SEQUENCE,
         feature_contract_version=FEATURE_CONTRACT_VERSION,
         detection_scope_id=tenant,
@@ -1543,13 +1585,11 @@ def _rule(release: SequenceRelease, tenant: str) -> DetectionRuleDefinition:
 
 
 def _package(tenant: str, rule: DetectionRuleDefinition) -> DetectionRulePackage:
-    return DetectionRulePackage(
+    return compile_rule_package(
         package_id="cross-domain-shadow",
         source_tenant_id=tenant,
-        package_version=1,
+        package_version=2,
         runtime_state=DetectionRuleRuntimeState.SHADOW_ACTIVE,
         rules=[rule],
         provenance=DetectionRulePackageProvenance(author="cross-domain"),
-        content_hash="c" * 64,
-        idempotency_key=f"{tenant}:cross-domain-shadow",
     )

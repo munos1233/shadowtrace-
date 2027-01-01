@@ -229,8 +229,18 @@ def current_candidate() -> ColumnElement[bool]:
 
 
 async def archive_cross(
-    db: AsyncSession, row: orm.CrossDomainIncident, revision: int, reason: str
+    db: AsyncSession,
+    row: orm.CrossDomainIncident,
+    revision: int,
+    reason: str,
+    *,
+    successor: dict[str, Any] | None = None,
 ) -> None:
+    frozen = await frozen_candidates(db, row)
+    archive(db, row, revision, reason, frozen=frozen, successor=successor)
+
+
+async def frozen_candidates(db: AsyncSession, row: orm.CrossDomainIncident) -> dict[str, Any]:
     # 必须先冻结旧候选，才能更新同一有序引用的策略或回收在线索引。
     candidate = orm.CandidateDetection
     ids = sorted(set(row.candidate_ids or []))
@@ -285,7 +295,36 @@ async def archive_cross(
                     for ref in records
                 ],
             }
-    archive(db, row, revision, reason, frozen=frozen)
+    return frozen
+
+
+def revision_causes(row: orm.CrossDomainIncident, successor: dict[str, Any] | None) -> list[str]:
+    # 旧版读者可能没有新证据的设备权限。只冻结变化类型，不跨版本复制新证据。
+    if successor is None:
+        return ["no_current_match"]
+    return [
+        name
+        for name, changed in (
+            (
+                "risk_policy",
+                row.baseline_state.get("policy_version")
+                != successor["baseline_state"].get("policy_version"),
+            ),
+            ("rules", row.sequence_hashes != successor["sequence_hashes"]),
+            ("evidence", row.observation_ids != successor["observation_ids"]),
+            (
+                "selection",
+                row.baseline_state.get("scored_observation_ids")
+                != successor["baseline_state"].get("scored_observation_ids"),
+            ),
+            (
+                "risk",
+                row.risk_reasons != successor["risk_reasons"]
+                or row.risk_score != successor["risk_score"],
+            ),
+        )
+        if changed
+    ] or ["evidence_contract"]
 
 
 def archive(
@@ -295,11 +334,13 @@ def archive(
     reason: str,
     *,
     frozen: dict[str, Any] | None = None,
+    successor: dict[str, Any] | None = None,
 ) -> None:
     if row.publication_version >= revision:
         raise StaleSnapshot()
     # 仅冻结已公开的案件字段和证据引用。原始观察、人工结论保留各自的访问边界。
     snapshot_body: dict[str, Any] = {} if frozen is None else {"candidate_evidence": frozen}
+    snapshot_body["revision_causes"] = revision_causes(row, successor)
     for field in row.__table__.columns:
         if field.name == "weak_context":
             continue

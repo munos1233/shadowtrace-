@@ -12,9 +12,7 @@ from app.core.errors import ValidationError
 from app.detection.operators import default_operator_registry
 from app.detection.scoring.release import MOCK_ACCOUNT_MAD_RELEASE, MOCK_ACCOUNT_MAD_RELEASE_ID
 from app.detection.sequences.releases import (
-    ALL_SEQUENCES as SEQUENCES,
-)
-from app.detection.sequences.releases import (
+    frozen_release,
     sequence_match_threshold,
 )
 from app.models.detection_rule import (
@@ -212,7 +210,7 @@ def compile_rule_definition(rule: DetectionRuleDefinition) -> DetectionRuleDefin
                 "event_sequence requires sequence_id in match_criteria",
                 details={"rule_id": rule.rule_id},
             )
-        release = SEQUENCES.get(sequence_id)
+        release = frozen_release(sequence_id, rule.match_criteria.get("sequence_hash"))
         if release is None:
             raise ValidationError(
                 "unsupported sequence package",

@@ -1,6 +1,6 @@
 # 事件修订与历史数据核对
 
-适用于 SDK v1 和迁移 `0084_event_publication`。使用前先阅读[站点升级与效果核账](CORE_SUPPORT.md)。签名审计案件的选证、会话修订和重算有独立流程，不使用这里的命令。
+适用于 SDK v1 和迁移 `0084_event_publication`。使用前先阅读[站点升级与效果核账](CORE_SUPPORT.md)。签名审计案件的选证、会话修订和重算有[独立流程](CORE_CORRELATION_REVISIONS.md)，不使用这里的命令。
 
 ## 在线行为
 

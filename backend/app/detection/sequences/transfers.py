@@ -5,9 +5,9 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterator
-from datetime import timedelta
-from itertools import accumulate
-from operator import attrgetter
+from datetime import datetime, timedelta
+from itertools import accumulate, chain
+from operator import attrgetter, itemgetter
 from typing import Any
 
 from app.detection.sequences.evidence import Point
@@ -30,6 +30,9 @@ from app.detection.sequences.volume import (
 )
 
 _clock = attrgetter("observed_at")
+_Logins = defaultdict[str | None, defaultdict[int, list[Point]]]
+_ReadGroups = defaultdict[tuple[str | None, str | None, bool], list[Point]]
+_Candidates = list[tuple[UploadKind, Point, Run[Point] | None]]
 
 
 def _window(reads: list[Point], session_only: bool) -> dict[str, Any]:
@@ -49,11 +52,102 @@ def _window(reads: list[Point], session_only: bool) -> dict[str, Any]:
 
 
 def _eligible(release: SequenceRelease, strength: int, kind: UploadKind) -> bool:
-    trust, new, _, large = kind
+    trust, new, large = kind.trust, kind.new, kind.large
     # 同样的读取总量，无论由一条还是多条记录证明，均用同一目的地门槛。
     if release in (ORDINARY_TRANSFER, UNKNOWN_TRANSFER):
         return large
     return large or trust == "untrusted" or (bool(strength) and (new or trust == "new"))
+
+
+def _task_uploads(
+    uploads: UploadIndex[Point],
+    logins: _Logins[Point],
+    groups: _ReadGroups[Point],
+    release: SequenceRelease,
+    span: timedelta,
+) -> dict[str, _Candidates[Point]]:
+    """先确认上传任务有合格登录，再合并同档上传。普通登录还要排除窗内强登录。"""
+    if not any(kind.scoped for _, kind, _, _ in uploads.entries):
+        return {}
+    queries: defaultdict[str | None, list[tuple[datetime, datetime, str]]] = defaultdict(list)
+    for (scope, _, session_only), reads in groups.items():
+        if session_only or (scope and release != ORDINARY_TRANSFER):
+            continue
+        # 累计读取必须在登录后有足额证据，不能只检查最后一条读取。
+        prefix = list(accumulate((r.normalized_attributes["quantity"] for r in reads), initial=0))
+        for hi, read in enumerate(reads, 1):
+            if prefix[hi] >= BULK_MINIMUM:
+                latest = bisect_right(prefix, prefix[hi] - BULK_MINIMUM, 0, hi) - 1
+                queries[scope].append(
+                    (reads[latest].observed_at, read.observed_at, read.observation_id)
+                )
+    if not queries:
+        return {}
+    for requests in queries.values():
+        requests.sort()
+    times_by_task = {key: sorted({at for _, at, _ in q}) for key, q in queries.items()}
+    candidates: defaultdict[
+        tuple[str | None, UploadKind, int], list[tuple[datetime, int, Point, Run[Point] | None]]
+    ] = defaultdict(list)
+    for start, kind, upload, run in uploads.entries:
+        scope = task(upload)
+        if not scope:
+            continue
+        # 对每种登录强度单独求可达区间。普通登录不能覆盖同任务已有的强登录。
+        strong = None
+        for strength in (2, 1, 0):
+            if not _eligible(release, strength, kind):
+                continue
+            earliest = None
+            for key in (scope, None):
+                available = logins.get(key)
+                if not available:
+                    continue
+                starts = available.get(strength, [])
+                i = bisect_left(starts, upload.observed_at - span, key=_clock)
+                if i < len(starts) and (not earliest or starts[i].observed_at < earliest):
+                    earliest = starts[i].observed_at
+            if earliest is None or earliest >= start:
+                continue
+            if strength and release == ORDINARY_TRANSFER:
+                strong = min(earliest, strong) if strong else earliest
+                continue
+            for read_scope in (scope, None):
+                times = times_by_task.get(read_scope, [])
+                until = bisect_left(times, start)
+                if strong:
+                    until = min(until, bisect_right(times, strong))
+                if until:
+                    candidates[read_scope, kind, strength].append((earliest, until, upload, run))
+
+    result: defaultdict[str, _Candidates[Point]] = defaultdict(list)
+    # 多资源读取的首尾时间未必同序。按首读激活候选，倒排末读坐标的树状数组
+    # 查询尚可使用的最早完成上传，随后仍由原计量逻辑校验完整范围及窗口。
+    for (read_scope, kind, _), options in candidates.items():
+        times = times_by_task[read_scope]
+        options.sort(key=itemgetter(0))
+        tree: list[tuple[Point, Run[Point] | None] | None] = [None] * (len(times) + 1)
+        pos = 0
+        for first, last, ref in queries[read_scope]:
+            while pos < len(options) and options[pos][0] < first:
+                _, right, row, fragment = options[pos]
+                pos += 1
+                index = len(times) - right + 1
+                while index < len(tree):
+                    prior = tree[index]
+                    if not prior or row.observed_at < prior[0].observed_at:
+                        tree[index] = row, fragment
+                    index += index & -index
+            best = None
+            index = len(times) - bisect_left(times, last)
+            while index:
+                entry = tree[index]
+                if entry and (not best or entry[0].observed_at < best[0].observed_at):
+                    best = entry
+                index -= index & -index
+            if best:
+                result[ref].append((kind, best[0], best[1]))
+    return result
 
 
 def transfers(
@@ -61,16 +155,15 @@ def transfers(
 ) -> Iterator[tuple[list[Point], list[Point]]]:
     aggregate = release == CUMULATIVE_TRANSFER
     span = timedelta(seconds=min(window, release.max_window_seconds))
-    logins: defaultdict[str | None, defaultdict[int, list[Point]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    groups: defaultdict[tuple[str | None, str | None, bool], list[Point]] = defaultdict(list)
+    logins: _Logins[Point] = defaultdict(lambda: defaultdict(list))
+    any_task: defaultdict[int, list[Point]] = defaultdict(list)
+    groups: _ReadGroups[Point] = defaultdict(list)
     for row in rows:
         attrs = row.normalized_attributes
         if row.category == "identity":
             tier = 2 if row.action == "anomalous_login" else int(bool(attrs.get("new_device")))
-            for scope in (task(row), "*"):
-                logins[scope][tier].append(row)
+            logins[task(row)][tier].append(row)
+            any_task[tier].append(row)
         if row.category == "data_access":
             resource = attrs.get("resource_alias")
             if not aggregate or resource:
@@ -81,11 +174,13 @@ def transfers(
     if not groups or not logins:
         return
     uploads = UploadIndex(rows)
+    alternatives = _task_uploads(uploads, logins, groups, release, span)
     best: dict[
-        tuple[str, UploadKind, str | None, bool],
+        tuple[str, UploadKind, str | None, bool, int, bool],
         tuple[tuple[int, bool, int], Point, Point, Point, Run[Point] | None],
     ] = {}
     for (read_task, _resource, session_only), reads in groups.items():
+        applicable = (logins.get(read_task), logins.get(None)) if read_task else (any_task,)
         # 不同资源仅可佐证会话内出现了多种读取。这个分支不计算跨资源总量。
         if session_only:
             if len({r.normalized_attributes.get("resource_alias") for r in reads}) < 2:
@@ -108,7 +203,25 @@ def transfers(
                     continue
             elif prefix[hi] < BULK_MINIMUM:
                 continue
-            for kind, upload, run in uploads.after(read, read_task):
+            if release == ORDINARY_TRANSFER:
+                # 截止时间只用于无任务上传。这些上传没有确认分片，起止时间相同。
+                # 不能让较早的强登录一直排除已经超出其时窗的普通登录链。
+                cutoff = read.observed_at
+                for group in applicable:
+                    if not group:
+                        continue
+                    for tier in (2, 1):
+                        stronger = group.get(tier, [])
+                        pos = bisect_left(stronger, read.observed_at, key=_clock)
+                        if pos:
+                            cutoff = max(cutoff, stronger[pos - 1].observed_at + span)
+                direct = uploads.after(cutoff, None, exact=True)
+            else:
+                direct = uploads.after(read, read_task, exact=not read_task)
+            for kind, upload, run in chain(
+                direct,
+                alternatives.get(read.observation_id, ()) if not session_only else (),
+            ):
                 scope = read_task or task(upload)
                 end = upload.observed_at
                 if end - read.observed_at > span:
@@ -116,7 +229,7 @@ def transfers(
                 for strength in (2, 1, 0):
                     if not _eligible(release, strength, kind):
                         continue
-                    if session_only and (not strength or scope or not kind[-1]):
+                    if session_only and (not strength or scope or not kind.large):
                         continue
                     key = (kind, strength, task(upload))
                     lo = hi - 1
@@ -139,8 +252,7 @@ def transfers(
                     else:
                         latest = lo
                     login = None
-                    for login_task in (scope, None) if scope else ("*",):
-                        group = logins.get(login_task)
+                    for group in (logins.get(scope), logins.get(None)) if scope else (any_task,):
                         if not group or not (starts := group.get(strength)):
                             continue
                         i = bisect_left(starts, reads[latest].observed_at, key=_clock)
@@ -164,8 +276,15 @@ def transfers(
                         consumed[key] = hi
                     else:
                         point = read
-                    # 同一上传只选最强前序，避免碎片数与读取数相乘。
-                    target = (upload.observation_id, kind, scope, session_only)
+                    # 不同登录强度和任务完整性分档，防止先合并掉可命中历史偏离的高量读取。
+                    target = (
+                        upload.observation_id,
+                        kind,
+                        scope,
+                        session_only,
+                        0 if aggregate else strength,
+                        bool(not aggregate and read_task),
+                    )
                     rank = (
                         strength,
                         bool(read_task and task(upload)),
@@ -174,6 +293,9 @@ def transfers(
                     if target not in best or best[target][0] < rank:
                         best[target] = rank, login, point, upload, run
                     break
-    for _, login, read, upload, run in best.values():
-        path = [login, read, expand(uploads.point(upload, run))]
+    expanded: dict[tuple[str, UploadKind], Point] = {}
+    for (ref, kind, *_), (_, login, read, upload, run) in best.items():
+        if (ref, kind) not in expanded:
+            expanded[ref, kind] = expand(uploads.point(upload, run))
+        path = [login, read, expanded[ref, kind]]
         yield path, path

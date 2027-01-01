@@ -11,7 +11,7 @@ from app.detection.sequences.releases import (
     TRANSFER_RULES,
     SequenceRelease,
 )
-from app.detection.sequences.volume import large
+from app.detection.sequences.volume import large, tiny
 
 HISTORY_DAYS = 30
 HISTORY_BONUS = 7
@@ -64,16 +64,8 @@ def score_chain(
         a.get("destination_trust") == "new" or a.get("destination_new") is True for a in uploads
     )
     success = any(a.get("result") == "success" for a in uploads)
-    tiny = (
-        bool(uploads)
-        and not reads
-        and all(
-            a.get("destination_trust") == "trusted"
-            and 0 < (a.get("upload_bytes") or 0) <= 1024
-            and (a.get("object_count") or 0) <= 1
-            for a in uploads
-        )
-    )
+    # 估算窗口不能独立抹去已知可信目标的微量传输解释。
+    minimal = bool(uploads) and not reads and all(tiny(a) and not large(a) for a in uploads)
     reasons = []
     score = 15
     for condition, reason, points in (
@@ -135,12 +127,12 @@ def score_chain(
         (new, "new_destination", 12),
         (success, "egress_confirmed", 12),
         (
-            success and any(large(a) for a in uploads),
+            any(a.get("result") == "success" and large(a) for a in uploads),
             "large_upload",
             7,
         ),
         (bound, "bound_endpoint", 4),
-        (tiny, "trusted_minimal_transfer", -22),
+        (minimal, "trusted_minimal_transfer", -22),
         ("egress_review" in grouped, "transfer_unconfirmed", 0),
         (success and reads, "content_link_unconfirmed", 0),
         (samples < 2, "baseline_cold_start", 0),
@@ -149,7 +141,7 @@ def score_chain(
             score += points
             reasons.append(reason)
     baseline = {
-        "policy_version": 3,
+        "policy_version": 4,
         **({"privilege_check": check} if check else {}),
         **(
             {"read_window": {k: v for k, v in aggregate.items() if k != "refs"}}

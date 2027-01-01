@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as orm
-from app.detection.sequences.releases import ACCOUNT_EXFIL_SEQUENCE_V1, GEO_SENSITIVE_SEQUENCE_V1
+from app.detection.sequences.releases import ACCOUNT_EXFIL_SEQUENCE_V1, GEO_SENSITIVE_SEQUENCE_V2
 from app.detection.sequences.risk import HISTORY_DAYS as HISTORY_DAYS
 from app.detection.sequences.risk import score_chain
 from app.detection.sequences.selection import paired_paths
@@ -81,7 +81,7 @@ def _chains(matches: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any], Any
     account = None
     for item in matches:
         yield item, item["observations"]
-        if item["release"] == GEO_SENSITIVE_SEQUENCE_V1:
+        if item["release"] == GEO_SENSITIVE_SEQUENCE_V2:
             geo = item
         if item["release"] == ACCOUNT_EXFIL_SEQUENCE_V1:
             account = item
@@ -106,7 +106,7 @@ def project(
                 bound=bound,
             )
             baseline["scored_rules"] = (
-                [GEO_SENSITIVE_SEQUENCE_V1.sequence_id, ACCOUNT_EXFIL_SEQUENCE_V1.sequence_id]
+                [GEO_SENSITIVE_SEQUENCE_V2.sequence_id, ACCOUNT_EXFIL_SEQUENCE_V1.sequence_id]
                 if item["release"] == ACCOUNT_EXFIL_SEQUENCE_V1 and len(steps) == 3
                 else [item["release"].sequence_id]
             )

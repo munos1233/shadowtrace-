@@ -651,6 +651,12 @@ async def get_incident_revisions(
             record.retired_by,
             record.snapshot["observation_ids"].label("observation_ids"),
             record.snapshot["candidate_ids"].label("candidate_ids"),
+            # 只显示该修订自身的风险及变更类别，不跨越后续版本的可见范围。
+            record.snapshot["risk_score"].label("risk_score"),
+            record.snapshot["risk_level"].label("risk_level"),
+            record.snapshot["risk_reasons"].label("risk_reasons"),
+            record.snapshot["baseline_state"]["policy_version"].label("policy_version"),
+            record.snapshot["revision_causes"].label("revision_causes"),
             select(work.Log.state)
             .where(
                 work.Log.incident_id == record.incident_id,
@@ -700,6 +706,11 @@ async def get_incident_revisions(
                 "retired_by": row.retired_by,
                 "observation_ids": row.observation_ids,
                 "candidate_ids": row.candidate_ids,
+                "risk_score": row.risk_score,
+                "risk_level": row.risk_level,
+                "risk_reasons": row.risk_reasons or [],
+                "policy_version": row.policy_version,
+                "revision_causes": row.revision_causes or [],
                 "review_conclusion": row.conclusion,
                 "review_simulated": row.simulated,
                 "work_state": row.work_state,

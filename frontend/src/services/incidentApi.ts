@@ -359,15 +359,21 @@ export interface IncidentRevision {
   retired_at: string;
   observation_ids: string[];
   candidate_ids: string[];
+  risk_score?: number | null;
+  risk_level?: string | null;
+  risk_reasons?: string[];
+  policy_version?: number | null;
+  revision_causes?: string[];
   review_conclusion: string | null;
   review_simulated?: boolean | null;
-  work_state?: string;
+  work_state?: string | null;
 }
 
-export function listIncidentRevisions(incidentId: string, before?: number) {
+export function listIncidentRevisions(incidentId: string, before?: number, signal?: AbortSignal) {
   return apiClient.get<{ history: IncidentRevision[]; before: number | null }>(
     `/incidents/${encodeURIComponent(incidentId)}/revisions`,
-    { params: { before, limit: 20 } },
+    { params: { before, limit: 20 }, signal, skipGlobalErrorToast: true,
+      headers: { "Cache-Control": "no-cache" } },
   );
 }
 

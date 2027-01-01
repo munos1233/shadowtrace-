@@ -101,3 +101,5 @@ python -m app.db.backfill_action_effects --limit 100 --apply
 ```
 
 `eligible` 表示可补，`repaired` 表示已补，`insufficient_evidence` 需人工核实。下一页用 `--after` 传入上一页的 `next_after` 字符串，直至返回 null。每次最多 500 条。只使用数据库归档的同一工作项、当前有效命令、受理回执、外部编号、目标和观测版本，保留已有否定结论。工具不调用执行方或重放命令。
+
+签名审计规则升级时，按[签名审计关联与存量案件修订](CORE_CORRELATION_REVISIONS.md)逐租户试算，核对旧复核失效和冲突后再发布。

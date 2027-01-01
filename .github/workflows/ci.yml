@@ -526,7 +526,9 @@ jobs:
           uv run --frozen --extra dev python -m app.db.release_migration --upgrade
           uv run --frozen --extra dev pytest -o addopts= --tb=short \
             tests/unit/test_core_main_sync.py tests/unit/test_p1_4_case_workbench.py \
-            tests/unit/test_cross_session_regression.py tests/unit/test_business_audit_export.py
+            tests/unit/test_cross_session_regression.py tests/unit/test_business_audit_export.py \
+            tests/unit/test_correlation_release_b3.py tests/unit/test_correlation_history.py \
+            tests/unit/test_sequence_metering.py tests/unit/test_sequence_selection.py
 
   backend-evaluation:
     name: backend-evaluation
