@@ -77,6 +77,15 @@ def allowlisted_query_tools_from_manifest(
     )
 
 
+def covered_event_types(queries: set[str]) -> list[str]:
+    """仅声明已经满足最低补证要求的显式事件类型。实体和运行结果仍须逐事件复核。"""
+    return sorted(
+        kind.value
+        for kind, floor in _EVENT_TYPE_MANDATORY_FLOOR.items()
+        if floor and floor <= queries
+    )
+
+
 def resolve_event_type_floor(triage: TriageResult) -> frozenset[str]:
     """Event-type mandatory floor independent of entity extraction."""
     floor = _EVENT_TYPE_MANDATORY_FLOOR.get(triage.event_type)

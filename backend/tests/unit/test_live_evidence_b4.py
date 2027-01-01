@@ -120,6 +120,20 @@ async def test_live_evidence(package, audit_db, monkeypatch, scenario):
     expected = [] if scenario == "legacy" else [ACCOUNT] if scenario == "one" else TOOLS
     assert view.available_queries == expected and view.required_queries == TOOLS, view
     assert view.can_propose_response == (expected == TOOLS)
+    from app.api.v1.health import _tool_health
+    from app.services.business_scope import scope_for
+
+    admin = ACTOR.model_copy(update={"roles": ["admin"]})
+    for actor in (admin, admin.model_copy(update={"device_ids": frozenset()})):
+        provider, loop = _tool_health(
+            actor, ctx.settings, factory.adapter_view(ctx.settings), scope_for(actor, ctx.settings)
+        )
+        visible = expected if actor is admin else []
+        assert provider["available_queries"] == visible
+        assert provider["requires_event_check"]
+        assert provider["capability"]["query"] == ("SUPPORTED" if visible else "UNSUPPORTED")
+        assert ("account_anomaly" in provider["covered_event_types"]) == (visible == TOOLS)
+        assert loop == (visible == TOOLS)
     if scenario == "one":
         assert ready.policy_version != view.policy_version
     executor = LiveEvidenceQueries(

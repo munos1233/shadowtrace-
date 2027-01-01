@@ -8,12 +8,14 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from redis.asyncio import Redis
 
+from app.adapters.catalog import AdapterView
 from app.core.auth import ROLE_ADMIN, Principal, require_roles
 from app.core.celery_health import build_celery_health
 from app.core.config import Settings, get_settings
 from app.db.session_provider import peek_session_provider, ping_postgres_url
 from app.models.knowledge_release import KNOWLEDGE_QUERY_PLAN_SCHEMA_VERSION
 from app.services.action_approval_policy import APPROVAL_POLICY_VERSION
+from app.services.business_scope import Scope
 from app.services.detection_governance_policy import DETECTION_GOVERNANCE_POLICY_VERSION
 
 router = APIRouter(tags=["health"])
@@ -124,13 +126,37 @@ async def check_redis(redis_url: str) -> str:
         return "error"
 
 
-def _component_summary(*, status: str, mode: str, capability: dict[str, str]) -> dict[str, Any]:
-    """Adapter/provider summary: status, mode, capability — never credentials."""
-    return {
-        "status": status,
-        "mode": mode,
-        "capability": capability,
+def _tool_health(
+    principal: Principal, settings: Settings, view: AdapterView, scope: Scope
+) -> tuple[dict[str, Any], bool]:
+    from app.api.v1.tools import scoped_catalog
+    from app.services.analysis_admission import model_issue
+    from app.services.evidence_query_plan_service import covered_event_types
+    from app.services.investigation_guidance import full_loop_available
+
+    queries, operations = scoped_catalog(principal, settings, view, scope)
+    covered = covered_event_types(queries)
+    demo = view.simulated and bool(queries)
+    provider = {
+        "status": "simulated" if demo else "ok" if queries else "degraded",
+        "mode": settings.tool_mode,
+        "capability": {
+            "query": "SUPPORTED" if queries else "UNSUPPORTED",
+            "response": "SUPPORTED" if operations else "UNSUPPORTED",
+            "verification": "SUPPORTED" if demo and operations else "UNKNOWN",
+            "rollback": "SUPPORTED" if demo and operations else "UNKNOWN",
+        },
+        "available_queries": sorted(queries),
+        "covered_event_types": covered,
+        "requires_event_check": True,
     }
+    available = (
+        bool(covered)
+        and bool(operations)
+        and full_loop_available(settings.orchestration_mode)
+        and not model_issue(settings)
+    )
+    return provider, available
 
 
 @router.get("/live")
@@ -244,22 +270,7 @@ async def health(
     view = adapter_view(settings)
     source_adapter = source_adapter_component(settings, view)
     disposition_adapter = disposition_adapter_component(settings, view)
-    tool_provider = _component_summary(
-        status="simulated" if view.simulated else "degraded",
-        mode=settings.tool_mode,
-        capability={
-            "query": "SUPPORTED" if view.simulated and settings.tool_mode == "mock" else "UNKNOWN",
-            "response": "SUPPORTED"
-            if view.simulated and settings.tool_mode == "mock"
-            else "UNKNOWN",
-            "verification": "SUPPORTED"
-            if view.simulated and settings.tool_mode == "mock"
-            else "UNKNOWN",
-            "rollback": "SUPPORTED"
-            if view.simulated and settings.tool_mode == "mock"
-            else "UNKNOWN",
-        },
-    )
+    tool_provider, full_loop = _tool_health(principal, settings, view, scope)
 
     broker_url = (settings.celery_broker_url or settings.redis_url).strip()
     celery_health = await build_celery_health(
@@ -374,8 +385,7 @@ async def health(
         "version": settings.app_version,
         "investigation": {
             "orchestration_mode": settings.orchestration_mode,
-            "full_loop_available": settings.orchestration_mode.strip().lower() != "analysis_only"
-            and view.manifest.online,
+            "full_loop_available": full_loop,
             "task_mode": (settings.task_mode or "background").strip().lower(),
             "auto_investigate_enabled": settings.auto_investigate_enabled,
             "auto_response_enabled": settings.auto_response_enabled,

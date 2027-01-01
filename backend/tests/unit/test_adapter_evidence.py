@@ -6,13 +6,16 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.adapters import evidence, extension, sdk
+from app.agents.evidence_agent import EvidenceAgent, _uncovered_entities
 from app.agents.evidence_parser import EvidenceParser
 from app.core.errors import ConfigurationError, GuardrailViolationError
+from app.models.agent_io import TriageResult
+from app.models.entities import DomainEntity
 from app.models.tool_meta import ToolResult
 from app.services.evidence_projection import (
     EvidenceQueryData,
@@ -20,6 +23,7 @@ from app.services.evidence_projection import (
     bind_evidence_query_scope,
 )
 from app.services.safe_tool_projection import SafeToolProjectionService
+from app.tools.fixed_evidence import DemoEvidenceQueries, LiveEvidenceQueries
 from app.tools.query._common import query_tool_meta
 from app.tools.registry import ToolRegistry
 from tests.unit import test_adapter_sdk as wheels
@@ -38,6 +42,120 @@ SCOPE = EvidenceQueryScope(
     connector_ids=frozenset({"lab-main"}),
     source_object_id="case-1",
 )
+
+
+def _network_triage():
+    return TriageResult(
+        event_type="host_compromise",
+        severity="high",
+        need_investigation=True,
+        entities={
+            "hosts": [{"entity_id": "host", "hostname": "host-01", "ip": "10.0.0.1"}],
+            "ips": [{"entity_id": "peer", "address": "203.0.113.9", "scope": "external"}],
+        },
+    )
+
+
+def test_live_network_pair_is_one_read_and_demo_keeps_its_filter():
+    triage = _network_triage()
+    agent = EvidenceAgent(tool_executor=Mock(spec=LiveEvidenceQueries))
+    demo = EvidenceAgent(tool_executor=Mock(spec=DemoEvidenceQueries))
+    tool = "query_network_flow"
+    expected = {"time_range": WINDOW, "src_ip": "10.0.0.1", "dst_ip": "203.0.113.9"}
+    for _ in range(2):
+        assert agent._build_params(tool, triage.entities, WINDOW) == expected
+        assert _uncovered_entities(triage, [tool]) == []
+        assert demo._build_params(tool, triage.entities, WINDOW) == {
+            "time_range": WINDOW,
+            "src_ip": "10.0.0.1",
+        }
+        # 来源有时同时在 hosts 和 ips 重复给出同一地址。
+        triage.entities.ips.append(
+            triage.entities.ips[0].model_copy(
+                update={"entity_id": "src", "scope": "internal", "address": "10.0.0.1"}
+            )
+        )
+    triage.entities.ips.append(
+        triage.entities.ips[0].model_copy(update={"entity_id": "peer2", "address": "203.0.113.10"})
+    )
+    assert _uncovered_entities(triage, [tool]) == [tool]
+    assert agent._build_params(tool, triage.entities, WINDOW) == expected
+
+
+def test_live_network_unrelated_destination_rejected_even_if_source_matches():
+    agent = EvidenceAgent(tool_executor=Mock(spec=LiveEvidenceQueries))
+    tool = "query_network_flow"
+    params = agent._build_params(tool, _network_triage().entities, WINDOW)
+    with bind_evidence_query_scope(SCOPE):
+        request = evidence._request(
+            Mock(
+                scope=sdk.AdapterScope("portlab", "lab", "lab-main"),
+                object_kinds=(sdk.SourceObjectKind.INCIDENT,),
+            ),
+            tool,
+            params,
+        )
+    ref = sdk.SourceReference(
+        source_kind=sdk.SourceObjectKind.LOG,
+        source_product="portlab",
+        source_tenant_id="lab",
+        connector_id="lab-main",
+        source_object_id="flow-1",
+        parent_source_object_id="case-1",
+    )
+    record = sdk.EvidenceRecord(
+        ref, request.start_at, {"src_ip": "10.0.0.1", "dst_ip": "203.0.113.10"}
+    )
+    with pytest.raises(ValueError, match="adapter_query_entity"):
+        evidence._record(request, record, request.end_at)
+
+
+def test_live_network_source_direction_overrides_internal_address_heuristic():
+    triage = _network_triage()
+    ref = sdk.SourceReference(
+        source_kind=sdk.SourceObjectKind.INCIDENT,
+        source_product="portlab",
+        source_tenant_id="lab",
+        connector_id="lab-main",
+        source_object_id="case-1",
+    )
+    peer = triage.entities.ips[0]
+    peer.source_refs = [ref]
+    peer.attributes["normalized_field"] = "src_ip"
+    triage.entities.hosts[0].source_refs = [ref]
+    agent = EvidenceAgent(tool_executor=Mock(spec=LiveEvidenceQueries))
+    tool = "query_network_flow"
+    expected = {"time_range": WINDOW, "src_ip": peer.address, "dst_ip": "10.0.0.1"}
+    assert agent._build_params(tool, triage.entities, WINDOW) == expected
+    assert not _uncovered_entities(triage, [tool])
+    triage.entities.ips.append(
+        peer.model_copy(
+            update={
+                "entity_id": "recipient",
+                "scope": "internal",
+                "address": "10.0.0.1",
+                "attributes": {"normalized_field": "dst_ip"},
+            }
+        )
+    )
+    assert agent._build_params(tool, triage.entities, WINDOW) == expected
+    assert not _uncovered_entities(triage, [tool])
+    triage.entities.ips.append(peer.model_copy(update={"address": "203.0.113.10"}))
+    assert _uncovered_entities(triage, [tool]) == [tool]
+
+
+def test_live_network_indicator_and_dns_coverage_follow_all_candidate_keys():
+    triage = _network_triage()
+    triage.entities.domains.append(DomainEntity(entity_id="dns", fqdn="data.test"))
+    dns, intel = "query_dns", "query_threat_intel"
+    agent = EvidenceAgent(tool_executor=Mock(spec=LiveEvidenceQueries))
+    assert agent._build_params(intel, triage.entities, WINDOW) == {"indicator": "203.0.113.9"}
+    assert _uncovered_entities(triage, [dns, intel]) == [intel]
+    triage.ioc_list = ["other.test"]
+    assert _uncovered_entities(triage, [dns, intel]) == [dns, intel]
+    triage.entities.ips.clear()
+    triage.ioc_list = ["Data.TEST"]
+    assert not _uncovered_entities(triage, [dns, intel])
 
 
 @pytest.fixture

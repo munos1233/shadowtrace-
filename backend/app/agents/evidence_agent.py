@@ -161,23 +161,75 @@ def _has_source_enriched_entities(triage: TriageResult) -> bool:
     return False
 
 
+def _network_filters(entities: EntitySet) -> tuple[dict[str, str], bool]:
+    """固定读取可同时约束一对端点。来源的明确方向优先，保留未覆盖的同向候选。"""
+    sources: dict[str, None] = {}
+    destinations: dict[str, None] = {}
+    explicit_sources: set[tuple[str, ...]] = set()
+    for ip in entities.ips:
+        if not ip.address or not ip.source_refs:
+            continue
+        field_name = ip.attributes.get("normalized_field")
+        if field_name in ("src_ip", "source_ip"):
+            sources[ip.address] = None
+            explicit_sources.update(ref.identity for ref in ip.source_refs)
+        elif field_name == "dst_ip":
+            destinations[ip.address] = None
+
+    directed = sources.keys() | destinations.keys()
+    unknown: set[str] = set()
+    for ip in entities.ips:
+        if not ip.address or ip.address in directed:
+            continue
+        if ip.scope == "internal":
+            sources[ip.address] = None
+        elif ip.scope == "external":
+            destinations[ip.address] = None
+        else:
+            unknown.add(ip.address)
+    for host in entities.hosts:
+        # 来源富化会把 ip 单独放进主机。入站记录明确给出对端源时，主机是目的端。
+        if not host.ip or host.ip in sources or host.ip in destinations:
+            continue
+        if any(ref.identity in explicit_sources for ref in host.source_refs):
+            destinations[host.ip] = None
+        else:
+            sources[host.ip] = None
+
+    filters = {}
+    if sources:
+        filters["src_ip"] = next(iter(sources))
+    if destinations:
+        filters["dst_ip"] = next(iter(destinations))
+    incomplete = (
+        len(sources) > 1
+        or len(destinations) > 1
+        or bool(sources.keys() & destinations.keys())
+        or bool(unknown.difference(filters.values()))
+    )
+    return filters, incomplete
+
+
 def _uncovered_entities(triage: TriageResult, tools: list[str]) -> list[str]:
     """固定计划每域只发一次有预算的读取。首个实体的结果不能替其他目标背书。"""
     entities = triage.entities
+    iocs = [item.strip() for item in triage.ioc_list if item.strip()]
     counts = {
         "query_account_login": len({e.username for e in entities.accounts if e.username}),
         "query_edr_process": len(
             {(h.hostname, h.ip) for h in entities.hosts if h.hostname or h.ip}
         ),
-        "query_network_flow": len({i.address for i in entities.ips if i.address}),
-        "query_dns": len({d.fqdn for d in entities.domains if d.fqdn}),
+        "query_dns": len({v.casefold() for v in _dns_domain_keys(entities, iocs)}),
         "query_threat_intel": len(
-            {s for s in triage.ioc_list if s} | {d.fqdn for d in entities.domains if d.fqdn}
+            {v.casefold() for v in _threat_intel_indicator_keys(entities, iocs)}
         ),
     }
     counts["query_asset_info"] = counts["query_edr_process"]
     counts["query_file_access"] = counts["query_account_login"]
-    return [tool for tool in tools if counts[tool] > 1]
+    missing = {name for name, count in counts.items() if count > 1}
+    if "query_network_flow" in tools and _network_filters(entities)[1]:
+        missing.add("query_network_flow")
+    return [name for name in tools if name in missing]
 
 
 def _should_skip_all_queries(triage: TriageResult) -> bool:
@@ -1740,6 +1792,11 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 return None
             return {"account": account, "time_range": time_range}
         if tool_name == "query_network_flow":
+            from app.tools.fixed_evidence import LiveEvidenceQueries
+
+            if isinstance(self.tool_executor, LiveEvidenceQueries):
+                filters, _ = _network_filters(entities)
+                return {"time_range": time_range, **filters} if filters else None
             if not internal_ip and not external_ip:
                 return None
             params: dict[str, Any] = {"time_range": time_range}
