@@ -84,8 +84,23 @@
         "部署仅允许分析"
       ],
       "evidence_version": 1,
-      "policy_version": "74a83cabeba3b7ba9ce97b3c7f937a4cea0dc3c760f47faac8e531c733bf9c33",
-      "active_task": null
+      "policy_version": "7cf33ea4065bdeff4cf995feb549ba8b83deab451b6bd726c0334f8b10e37082",
+      "active_task": null,
+      "evidence_mode": "simulated",
+      "available_queries": [
+        "query_account_login",
+        "query_edr_process",
+        "query_file_access",
+        "query_network_flow",
+        "query_dns",
+        "query_asset_info",
+        "query_threat_intel"
+      ],
+      "required_queries": [
+        "query_account_login",
+        "query_file_access"
+      ],
+      "missing_queries": []
     },
     "accepted": {
       "revision": 1,
@@ -201,8 +216,23 @@
         "部署仅允许分析"
       ],
       "evidence_version": 1,
-      "policy_version": "a0a53a77970de5cfea17cab4ccd00b34d24112aee17924d3e422d8a19c22f998",
-      "active_task": null
+      "policy_version": "871d38892df10b100078614a4e295f1725a0983faa7d3897b1d15d3799aed6b1",
+      "active_task": null,
+      "evidence_mode": "simulated",
+      "available_queries": [
+        "query_account_login",
+        "query_edr_process",
+        "query_file_access",
+        "query_network_flow",
+        "query_dns",
+        "query_asset_info",
+        "query_threat_intel"
+      ],
+      "required_queries": [
+        "query_account_login",
+        "query_file_access"
+      ],
+      "missing_queries": []
     },
     "accepted": {
       "revision": 1,

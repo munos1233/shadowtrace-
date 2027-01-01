@@ -20,6 +20,7 @@ from app.core.auth import (
     require_roles,
 )
 from app.models.enums import ConfirmationEvidence, WritebackStatus
+from app.services.business_scope import scope_for
 
 router = APIRouter(tags=["dispositions"])
 
@@ -30,7 +31,7 @@ async def list_event_dispositions(
     principal: ReadPrincipal,
     sync: DispositionSyncDep,
 ) -> s.DispositionListResponse:
-    items = await sync.list_event_dispositions(event_id)
+    items = await sync.list_event_dispositions(event_id, scope=scope_for(principal))
     return s.DispositionListResponse(
         event_id=event_id,
         items=[

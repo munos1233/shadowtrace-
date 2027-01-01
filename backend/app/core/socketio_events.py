@@ -184,7 +184,41 @@ async def _event_readable(event_id: str, principal: Principal) -> bool:
             exc_info=True,
         )
         return False
-    return event is not None
+    from app.core.config import get_settings
+    from app.services.business_scope import may_read_event
+
+    return event is not None and may_read_event(principal, get_settings(), event)
+
+
+async def authorized_sessions(event_id: str, targets: list[tuple[str, _SocketSession]]) -> set[str]:
+    # 一次读取事件的当前授权依据，按会话校验。全局房间只代表订阅意愿。
+    from sqlalchemy import select
+
+    from app.api.v1.deps import _get_session_factory
+    from app.core.config import get_settings
+    from app.db.models import SecurityEvent as Event
+    from app.services.business_scope import may_read_event
+
+    try:
+        settings = get_settings()
+        async with _get_session_factory()() as db:
+            event = (
+                await db.execute(
+                    select(
+                        Event.creation_source_ref,
+                        Event.source_reference_snapshots,
+                        Event.disposition_source_ref,
+                    ).where(Event.event_id == event_id)
+                )
+            ).one_or_none()
+        if event is None:
+            return set()
+        return {
+            sid for sid, session in targets if may_read_event(session.principal, settings, event)
+        }
+    except Exception:
+        logger.warning("socketio event authorization unavailable", exc_info=True)
+        return set()
 
 
 async def _emit_auth_error(

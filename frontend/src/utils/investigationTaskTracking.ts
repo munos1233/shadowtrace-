@@ -49,6 +49,22 @@ export function validTask(task: TaskResponse, eventId: string): task is TaskResp
     INTENT_STATES[task.intent_status] === task.state;
 }
 
+const queryLabels: Record<string, string> = {
+  query_account_login: "账号登录", query_file_access: "文件访问", query_network_flow: "网络流量",
+  query_edr_process: "进程", query_dns: "DNS", query_asset_info: "资产", query_threat_intel: "威胁情报",
+};
+
+export function queryNames(names?: string[]) {
+  return names?.map(name => queryLabels[name] ?? name).join("、") || "无";
+}
+
+export function completeCoverage(data: InvestigationCapability) {
+  const { available_queries: available, required_queries: required, missing_queries: missing } = data;
+  return data.evidence_mode === (data.simulated ? "simulated" : "active") &&
+    Array.isArray(available) && available.length > 0 && Array.isArray(missing) && !missing.length &&
+    Array.isArray(required) && required.every(name => available.includes(name));
+}
+
 export function validCapability(data: InvestigationCapability, eventId: string): data is InvestigationCapability & {
   active_task: (TaskResponse & {task_mode: InvestigationMode}) | null
 } {
@@ -56,6 +72,9 @@ export function validCapability(data: InvestigationCapability, eventId: string):
     (data.task_mode === "celery" || data.task_mode === "background") &&
     Number.isSafeInteger(data.evidence_version) && data.evidence_version > 0 &&
     validId(data.policy_version) && typeof data.can_analyze === "boolean" &&
+    [data.available_queries, data.required_queries, data.missing_queries].every(
+      names => names === undefined || (Array.isArray(names) && names.every(validId)),
+    ) &&
     data.can_review_evidence === true && typeof data.can_propose_response === "boolean" &&
     Array.isArray(data.disabled_reasons) && data.disabled_reasons.every(reason => typeof reason === "string") &&
     (data.active_task === null || (validTask(data.active_task, eventId) &&

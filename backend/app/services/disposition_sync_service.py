@@ -78,6 +78,7 @@ from app.models.workflow import (
     validate_writeback_status_transition,
 )
 from app.orchestration.graph_resume_observability import ResumeStatus
+from app.services.business_scope import Scope, outbox_filter
 from app.services.context_service import (
     EventContextStore,
     append_context_journal_in_session,
@@ -1636,13 +1637,13 @@ class DispositionSyncService:
         return record, parsed_receipt
 
     async def list_event_dispositions(
-        self, event_id: str
+        self, event_id: str, *, scope: Scope = None
     ) -> list[tuple[DispositionCommand, WritebackStatus | None]]:
         async with self._session_factory() as session:
             rows = (
                 await session.scalars(
                     select(orm.DispositionOutbox)
-                    .where(orm.DispositionOutbox.event_id == event_id)
+                    .where(orm.DispositionOutbox.event_id == event_id, outbox_filter(scope))
                     .order_by(orm.DispositionOutbox.created_at.asc())
                 )
             ).all()

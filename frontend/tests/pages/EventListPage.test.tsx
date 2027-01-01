@@ -73,6 +73,10 @@ function capability(overrides: Partial<InvestigationCapability> = {}) {
       task_mode: "background",
       can_analyze: true,
       can_review_evidence: true,
+      evidence_mode: "simulated" as const,
+      available_queries: ["query_account_login", "query_file_access"],
+      required_queries: ["query_account_login", "query_file_access"],
+      missing_queries: [],
       can_propose_response: true,
       analysis_mode: "full_loop",
       orchestration_mode: "graph",
@@ -557,13 +561,32 @@ describe("EventListPage", () => {
   it("不依赖模型或平台名称判断是否可申请响应", async () => {
     mockCapability.mockResolvedValue(capability({
       configured: true, online: true, simulated: false, model_state: "configured",
-      connector_id: "adapter-A",
+      connector_id: "adapter-A", evidence_mode: "active",
     }));
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     renderPage();
     await user.click(await screen.findByTestId("trigger-investigation-evt-1"));
     expect(await screen.findByText("已在线")).toBeInTheDocument();
     expect(screen.getByTestId("investigate-mode-full-loop")).toBeEnabled();
+  });
+
+  it.each([
+    ["existing_only", [], ["query_account_login", "query_file_access"], "仅已有证据"],
+    ["partial", ["query_account_login"], ["query_file_access"], "部分可补证"],
+  ] as const)("预览 %s 保留研判，缺项不能开放建议", async (mode, available, missing, title) => {
+    mockCapability.mockResolvedValue(capability({
+      configured: true, online: true, simulated: false, evidence_mode: mode,
+      available_queries: [...available], missing_queries: [...missing],
+    }));
+    renderPage();
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await user.click(await screen.findByTestId("trigger-investigation-evt-1"));
+    const coverage = await screen.findByTestId("evidence-coverage");
+    expect(coverage).toHaveTextContent(title);
+    expect(coverage).toHaveTextContent("必查 账号登录、文件访问");
+    expect(coverage).toHaveTextContent(/缺少 .*文件访问/);
+    expect(screen.getByTestId("investigate-mode-analysis-only")).toBeEnabled();
+    expect(screen.getByTestId("investigate-mode-full-loop")).toBeDisabled();
   });
 
   it("disables full-loop option when deployment is analysis_only", async () => {

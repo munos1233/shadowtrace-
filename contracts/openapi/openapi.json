@@ -11160,6 +11160,37 @@
             "type": "boolean",
             "title": "Can Propose Response"
           },
+          "evidence_mode": {
+            "type": "string",
+            "enum": [
+              "existing_only",
+              "partial",
+              "active",
+              "simulated"
+            ],
+            "title": "Evidence Mode"
+          },
+          "available_queries": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Queries"
+          },
+          "required_queries": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Required Queries"
+          },
+          "missing_queries": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Queries"
+          },
           "analysis_mode": {
             "type": "string",
             "title": "Analysis Mode"
@@ -11216,6 +11247,10 @@
           "can_analyze",
           "can_review_evidence",
           "can_propose_response",
+          "evidence_mode",
+          "available_queries",
+          "required_queries",
+          "missing_queries",
           "analysis_mode",
           "model_state",
           "task_mode",

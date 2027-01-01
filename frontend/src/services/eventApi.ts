@@ -34,8 +34,8 @@ import type { AgentTrace, AuditLog } from "../types/trace";
 // Events
 // ------------------------------------------------------------------ //
 
-export function listEvents(params?: EventListParams) {
-  return apiClient.get<EventListResponse>("/events", { params });
+export function listEvents(params?: EventListParams, signal?: AbortSignal) {
+  return apiClient.get<EventListResponse>("/events", { params, ...(signal && { signal }) });
 }
 
 export function getEvent(eventId: string) {
@@ -124,6 +124,10 @@ export interface InvestigationCapability {
   can_analyze: boolean;
   can_review_evidence: boolean;
   can_propose_response: boolean;
+  evidence_mode?: "existing_only" | "partial" | "active" | "simulated";
+  available_queries?: string[];
+  required_queries?: string[];
+  missing_queries?: string[];
   analysis_mode: string;
   model_state: string;
   task_mode: "background" | "celery";

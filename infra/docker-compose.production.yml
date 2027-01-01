@@ -42,6 +42,7 @@ x-soc-environment: &soc-environment
 x-soc-service: &soc-service
   image: shadowtrace-core-backend:${SOC_IMAGE_TAG:?Set the verified release digest}
   pull_policy: never
+  # SOC_DEVICE_GRANTS 由站点运行配置注入，禁止用空值覆盖已配置的设备授权。
   env_file:
     - ${SOC_RUNTIME_ENV:?Set SOC_RUNTIME_ENV}
   environment: *soc-environment

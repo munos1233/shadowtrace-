@@ -16,7 +16,7 @@ from app.core.errors import DependencyUnavailableError, ValidationError
 from app.db import models as orm
 from app.models.enums import EventType, Severity, SourceDisposition, SourceObjectKind
 from app.models.source import SourceReference
-from app.services import parameter_view
+from app.services import business_scope, parameter_view
 
 router = APIRouter(tags=["source"])
 service_router = APIRouter(tags=["trusted-audit"])
@@ -95,14 +95,11 @@ async def ingest_source_record(
     from app.services.event_service import IngestableSource
 
     settings = get_settings()
+    scope = business_scope.scope_for(principal, settings)
     for ref in (body.reference, body.incident_ref, *(body.related_alert_refs or [])):
         if ref is None:
             continue
-        if (
-            reserved_reference(settings, ref)
-            or (principal.tenant_id and principal.tenant_id != ref.source_tenant_id)
-            or (settings.is_production() and not principal.tenant_id)
-        ):
+        if reserved_reference(settings, ref) or not business_scope.can_read_ref(scope, ref):
             raise HTTPException(403, "保留或无权写入的来源")
     normalized = dict(body.normalized or {})
     raw = dict(body.raw_payload or {})
@@ -158,17 +155,23 @@ async def get_source_record(
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
 ) -> s.SourceRecordResponse:
     """Look up a persisted source object; keep ISSUE-004 fixture id for contracts."""
+    from sqlalchemy import select
+
     from app.core.config import get_settings
 
-    _ = principal
+    scope = business_scope.scope_for(principal, get_settings())
     try:
         async with session_factory() as session:
-            obj = await session.get(orm.SourceObject, source_record_id)
+            if scope is None:
+                obj = await session.get(orm.SourceObject, source_record_id)
+            else:
+                obj = await session.scalar(
+                    select(orm.SourceObject).where(
+                        orm.SourceObject.source_record_id == source_record_id,
+                        business_scope.source_filter(scope),
+                    )
+                )
             if obj is not None:
-                if (principal.tenant_id and obj.source_tenant_id != principal.tenant_id) or (
-                    get_settings().is_production() and not principal.tenant_id
-                ):
-                    raise HTTPException(404, "来源不存在")
                 try:
                     current_disposition = SourceDisposition(obj.current_source_disposition)
                 except ValueError:
@@ -191,7 +194,8 @@ async def get_source_record(
     # Contract fixture ID retained for OpenAPI / contract tests (ISSUE-004).
     # Only when the row is genuinely missing, and never in production.
     if (
-        source_record_id == "src-associated-1"
+        scope is None
+        and source_record_id == "src-associated-1"
         and get_settings().app_env.strip().lower() != "production"
     ):
         return s.SourceRecordResponse(

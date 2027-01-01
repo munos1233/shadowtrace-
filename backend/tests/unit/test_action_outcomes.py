@@ -52,7 +52,7 @@ async def _facts(db, *, verified):
         if verified:
             assert targets[0].artifact_id == "effect-1"
             assert targets[0].raw_result["observed_version"] == 1
-        rates = await stats._aggregate_stats(session)
+        rates = await stats._aggregate_stats(session, scope=("lab", None))
         for rate in (rates.action_execution_success_rate, rates.effect_verification_rate):
             assert rate.numerator == rate.denominator == int(verified)
         wb = rates.writeback_confirmation_rate
@@ -179,7 +179,7 @@ async def test_legacy_backfill_only_uses_the_exact_effect_and_never_dispatches(
     async with audit_db() as db:
         row = await db.get(m.Action, action.action_id)
         assert row.effect_verification_status is None
-        rate = (await stats._aggregate_stats(db)).effect_verification_rate
+        rate = (await stats._aggregate_stats(db, scope=("lab", None))).effect_verification_rate
         assert (rate.numerator, rate.denominator) == (0, 1)
     assert (await repair_page(audit_db, apply=True))["items"][0]["decision"] == "repaired"
     assert not (await repair_page(audit_db, apply=True))["items"]

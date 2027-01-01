@@ -93,6 +93,11 @@ class EvidenceQueryScope(BaseModel):
     connector_ids: frozenset[str] = Field(min_length=1)
     source_object_id: str | None = None
     source_product: str | None = None
+    source_connector_id: str | None = None
+    source_kind: str | None = None
+    event_id: str | None = None
+    publication: str | None = None
+    required_queries: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

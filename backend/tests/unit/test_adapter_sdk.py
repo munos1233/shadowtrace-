@@ -33,10 +33,10 @@ from tests.unit.fixtures.package_adapter import build_wheel
 
 
 @cache
-def _installed_wheel(base, dist, version):
+def _installed_wheel(base, dist, version, entry="register"):
     # 每个 pytest 进程、包和版本实际安装一次。安装目录与仓库源码和用户环境隔离。
     root = Path(tempfile.mkdtemp(dir=base, prefix="adapter-wheel-"))
-    wheel = build_wheel(root, dist, version)
+    wheel = build_wheel(root, dist, version, entry=entry)
 
     # uv 的虚拟环境可以没有 pip。直接从标准库内置 wheel 启动，不向解释器安装 pip。
     target = root / "site"
@@ -74,8 +74,8 @@ runpy.run_module("pip", run_name="__main__", alter_sys=True)
     return str(target)
 
 
-def install(package, dist="portlab", *, version="1.0.0"):
-    target = _installed_wheel(package.base, dist, version)
+def install(package, dist="portlab", *, version="1.0.0", entry="register"):
+    target = _installed_wheel(package.base, dist, version, entry)
     if previous := package.selected.get(dist):
         sys.path.remove(previous)
     package.monkeypatch.syspath_prepend(target)

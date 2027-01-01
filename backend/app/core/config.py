@@ -1,5 +1,6 @@
 """Application settings (pydantic-settings)."""
 
+import json
 import os
 from enum import StrEnum
 from functools import lru_cache
@@ -73,6 +74,42 @@ class SiteModelPrice(BaseModel):
     price_version: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
 
 
+def _acl_table(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if not _acl_key(key) or key in result:
+            raise ValueError("SOC_DEVICE_GRANTS 不允许重复键或无效标识")
+        result[key] = value
+    return result
+
+
+def _acl_key(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 256
+        and value == value.strip()
+        and value != "*"
+        and value.isprintable()
+    )
+
+
+@lru_cache(maxsize=4)
+def configured_grants(raw: str) -> dict[tuple[str, str], frozenset[str]]:
+    """仅由站点配置授予。配置缺失与显式空授权的含义不同。"""
+    data = json.loads(raw, object_pairs_hook=_acl_table)
+    if not isinstance(data, dict):
+        raise ValueError("SOC_DEVICE_GRANTS 必须是组织到账号的授权表")
+    grants = {}
+    for tenant, users in data.items():
+        if not isinstance(users, dict):
+            raise ValueError("SOC_DEVICE_GRANTS 必须按账号授权")
+        for subject, ids in users.items():
+            if not isinstance(ids, list) or len(ids) > 10000 or not all(_acl_key(k) for k in ids):
+                raise ValueError("SOC_DEVICE_GRANTS 必须提供明确的设备列表")
+            grants[(tenant, subject)] = frozenset(ids)
+    return grants
+
+
 class Settings(BaseSettings):
     """Runtime configuration. Defaults target Docker Compose service names."""
 
@@ -90,6 +127,15 @@ class Settings(BaseSettings):
         alias="TRUSTED_AUTH_PROXY_ENABLED",
     )
     trusted_proxy_allowlist: str = Field(default="", alias="TRUSTED_PROXY_ALLOWLIST")
+    soc_device_grants: str | None = Field(default=None, alias="SOC_DEVICE_GRANTS", repr=False)
+
+    @field_validator("soc_device_grants")
+    @classmethod
+    def _check_device_grants(cls, raw: str | None) -> str | None:
+        if raw is not None:
+            configured_grants(raw)
+        return raw
+
     socketio_cors_allowed_origins: str = Field(
         default="",
         alias="SOCKETIO_CORS_ALLOWED_ORIGINS",

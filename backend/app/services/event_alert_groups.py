@@ -31,9 +31,10 @@ from app.db.models import SecurityEvent as Event
 from app.db.models import SourceEventLink, SourceObject
 from app.models.enums import EventStatus, EventType, FinalVerdict, Severity
 from app.services import parameter_view
+from app.services.business_scope import Scope as Scope
+from app.services.business_scope import event_filter, source_filter
 
 BUCKET_SECONDS = 600
-Scope = tuple[str, frozenset[str]] | None
 Category = Literal["alerts", "telemetry"]
 
 
@@ -302,10 +303,7 @@ def _filtered(
     seen = func.coalesce(Event.occurred_at, Event.created_at)
     conditions = []
     if scope is not None:
-        tenant, connectors = scope
-        conditions.append(Event.creation_source_ref["source_tenant_id"].astext == tenant)
-        if connectors:
-            conditions.append(Event.creation_source_ref["connector_id"].astext.in_(connectors))
+        conditions.append(event_filter(scope))
     for name in ("status", "severity", "event_type"):
         value = getattr(filters, name)
         if value is not None:
@@ -474,13 +472,7 @@ def _source_seen() -> Any:
 
 
 def _source_scope(scope: Scope) -> list[Any]:
-    if scope is None:
-        return []
-    tenant, devices = scope
-    filters = [SourceObject.source_tenant_id == tenant]
-    if devices:
-        filters.append(SourceObject.connector_id.in_(devices))
-    return filters
+    return [source_filter(scope)] if scope is not None else []
 
 
 def _source_windows(

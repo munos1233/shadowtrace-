@@ -1,5 +1,7 @@
 # ShadowTrace SOC Core 生产部署
 
+部署前请核对[生产补证与业务授权](../docs/SOC_CORE_B4_B5.md)。前后端、worker、Beat 和适配包应同步升级。代理须透传 X-SOC-Scope，设备授权变更后需替换旧进程。
+
 适用于一套独立的单站点 Core。入口是站点 HTTPS 网关，后接本机回环端口的前端 Nginx。浏览器走身份验证，业务审计单独验签。API、PostgreSQL 和 Redis 均不发布宿主端口。默认关闭外部处置、回写、模拟和演示凭据。开发演示用 `infra/docker-compose.yml`，请勿把它叠加进生产栈。
 
 ## 锁定输入并验收镜像

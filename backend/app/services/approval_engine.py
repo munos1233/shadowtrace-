@@ -461,13 +461,15 @@ def approved_for_dispatch(action: Action, record: ApprovalRecordORM | None) -> b
 def _check_approval_principal(
     action: Action, principal: Principal, expected_approval_id: str | None, decision_id: str | None
 ) -> None:
+    from app.services.business_scope import can_read_ref, scope_for
+
     if not _requires_adapter_binding(action):
         return
     source = action.disposition_source_ref
     if (
         source is None
         or not principal.tenant_id
-        or principal.tenant_id != source.source_tenant_id
+        or not can_read_ref(scope_for(principal), source)
         or not principal.has_any_role(["approver"])
         or not expected_approval_id
         or not decision_id

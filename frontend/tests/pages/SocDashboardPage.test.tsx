@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { App as AntApp } from "antd";
 import type { StatsResponse } from "../../src/types/stats";
 
+const headers = { "x-soc-scope": "v1." + "a".repeat(64) };
 const mockGetStats = vi.fn();
 const mockListEvents = vi.fn();
 
@@ -35,6 +36,7 @@ const mockEnsureGlobalRoom = vi.fn();
 vi.mock("../../src/services/socketClient", () => ({
   socketClient: {
     connect: () => mockSocketConnect(),
+    disconnect: vi.fn(),
     ensureGlobalRoom: () => {
       mockEnsureGlobalRoom();
       mockSocketConnect();
@@ -110,8 +112,9 @@ describe("SocDashboardPage", () => {
     vi.clearAllMocks();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     socketHandlers = [];
-    mockGetStats.mockResolvedValue({ data: makeStats() });
+    mockGetStats.mockResolvedValue({ data: makeStats(), headers });
     mockListEvents.mockResolvedValue({
+      headers,
       data: {
         items: [
           {
@@ -203,11 +206,15 @@ describe("SocDashboardPage", () => {
     });
   });
 
-  it("appends high-risk events from socket into the ticker", async () => {
+  it("收到高风险通知后复核当前权限，只有事件列表也可见时才加入滚动", async () => {
     renderPage();
     await waitFor(() => expect(mockEnsureGlobalRoom).toHaveBeenCalled());
     await waitFor(() => expect(socketHandlers.length).toBeGreaterThan(0));
 
+    mockListEvents.mockResolvedValueOnce({
+      headers,
+      data: { items: [{ event_id: "evt-socket-high", severity: "high" }] },
+    });
     act(() => {
       emitSocket({
         type: "event_created",
@@ -221,6 +228,9 @@ describe("SocDashboardPage", () => {
       });
     });
 
+    expect(screen.queryByText("evt-socket-high")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(mockListEvents.mock.calls.length).toBeGreaterThanOrEqual(4);
     await waitFor(() => {
       // Ticker duplicates items for seamless marquee scroll.
       expect(screen.getAllByText("evt-socket-high").length).toBeGreaterThanOrEqual(1);
@@ -332,8 +342,10 @@ describe("SocDashboardPage", () => {
     await waitFor(() => {
       expect(screen.getByTestId("soc-stats-unavailable")).toBeInTheDocument();
     });
-    // Last successful rates remain visible.
+    // 两个事件接口都验证同一范围时，原统计可见并标记过期。
     expect(screen.getByText("动作执行成功率")).toBeInTheDocument();
+    expect(screen.getByText("1/1")).toBeInTheDocument();
+    expect(screen.getByTestId("soc-stats-unavailable")).toHaveTextContent("上次成功统计");
   });
 
   it("exposes a back link to the events board", async () => {

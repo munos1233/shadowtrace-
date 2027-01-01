@@ -44,7 +44,7 @@ import {
 } from "../services/eventApi";
 import { useInvestigationTasks } from "../hooks/useCeleryInvestigationTasks";
 import {
-  acceptedTask, validCapability,
+  acceptedTask, validCapability, completeCoverage, queryNames,
   isTerminalTaskState,
   labelTaskState,
 } from "../utils/investigationTaskTracking";
@@ -113,7 +113,7 @@ export default function EventListPage() {
   const [capabilityError, setCapabilityError] = useState("");
   const capabilityRequest = useRef(0);
   const canAnalyze = capability?.can_analyze === true && !capability.active_task;
-  const fullLoopAvailable = canAnalyze && usableChannel(capability) && capability.can_propose_response === true &&
+  const fullLoopAvailable = canAnalyze && usableChannel(capability) && capability.can_propose_response === true && completeCoverage(capability) &&
     capability.analysis_mode === "full_loop" && capability.orchestration_mode !== "analysis_only";
   const [includeResponseExecution, setIncludeResponseExecution] = useState(false);
   // Default ON so investigate can leave REPORTING and reach CLOSED (API default).
@@ -593,6 +593,19 @@ export default function EventListPage() {
             <Typography.Text>执行方式 · {capability.task_mode === "celery" ? "Celery" : "后台任务"}</Typography.Text>
           </Space>
         </div>}
+        {capability && (
+          <Typography.Paragraph data-testid="evidence-coverage">
+            <strong>{capability.evidence_mode === "active" ? "可主动补证"
+              : capability.evidence_mode === "simulated" ? "模拟补证"
+              : capability.evidence_mode === "partial" ? "部分可补证"
+              : capability.evidence_mode === "existing_only" ? "仅已有证据" : "补证能力未确认"}</strong>
+            {capability.available_queries && <> · 可查 {queryNames(capability.available_queries)}</>}
+            {!!capability.required_queries?.length && <><br />必查 {queryNames(capability.required_queries)}</>}
+            {!!capability.missing_queries?.length && (
+              <Typography.Text type="warning"> · 缺少 {queryNames(capability.missing_queries)}</Typography.Text>
+            )}
+          </Typography.Paragraph>
+        )}
         {capability && capability.disabled_reasons.length > 0 && (
           <Typography.Paragraph type="secondary">{capability.disabled_reasons.join("、")}</Typography.Paragraph>
         )}

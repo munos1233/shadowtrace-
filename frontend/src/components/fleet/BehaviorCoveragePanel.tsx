@@ -25,7 +25,11 @@ interface CoverageView {
   items: Record<string, CoverageItem>;
 }
 
-export default function BehaviorCoveragePanel({ deviceId }: { deviceId?: string }) {
+export default function BehaviorCoveragePanel({ deviceId, scope, onScopeChange }: {
+  deviceId?: string;
+  scope?: string;
+  onScopeChange?: () => void;
+}) {
   const [data, setData] = useState<CoverageView>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -34,13 +38,17 @@ export default function BehaviorCoveragePanel({ deviceId }: { deviceId?: string 
       params: deviceId ? { device: deviceId } : undefined,
       signal: controller.signal,
       skipGlobalErrorToast: true,
-    }).then(({ data: next }) => {
-      if (!controller.signal.aborted) setData(next);
-    }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
+    }).then(({ data: next, headers }) => {
+      if (controller.signal.aborted) return;
+      if (scope && scope !== headers?.["x-soc-scope"]) return onScopeChange?.();
+      setData(next);
+    }).catch((error) => {
+      if (controller.signal.aborted) return;
+      if (scope && error?.status === 401) return onScopeChange?.();
+      setFailed(true);
     });
     return () => controller.abort();
-  }, [deviceId]);
+  }, [deviceId, scope, onScopeChange]);
   return (
     <Card size="small" title="今日可见行为">
       {failed && <Alert type="warning" message="覆盖状态暂时不可用，不能据此判断零风险" />}

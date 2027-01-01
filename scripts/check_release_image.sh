@@ -143,7 +143,7 @@ for attempt in {1..80}; do
   if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
   sleep .25
 done
-for db in migration_test release_test progress_test; do
+for db in migration_test release_test progress_test evidence_test; do
   docker exec "$pg" createdb -U postgres "$db"
   docker exec "$pg" psql -U postgres -d "$db" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
 done
@@ -315,6 +315,30 @@ require_equal investigation.outcomes 4 "$(migration_sql -c "
   WHERE i.status='terminal' AND e.status='reporting' AND NOT i.include_response_execution
     AND NOT i.generate_report AND i.requested_tenant_id='lab'
     AND i.task_mode IN ('background','celery') AND i.orchestration_mode IN ('analysis_only','graph')")"
+# 实际装包后跨进程派发，终态和报告必须可在重启后重新读取。
+migration_db=evidence_test
+migrate app.db.release_migration --upgrade
+"${run[@]}" -e DATABASE_URL="$uri/evidence_test" \
+  -e REDIS_URL=redis://127.0.0.1:6379/11 -e CELERY_BROKER_URL=redis://127.0.0.1:6379/11 \
+  -e CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/12 -e PYTHONPATH=/app:/app/scripts \
+  -v "$work/src/backend/tests/unit/fixtures:/fixture:ro" \
+  "$backend" -B /fixture/live_runtime.py
+require_equal evidence.actions '1|1|0|0' "$(migration_sql -c "
+  SELECT count(*), count(*) FILTER (WHERE action_category='system' AND tool_name='generate_report'
+    AND action_level='l0' AND status='success' AND NOT writeback_required),
+    (SELECT count(*) FROM disposition_outbox), (SELECT count(*) FROM action_execution_job) FROM action")"
+require_equal evidence.citations 'file-1,login-1' "$(migration_sql -c "
+  SELECT string_agg(e.source_ref->>'source_object_id', ',' ORDER BY e.source_ref->>'source_object_id')
+    FROM evidence e JOIN report r USING(event_id)
+   WHERE e.source_ref->>'parent_source_object_id'='case-1'
+     AND e.source_ref->>'source_tenant_id'='lab' AND e.source_ref->>'connector_id'='lab-main'
+     AND strpos(r.sections::text, e.evidence_id)>0")"
+require_equal evidence.attempts '2|2' "$(migration_sql -c "
+  SELECT count(*), count(DISTINCT a.tool_name) FILTER (
+    WHERE a.status='success' AND a.projection_hash IS NOT NULL AND g.max_calls=1
+    AND g.attempt_count=1 AND g.tenant_id='lab' AND g.execution_principal->>'actor_type'='adapter_evidence')
+    FROM tool_call_attempt a JOIN tool_call_grant g USING(grant_id,event_id)")"
+echo SOC_LIVE_EVIDENCE_OK
 "$py" -B "$work/src/scripts/check_core_production.py" "$tag"
 "$py" -B "$work/src/scripts/check_core_production.py" --adapter "$tag"
 # 重新核对两份输入及锁，避免标签或文件在测试期间被替换。

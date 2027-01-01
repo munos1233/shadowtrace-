@@ -31,6 +31,7 @@ from app.models.search import (
     SearchResponse,
     SearchResultItem,
 )
+from app.services.business_scope import Scope, action_filter, event_filter
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,8 @@ class SearchService:
         scope: str = "all",
         page: int = 1,
         page_size: int = 20,
+        *,
+        source_scope: Scope = None,
     ) -> SearchResponse:
         """Full-text search across audit logs, tool calls, and/or evidence.
 
@@ -125,6 +128,11 @@ class SearchService:
             return SearchResponse(degraded=not self._os_enabled)
 
         query = q.strip()
+        # 索引文档不携带最新合并证据的完整授权范围。受限身份在关系库内完成过滤、计数和分页。
+        if source_scope is not None:
+            return await self._search_ilike(
+                query, scope, page, page_size, source_scope=source_scope
+            )
 
         # Evidence has no OpenSearch dual-write yet — always use ILIKE.
         if scope == "evidence":
@@ -243,7 +251,7 @@ class SearchService:
     # ------------------------------------------------------------------ #
 
     async def _search_ilike(
-        self, query: str, scope: str, page: int, page_size: int
+        self, query: str, scope: str, page: int, page_size: int, *, source_scope: Scope = None
     ) -> SearchResponse:
         """PostgreSQL ILIKE search across relevant tables.
 
@@ -253,6 +261,7 @@ class SearchService:
         """
         pattern = f"%{query}%"
         scopes = self._resolve_fallback_scopes(scope)
+        scoped_total = 0
         all_rows: list[tuple[str, str, str | None, datetime | None, dict[str, Any], str]] = []
 
         async with self._session_factory() as session:
@@ -307,8 +316,32 @@ class SearchService:
                     )
                 )
 
+                if source_scope is not None:
+                    if event_id_col_attr is None:
+                        continue
+                    stmt = stmt.where(
+                        event_id_col_attr.in_(
+                            select(orm.SecurityEvent.event_id).where(event_filter(source_scope))
+                        )
+                    )
+                    if model is orm.ToolCallLog:
+                        stmt = stmt.where(
+                            model.action_id.is_(None)
+                            | select(1)
+                            .where(
+                                orm.Action.event_id == model.event_id,
+                                orm.Action.action_id == model.action_id,
+                                action_filter(source_scope),
+                            )
+                            .correlate(model)
+                            .exists()
+                        )
+                    # 每类候选最多取到目标页尾，窗口计数仍覆盖全部可见行。
+                    stmt = stmt.order_by(doc_id_expr).limit(page * page_size)
                 result = await session.execute(stmt)
                 rows = result.all()
+                if source_scope is not None and rows:
+                    scoped_total += int(rows[0][-1])
                 for row in rows:
                     idx = 0
                     doc_id = str(row[idx])
@@ -344,7 +377,7 @@ class SearchService:
             ),
             reverse=True,
         )
-        total = len(all_rows)
+        total = len(all_rows) if source_scope is None else scoped_total
         offset = (page - 1) * page_size
         page_rows = all_rows[offset : offset + page_size]
 

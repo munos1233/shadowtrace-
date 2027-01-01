@@ -160,8 +160,10 @@ async def correlation(
     from app.services.correlation_health import snapshot
 
     response.headers["Cache-Control"] = "private, no-store"
-    if not principal.tenant_id:
-        raise HTTPException(403, "组织未授权")
+    from app.services.business_scope import grants
+
+    if not principal.tenant_id or grants(principal) is not None:
+        raise HTTPException(403, "需要组织级关联运维授权")
     async with get_session_factory()() as db:
         return await snapshot(db, principal.tenant_id)
 
@@ -178,13 +180,34 @@ async def weak_references(
     from app.services.shadow_governance import weak_page
 
     response.headers["Cache-Control"] = "private, no-store"
-    if not principal.tenant_id:
-        raise HTTPException(403, "组织未授权")
+    from app.services.business_scope import grants
+
+    if not principal.tenant_id or grants(principal) is not None:
+        raise HTTPException(403, "需要组织级关联运维授权")
     async with get_session_factory()() as db:
         page = await weak_page(db, principal.tenant_id, note_id, after, limit)
     if page is None:
         raise HTTPException(404, "窗口或引用已失效")
     return page
+
+
+def _tenant_baseline(probe: dict[str, object], tenant: str) -> dict[str, object]:
+    """保留部署级就绪判断，不向租户管理员返回其他组织名或本地文件路径。"""
+    result: dict[str, object] = {"status": probe.get("status"), "resolved_path": ""}
+    for field in ("tenant_ids", "required_tenant_ids"):
+        ids = probe.get(field)
+        result[field] = [tenant] if isinstance(ids, list) and tenant in ids else []
+    reasons = probe.get("reasons")
+    visible: list[str] = []
+    for item in reasons if isinstance(reasons, list) else []:
+        code, _, details = str(item).partition(":")
+        if code in {"missing_required_tenants", "empty_change_windows"}:
+            if tenant in details.split(","):
+                visible.append(f"{code}:{tenant}")
+        else:
+            visible.append(code)
+    result["reasons"] = visible
+    return result
 
 
 @router.get("/ops/health")
@@ -198,6 +221,10 @@ async def health(
     Returns 200 when every hard dependency is reachable, otherwise 503 so that
     HTTP-only probes (compose `curl -f`, load balancers) detect degradation.
     """
+    from app.services.business_scope import scope_for
+
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = scope_for(principal, settings)
     postgres = await check_postgres(settings.database_url)
     redis_status = await check_redis(settings.redis_url)
     embedding_provider = await check_embedding_provider()
@@ -205,6 +232,8 @@ async def health(
     loaded_resources = await _check_loaded_resources(settings)
     playbook_resources = await _check_playbook_resources(settings)
     change_window_baseline = await _check_change_window_baseline(settings)
+    if scope is not None:
+        change_window_baseline = _tenant_baseline(change_window_baseline, scope[0])
 
     from app.adapters.factory import (
         adapter_view,
@@ -261,8 +290,9 @@ async def health(
             from app.api.v1.deps import get_investigation_intent_service
 
             intent_service = await get_investigation_intent_service()
-            pending_dispatch_stats = await intent_service.pending_dispatch_stats()
+            pending_dispatch_stats = await intent_service.pending_dispatch_stats(scope=scope)
         except Exception:  # noqa: BLE001 — health must never raise
+            pending_dispatch_stats["pending_count"] = None
             logger.debug("investigation intent pending stats probe failed", exc_info=True)
 
     hard_deps_ok = postgres == "ok" and redis_status == "ok"
@@ -329,7 +359,7 @@ async def health(
         "redis": redis_status,
         "checkpoint": checkpoint_health,
         "budget_redis": budget_redis_health,
-        "state_projection": state_projection_health,
+        "state_projection": {**state_projection_health, "counter_scope": "process"},
         "socketio": socketio_health,
         "embedding_provider": embedding_provider,
         "loaded_resources": loaded_resources,
@@ -354,6 +384,8 @@ async def health(
             "knowledge_query_plan_schema_version": KNOWLEDGE_QUERY_PLAN_SCHEMA_VERSION,
             "intent_dispatch": {
                 **investigation_intent_enqueue_health,
+                "enqueue_counter_scope": "process",
+                "pending_scope": "authorized_events",
                 **pending_dispatch_stats,
             },
         },

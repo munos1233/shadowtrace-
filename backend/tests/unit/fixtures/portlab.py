@@ -1,5 +1,6 @@
 """独立包样例。只依赖公开 SDK，使用内存模拟外部系统，不访问网络。"""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from app.adapters import sdk
@@ -135,3 +136,61 @@ def register_smoke(scope):
     adapter.source.item.reference.source_updated_at = datetime(2026, 1, 1, tzinfo=UTC)
     adapter.disposition.applied = True
     return adapter
+
+
+def register_evidence(scope):
+    # 单独的发行入口。旧入口仍只支持来源对象查询，不能把该能力当作主动补证。
+    adapter = register_smoke(scope)
+    item = adapter.source.item
+    item.title = "Geo-anomaly for account acct"
+    item.normalized.update(
+        title=item.title,
+        alert_type="account_anomaly",
+        description="Unusual sign-in and file activity for account acct",
+        account="acct",
+        primary_entities=["account:acct"],
+    )
+    records = {
+        "query_account_login": (
+            "login-1",
+            datetime(2025, 12, 31, 23, 59, tzinfo=UTC),
+            {"account": "acct", "event_type": "login", "src_ip": "192.0.2.5", "result": "success"},
+        ),
+        "query_file_access": (
+            "file-1",
+            datetime(2025, 12, 31, 23, 59, 30, tzinfo=UTC),
+            {"account": "acct", "action": "download", "file_name": "report.csv"},
+        ),
+    }
+
+    async def query(request):
+        if (
+            request.scope != scope
+            or request.source_kind is not sdk.SourceObjectKind.INCIDENT
+            or request.source_object_id != "case-1"
+            or request.cursor is not None
+        ):
+            raise ValueError("unknown_event_or_cursor")
+        record_id, logged_at, fields = records[request.tool_name]
+        if (
+            fields["account"] != request.entity["account"]
+            or not request.start_at <= logged_at <= request.end_at
+        ):
+            return sdk.EvidencePage((), datetime.now(UTC))
+        reference = sdk.SourceReference(
+            source_kind=sdk.SourceObjectKind.LOG,
+            source_product=scope.source_product,
+            source_tenant_id=scope.source_tenant_id,
+            connector_id=scope.connector_id,
+            source_object_id=record_id,
+            parent_source_object_id=request.source_object_id,
+            source_object_type=request.tool_name.removeprefix("query_"),
+            source_updated_at=logged_at,
+        )
+        record = sdk.EvidenceRecord(reference, logged_at, fields)
+        return sdk.EvidencePage((record,), datetime.now(UTC))
+
+    return replace(
+        adapter,
+        evidence_queries=tuple(sdk.EvidenceQuery(name, query) for name in records),
+    )

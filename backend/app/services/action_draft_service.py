@@ -181,8 +181,9 @@ class ActionDraftService:
             event = await session.get(orm.SecurityEvent, event_id, with_for_update=True)
             if event is None or event.closed_at is not None:
                 raise DraftRejectedError("no_evidence")
-            origin = event.creation_source_ref or {}
-            if not principal.tenant_id or origin.get("source_tenant_id") != principal.tenant_id:
+            from app.services.business_scope import may_read_event
+
+            if not principal.tenant_id or not may_read_event(principal, settings, event):
                 raise DraftRejectedError("no_permission")
             current = await published_source(session, event)
             if current is None:

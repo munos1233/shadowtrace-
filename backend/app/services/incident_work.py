@@ -14,8 +14,10 @@ from sqlalchemy.sql.base import ReadOnlyColumnCollection
 from sqlalchemy.sql.selectable import LateralFromClause
 
 from app.core.auth import Principal
+from app.core.config import configured_grants, get_settings
 from app.db import models as orm
-from app.services.cross_context import readable
+from app.services.business_scope import grants as grants
+from app.services.cross_context import identity_readable, readable
 from app.services.incident_publication import current_evidence
 
 Log = orm.IncidentWorkLog
@@ -49,7 +51,10 @@ def permission(
         return true()
     if not devices or tenant is None:
         return false()
-    return readable(table.observation_ids, tenant, devices)
+    return and_(
+        identity_readable(table.identity_scope, devices),
+        readable(table.observation_ids, tenant, devices),
+    )
 
 
 def grade(table: type[Cross]) -> ColumnElement[str]:
@@ -187,11 +192,6 @@ async def history(
     ]
 
 
-def grants(principal: Principal) -> frozenset[str] | None:
-    _ = principal
-    return None
-
-
 async def _recover_assignment(db: AsyncSession, row: Cross) -> None:
     rev = orm.IncidentRevision
     previous = await db.scalar(
@@ -303,6 +303,16 @@ async def transition(
         target = decision.assignee
         if target and target == subject:
             raise HTTPException(422, "接手人需为其他具备完整调查权限的人员")
+        if target and scope is not None:
+            raw = get_settings().soc_device_grants
+            # 站点不提供接手人的明确授权时，仍可升级到公共队列，由有权者领取。
+            devices = (
+                configured_grants(raw).get((tenant or "", target)) if raw is not None else None
+            )
+            if not devices or not await db.scalar(
+                select(table.incident_id).where(*conditions, permission(table, tenant, devices))
+            ):
+                raise HTTPException(422, "接手人需具备当前案件全部设备权限")
         details.update(from_owner=owner, assignee=target)
         owner, state = None, "escalated"
     elif owner != subject or state == "resolved":

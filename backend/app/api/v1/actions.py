@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import and_, func, select, true, tuple_
 
@@ -20,11 +20,13 @@ from app.core.auth import (
     ReadPrincipal,
     require_roles,
 )
+from app.core.config import Settings, get_settings
 from app.core.errors import InternalError, ShadowTraceError, ValidationError
 from app.db import models as orm
 from app.models.enums import ActionStatus
 from app.services.action_mapper import action_from_orm
 from app.services.approval_engine import ApprovalOutcome, approval_status_label
+from app.services.business_scope import action_filter, event_filter, scope_for, source_filter
 from app.services.effect_review import waiting_for_effect
 
 router = APIRouter(tags=["actions"])
@@ -63,13 +65,16 @@ class EffectReviewPage(s.PageMeta):
 @router.get("/actions/effect-review", response_model=EffectReviewPage)
 async def list_effect_reviews(
     principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     event_id: Annotated[str | None, Query(min_length=1)] = None,
 ) -> EffectReviewPage:
     """按当前受理记录列出已超期的独立效果读回，不提供重发入口。"""
-    tenant = principal.tenant_id
-    if not tenant:
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = scope_for(principal, settings)
+    if scope is None:
         return EffectReviewPage(items=[], total=0, page=page, page_size=page_size)
     action, job, box = orm.Action, orm.ActionExecutionJob, orm.DispositionOutbox
     query = (
@@ -90,10 +95,13 @@ async def list_effect_reviews(
         .join(job, job.job_id == action.execution_job_id)
         .join(box, box.action_id == action.action_id)
         .join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id)
+        .join(orm.SourceObject, orm.SourceObject.source_record_id == box.source_record_id)
         .where(
             waiting_for_effect(),
-            action.disposition_source_ref["source_tenant_id"].astext == tenant,
-            orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext == tenant,
+            event_filter(scope),
+            action_filter(scope),
+            action.disposition_source_ref["source_tenant_id"].astext == scope[0],
+            source_filter(scope),
         )
     )
     if event_id is not None:
@@ -128,28 +136,23 @@ async def list_effect_reviews(
 @router.get("/approvals/pending", response_model=PendingApprovalPage)
 async def list_pending_approvals(
     principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     event_id: Annotated[str | None, Query(min_length=1)] = None,
 ) -> PendingApprovalPage:
     """Count and page authorized waiting actions in the same database snapshot."""
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = scope_for(principal, settings)
     action, record = orm.Action, orm.ApprovalRecordORM
     waiting = ActionStatus.WAITING_APPROVAL.value
-    query = select(
-        action.action_id, action.event_id, action.plan_revision, action.updated_at
-    ).where(action.status == waiting)
-    from app.core.config import get_settings
-
-    settings = get_settings()
-    if principal.tenant_id:
-        query = query.join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id).where(
-            orm.SecurityEvent.creation_source_ref["source_tenant_id"].astext
-            == (principal.tenant_id or "")
-        )
-    elif settings.is_production() or settings.source_mode.strip().lower() == "adapter":
-        from sqlalchemy import false
-
-        query = query.where(false())
+    visible_action = action_filter(scope)
+    query = (
+        select(action.action_id, action.event_id, action.plan_revision, action.updated_at)
+        .join(orm.SecurityEvent, orm.SecurityEvent.event_id == action.event_id)
+        .where(action.status == waiting, event_filter(scope), visible_action)
+    )
     if event_id is not None:
         query = query.where(action.event_id == event_id)
     pending = query.cte("pending")
@@ -171,6 +174,7 @@ async def list_pending_approvals(
             func.count().label("total"),
         )
         .where(
+            visible_action,
             tuple_(action.event_id, action.plan_revision).in_(
                 select(batch.c.event_id, batch.c.plan_revision)
             ),

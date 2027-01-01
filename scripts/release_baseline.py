@@ -38,6 +38,7 @@ PUBLICATION = (
     "docs/SOC_CORE_CORRELATION_BATCH_THREE.csv",
     "docs/SOC_CORE_REPLAY_BATCH_FOUR.md",
     "docs/SOC_CORE_PRODUCTION_BATCH_FIVE.md",
+    "docs/SOC_CORE_B4_B5.md",
 )
 # 只枚举仓库演示输入，禁止把现场目录或临时导出整体纳入发行。
 _SCENARIOS = {
@@ -212,6 +213,19 @@ REQUIRED = {
     "backend/tests/unit/test_demo_seed.py",
     "backend/tests/unit/test_core_release.py",
     "backend/app/adapters/sdk.py",
+    "backend/app/adapters/evidence.py",
+    "backend/app/tools/fixed_evidence.py",
+    "backend/app/services/business_scope.py",
+    "backend/app/api/v1/business_access.py",
+    "backend/app/api/v1/dashboard_scope.py",
+    "backend/tests/unit/test_adapter_evidence.py",
+    "backend/tests/unit/test_live_evidence_b4.py",
+    "backend/tests/unit/test_published_capability.py",
+    "backend/tests/unit/test_business_scope_b5.py",
+    "backend/tests/unit/test_stats_scope_b5.py",
+    "backend/tests/unit/fixtures/live_runtime.py",
+    "frontend/tests/pages/SocDashboardScope.test.tsx",
+    "docs/SOC_CORE_B4_B5.md",
     "backend/app/adapters/extension.py",
     "backend/app/adapters/catalog.py",
     "backend/app/adapters/bound_disposition.py",

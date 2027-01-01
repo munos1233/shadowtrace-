@@ -23,7 +23,12 @@ interface AuditSourceHealth {
   }>;
 }
 
-function Coverage({ device }: { device: string }) {
+interface ScopeCheck {
+  scope?: string;
+  onScopeChange?: () => void;
+}
+
+function Coverage({ device, scope, onScopeChange }: ScopeCheck & { device: string }) {
   const [data, setData] = useState<AuditSourceHealth>();
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -33,13 +38,17 @@ function Coverage({ device }: { device: string }) {
     setData(undefined);
     apiClient.get<AuditSourceHealth>("/incidents/audit-health", {
       params: { device }, signal: controller.signal, skipGlobalErrorToast: true,
-    }).then(({ data: result }) => {
-      if (!controller.signal.aborted) setData(result);
-    }).catch(() => {
-      if (!controller.signal.aborted) setError(true);
+    }).then(({ data: result, headers }) => {
+      if (controller.signal.aborted) return;
+      if (scope && scope !== headers?.["x-soc-scope"]) return onScopeChange?.();
+      setData(result);
+    }).catch((error) => {
+      if (controller.signal.aborted) return;
+      if (scope && error?.status === 401) return onScopeChange?.();
+      setError(true);
     });
     return () => controller.abort();
-  }, [device, revision]);
+  }, [device, revision, scope, onScopeChange]);
   return <Space direction="vertical" style={{ width: "100%" }}>
     <Button size="small" loading={!data && !error} onClick={() => setRevision(v => v + 1)}>刷新审计覆盖</Button>
     {error && <Alert type="warning" message="无法读取审计覆盖，请核对授权或重试" />}
@@ -60,7 +69,9 @@ function Coverage({ device }: { device: string }) {
   </Space>;
 }
 
-export default function AuditSourcePanel({ deviceId }: { deviceId?: string }) {
+export default function AuditSourcePanel({
+  deviceId, scope, onScopeChange,
+}: ScopeCheck & { deviceId?: string }) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(deviceId ?? "");
   const device = deviceId ?? selected;
@@ -69,6 +80,6 @@ export default function AuditSourcePanel({ deviceId }: { deviceId?: string }) {
     setOpen(false); setSelected(deviceId ?? "");
   }}>收起</Button>}>
     {!deviceId && <Input placeholder="设备编号" value={selected} onChange={e => setSelected(e.target.value)} />}
-    {device && <Coverage key={device} device={device} />}
+    {device && <Coverage key={device} device={device} scope={scope} onScopeChange={onScopeChange} />}
   </Card>;
 }

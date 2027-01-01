@@ -40,11 +40,13 @@ _SYSTEM_REVIEWER = "system:detection-governance"
 
 
 def assert_governance_tenant_access(principal: Principal, tenant_id: str) -> None:
-    """Fail closed when a non-admin principal accesses another tenant's records."""
-    if principal.has_any_role([ROLE_ADMIN]):
+    """评测指标只有组织归属，不能按部分设备授权返回全组织的业务数据。"""
+    from app.services.business_scope import scope_for
+
+    scope = scope_for(principal)
+    if scope is None and principal.has_any_role([ROLE_ADMIN]):
         return
-    scoped = principal.tenant_id
-    if not scoped or scoped != tenant_id:
+    if scope is None or scope != (tenant_id, None):
         raise ResourceNotFoundError(
             "detection governance decision not found",
             details={"tenant_id": tenant_id, "reason": "tenant_scope_denied"},
@@ -353,8 +355,10 @@ class DetectionGovernanceService:
         offset: int = 0,
         principal: Principal | None = None,
     ) -> tuple[list[DetectionGovernanceDecision], int]:
-        if tenant_id is not None and principal is not None:
-            assert_governance_tenant_access(principal, tenant_id)
+        if principal is not None:
+            if tenant_id is None:
+                tenant_id = principal.tenant_id
+            assert_governance_tenant_access(principal, tenant_id or "")
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
         async with self._session_factory() as session:

@@ -20,6 +20,7 @@ from app.core.errors import DependencyUnavailableError, ResourceNotFoundError
 from app.core.guardrails import allowlisted_message_code
 from app.db import models as orm
 from app.models.source import SourceReference
+from app.services import business_scope
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ DEMO_FIXTURE_TENANT_ID = "t1"
 
 def assert_execution_job_tenant_access(principal: Principal, tenant_id: str) -> None:
     """Fail closed when a non-admin principal cannot prove tenant scope."""
-    if principal.has_any_role([ROLE_ADMIN]):
+    if principal.has_any_role([ROLE_ADMIN]) and business_scope.scope_for(principal) is None:
         return
     scoped = principal.tenant_id
     if not scoped or scoped != tenant_id:
@@ -199,6 +200,15 @@ class ExecutionJobQueryService:
                             details={"job_id": job_id},
                         )
                     assert_execution_job_tenant_access(principal, tenant_id)
+                    scope = business_scope.scope_for(principal)
+                    if not business_scope.can_read_event(scope, event_row) or (
+                        action_row is not None
+                        and action_row.disposition_source_ref is not None
+                        and not business_scope.can_read_ref(
+                            scope, action_row.disposition_source_ref
+                        )
+                    ):
+                        raise ResourceNotFoundError("execution job not found")
 
                     target_rows = list(
                         await session.scalars(
@@ -227,7 +237,7 @@ class ExecutionJobQueryService:
         principal: Principal,
     ) -> api_schemas.ExecutionJobResponse:
         fixture = self._fixture_response(job_id)
-        if fixture is None:
+        if fixture is None or business_scope.grants(principal) is not None:
             raise ResourceNotFoundError(
                 f"execution job {job_id} not found",
                 details={"job_id": job_id},

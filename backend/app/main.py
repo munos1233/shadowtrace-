@@ -152,7 +152,7 @@ if not get_settings().is_production():
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Evidence-SHA256", "X-Evidence-Download-Id"],
+        expose_headers=["X-Evidence-SHA256", "X-Evidence-Download-Id", "X-SOC-Scope"],
     )
 
 app.include_router(api_router, prefix="/api/v1")

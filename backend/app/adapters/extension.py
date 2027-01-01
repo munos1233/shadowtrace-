@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
 from importlib import metadata
@@ -75,6 +75,8 @@ def _load(pid: int, name: str, version: str, tenant: str, connector: str) -> Ada
         raise _bad()
     scope = AdapterScope(name, tenant, connector)
     try:
+        from app.adapters.evidence import declared_queries
+
         (entry,) = metadata.entry_points(group=ENTRY_POINT, name=name)
         if (
             entry.dist is None
@@ -102,6 +104,8 @@ def _load(pid: int, name: str, version: str, tenant: str, connector: str) -> Ada
             or not all(isinstance(k, SourceObjectKind) and k in _KINDS for k in plugin.object_kinds)
         ):
             raise _bad()
+        # 启动即拒绝未支持的调查域、重复绑定或非异步实现，旧包默认不开放补证。
+        declared_queries(plugin)
         return plugin
     except Exception:
         raise _bad() from None
@@ -118,8 +122,12 @@ def installed(settings: Settings) -> AdapterV1:
 
 
 def health(plugin: AdapterV1) -> AdapterHealth:
+    return read_health(plugin.health)
+
+
+def read_health(callback: Callable[[], AdapterHealth]) -> AdapterHealth:
     try:
-        result = plugin.health()
+        result = callback()
         now = datetime.now(UTC)
         if (
             isinstance(result, AdapterHealth)

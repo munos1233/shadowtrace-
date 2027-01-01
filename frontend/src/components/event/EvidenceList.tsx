@@ -25,6 +25,12 @@ const GAP_REASON_LABEL: Record<string, string> = {
   triage_degraded: "分诊降级且无 Source 实体",
   tool_failed: "工具调用失败",
   missing_scope: "缺少证据查询范围",
+  query_unavailable: "当前来源未提供该查询或暂不可用",
+  query_timeout: "主动补证超时",
+  query_incomplete: "补证未查全或来源已过期",
+  entity_coverage_incomplete: "查询未覆盖全部目标",
+  publication_changed: "查询期间主来源已变更",
+  archive_failed: "补证未能归档",
   global_timeout: "全局采集超时",
 };
 

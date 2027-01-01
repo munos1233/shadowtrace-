@@ -14,6 +14,7 @@ from app.db.models import InvestigationIntent as Intent
 from app.db.models import SecurityEvent as Event
 from app.models.enums import EventStatus, InvestigationIntentStatus
 from app.models.investigation_intent import INTENT_KIND_HTTP_INVESTIGATE, TERMINAL_INTENT_STATUSES
+from app.services.business_scope import event_filter, scope_for, tenant_required
 
 TaskState = Literal["PENDING", "STARTED", "RETRY", "SUCCESS", "FAILURE", "SKIPPED", "UNKNOWN"]
 _STATES: dict[InvestigationIntentStatus, TaskState] = {
@@ -39,21 +40,6 @@ class TaskResponse(BaseModel):
     state: TaskState
     intent_status: InvestigationIntentStatus
     event_status: EventStatus
-
-
-def tenant_required(settings: Settings) -> bool:
-    return settings.is_production() or settings.source_mode.strip().lower() in {
-        "adapter",
-        "trusted_audit",
-    }
-
-
-def may_read_event(principal: Principal, settings: Settings, tenant: object) -> bool:
-    if not principal.has_read_access():
-        return False
-    if principal.tenant_id:
-        return tenant == principal.tenant_id
-    return not tenant_required(settings)
 
 
 async def read_progress(
@@ -86,8 +72,7 @@ async def read_progress(
         .join(Event, Event.event_id == Intent.event_id)
         .where(Intent.requested_tenant_id.is_(None) | (Intent.requested_tenant_id == tenant))
     )
-    if principal.tenant_id:
-        stmt = stmt.where(tenant == principal.tenant_id)
+    stmt = stmt.where(event_filter(scope_for(principal, settings)))
     if task_id is not None:
         stmt = stmt.where(Intent.broker_task_id == task_id)
     elif intent_id is not None:

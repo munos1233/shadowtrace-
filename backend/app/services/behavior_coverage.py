@@ -54,7 +54,13 @@ async def snapshot(
     else:
         model_status = "unconfigured"
         model_detail = "未接入"
-    shadow = await shadow_governance.snapshot(db, tenant) if tenant else {"status": "unconfigured"}
+    # 影子规则的作业及缺口只具备组织归属，不能作为设备级汇总返回。
+    if devices is not None:
+        shadow: dict[str, Any] = {"status": "access_policy_missing"}
+    else:
+        shadow = (
+            await shadow_governance.snapshot(db, tenant) if tenant else {"status": "unconfigured"}
+        )
     shadow_status = shadow.get("status") or "unconfigured"
     items: dict[str, dict[str, Any]] = {
         "account_audit": sources.get("account_audit") or {"status": health.get("status")},

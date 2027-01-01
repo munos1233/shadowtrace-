@@ -10,7 +10,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, cast
 
-from sqlalchemy import and_, func, or_, select, tuple_, update
+from sqlalchemy import and_, func, or_, select, true, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -45,12 +45,13 @@ from app.services.auto_response_policy import (
     AutoResponsePolicyService,
     format_auto_response_audit_reason,
 )
+from app.services.business_scope import Scope, event_filter
 from app.services.cmu_scheduler import priority_order_columns
 from app.services.degraded_flag_service import DegradedFlagService
 from app.services.investigation_capability import (
     InvestigationCapability,
-    capability,
     check_versions,
+    published_capability,
 )
 
 logger = logging.getLogger(__name__)
@@ -288,7 +289,8 @@ class InvestigationIntentService:
                         details={"event_id": event_id},
                     )
                 # 数据库唯一键冲突后也重走同一套授权和证据核对，不能在重试分支直接复活。
-                current = self._check_http_preview(
+                current = await self._check_http_preview(
+                    session,
                     event,
                     preview=preview,
                     principal=principal,
@@ -398,7 +400,7 @@ class InvestigationIntentService:
                 active.attempt = 0
                 active.include_response_execution = include_response_execution
                 active.generate_report = generate_report
-                active.admission_fingerprint = self._http_fingerprint(active, current)
+                active.admission_fingerprint = self._http_fingerprint(active, current, event)
                 active.admission_version = event.investigation_version
                 await session.flush()
                 return self._http_intent_result(active, created=True)
@@ -411,8 +413,9 @@ class InvestigationIntentService:
 
         return await run_with_db_retry(_commit, operation="create_or_replay_http_intent")
 
-    def _check_http_preview(
+    async def _check_http_preview(
         self,
+        session: AsyncSession,
         event: orm.SecurityEvent,
         *,
         preview: InvestigationCapability,
@@ -429,7 +432,7 @@ class InvestigationIntentService:
             or preview.event_id != event.event_id
         ):
             raise ValidationError("调查人或预览事件不一致")
-        current = capability(event, principal, self._settings)
+        current = await published_capability(session, event, principal, self._settings, lock=True)
         check_versions(current, preview.evidence_version, preview.policy_version)
         if (
             not current.can_review_evidence
@@ -440,7 +443,10 @@ class InvestigationIntentService:
         return current
 
     @staticmethod
-    def _http_fingerprint(row: orm.InvestigationIntent, view: InvestigationCapability) -> str:
+    def _http_fingerprint(
+        row: orm.InvestigationIntent, view: InvestigationCapability, event: orm.SecurityEvent
+    ) -> str:
+        # 绑定发布对象与业务内容。只推进同步水位且重投影已完成时，不取消合法调查。
         payload = [
             row.event_id,
             row.requested_by,
@@ -452,29 +458,41 @@ class InvestigationIntentService:
             row.generate_report,
             view.evidence_version,
             view.policy_version,
+            event.current_primary_source_record_id,
+            event.evidence_digest,
         ]
         return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
-    def _http_still_eligible(
-        self, row: orm.InvestigationIntent, event: orm.SecurityEvent, *, resume: bool = False
+    async def _http_still_eligible(
+        self,
+        session: AsyncSession,
+        row: orm.InvestigationIntent,
+        event: orm.SecurityEvent,
+        *,
+        resume: bool = False,
     ) -> bool:
-        if row.intent_kind != INTENT_KIND_HTTP_INVESTIGATE:
+        if row.intent_kind != INTENT_KIND_HTTP_INVESTIGATE or row.event_id != event.event_id:
             return False
         if not row.admission_fingerprint:
-            # 已在队列中的升级前任务没有预览摘要，仍沿用冻结的任务编号和参数校验。
-            return row.task_mode is None
+            # 旧消息没有主体范围及发布摘要。生产、外部适配或设备授权场景必须重新申请。
+            return (
+                row.task_mode is None
+                and self._settings.soc_device_grants is None
+                and not self._settings.is_production()
+                and self._settings.source_mode.strip().lower() != "adapter"
+            )
         if not row.requested_by or (event.status != EventStatus.NEW.value and not resume):
             return False
         # 只对比已授权请求的范围与站点策略，不给 worker 生成新的请求授权。
         actor = Principal(
             subject=row.requested_by, tenant_id=row.requested_tenant_id, roles=[ROLE_ANALYST]
         )
-        current = capability(event, actor, self._settings)
+        current = await published_capability(session, event, actor, self._settings, lock=True)
         return (
             current.can_review_evidence
             and (current.can_analyze or resume)
             and (not row.include_response_execution or current.analysis_mode == "full_loop")
-            and self._http_fingerprint(row, current) == row.admission_fingerprint
+            and self._http_fingerprint(row, current, event) == row.admission_fingerprint
         )
 
     async def inline_recovery_candidates(self, *, limit: int = 10) -> list[InlineRecovery]:
@@ -622,7 +640,7 @@ class InvestigationIntentService:
                         last_error=row.last_error or "inline_retry_exhausted",
                     )
                     return None
-                if not self._http_still_eligible(row, event):
+                if not await self._http_still_eligible(session, row, event):
                     await self._set_status_in_session(
                         row,
                         InvestigationIntentStatus.SKIPPED,
@@ -752,7 +770,8 @@ class InvestigationIntentService:
         # 旧人工意图需在同一事务释放，不能让派发时必然过期的预览挡住新版准入。
         if manual is not None and (
             not manual.admission_fingerprint
-            or not self._http_still_eligible(
+            or not await self._http_still_eligible(
+                session,
                 manual,
                 event,
                 resume=manual.revision > 1 and event.status in _EVENT_INVESTIGATION_RESUMABLE,
@@ -1285,28 +1304,26 @@ class InvestigationIntentService:
             return
         loop.create_task(self._set_dispatch_degraded_flag(event_id))
 
-    async def pending_dispatch_stats(self) -> dict[str, int | float | None]:
-        """Return pending/retry backlog count and oldest age for health probes."""
+    async def pending_dispatch_stats(self, *, scope: Scope) -> dict[str, int | float | None]:
+        """同一快照计算授权范围内的待派发量和最老积压时长。"""
         now = datetime.now(UTC)
         pending_statuses = (
             InvestigationIntentStatus.PENDING.value,
             InvestigationIntentStatus.RETRY.value,
         )
+        intent = orm.InvestigationIntent
+        query = (
+            select(func.count(), func.min(intent.created_at))
+            .select_from(intent)
+            .join(orm.SecurityEvent, orm.SecurityEvent.event_id == intent.event_id)
+            .where(intent.status.in_(pending_statuses), event_filter(scope))
+        )
+        if scope is not None:
+            query = query.where(
+                or_(intent.requested_tenant_id.is_(None), intent.requested_tenant_id == scope[0])
+            )
         async with self._session_factory() as session:
-            pending_count = int(
-                await session.scalar(
-                    select(func.count())
-                    .select_from(orm.InvestigationIntent)
-                    .where(orm.InvestigationIntent.status.in_(pending_statuses))
-                )
-                or 0
-            )
-            oldest_created = await session.scalar(
-                select(orm.InvestigationIntent.created_at)
-                .where(orm.InvestigationIntent.status.in_(pending_statuses))
-                .order_by(orm.InvestigationIntent.created_at.asc())
-                .limit(1)
-            )
+            pending_count, oldest_created = (await session.execute(query)).one()
         oldest_pending_age_s: float | None = None
         if oldest_created is not None:
             oldest_pending_age_s = max(0.0, (now - oldest_created).total_seconds())
@@ -1315,14 +1332,14 @@ class InvestigationIntentService:
             "oldest_pending_age_s": oldest_pending_age_s,
         }
 
-    async def dispatch_sync_batch(self, *, limit: int = 10) -> dict[str, int]:
+    async def dispatch_sync_batch(self, *, limit: int = 10, scope: Scope = None) -> dict[str, int]:
         """Synchronously claim and publish pending intents (#612 management API).
 
         Raises ``DependencyUnavailableError`` when broker/metadata is unavailable
         and no investigation task was accepted by the broker in this batch.
         """
         owner = self._claim_owner()
-        claimed = await self._claim_batch(limit=limit, owner=owner)
+        claimed = await self._claim_batch(limit=limit, owner=owner, scope=scope)
         published = 0
         transient_failure = False
         for intent_id in claimed:
@@ -1443,7 +1460,7 @@ class InvestigationIntentService:
                 ) and event.status in _EVENT_INVESTIGATION_RESUMABLE
                 if (
                     row.intent_kind == INTENT_KIND_HTTP_INVESTIGATE
-                    and not self._http_still_eligible(row, event, resume=resume)
+                    and not await self._http_still_eligible(session, row, event, resume=resume)
                 ):
                     await self._set_status_in_session(
                         row,
@@ -1727,7 +1744,9 @@ class InvestigationIntentService:
                 ),
             )
 
-    async def _claim_batch(self, *, limit: int, owner: str | None = None) -> list[str]:
+    async def _claim_batch(
+        self, *, limit: int, owner: str | None = None, scope: Scope = None
+    ) -> list[str]:
         now = datetime.now(UTC)
         lease = timedelta(seconds=int(self._settings.auto_investigate_claim_lease_s))
         claimed: list[str] = []
@@ -1741,6 +1760,13 @@ class InvestigationIntentService:
                             orm.SecurityEvent.event_id == orm.InvestigationIntent.event_id,
                         )
                         .where(
+                            event_filter(scope),
+                            or_(
+                                orm.InvestigationIntent.requested_tenant_id.is_(None),
+                                orm.InvestigationIntent.requested_tenant_id == scope[0],
+                            )
+                            if scope is not None
+                            else true(),
                             or_(
                                 orm.InvestigationIntent.task_mode.is_(None),
                                 orm.InvestigationIntent.task_mode == TaskMode.CELERY.value,
@@ -1863,7 +1889,9 @@ class InvestigationIntentService:
                         return None
                     if (
                         row.intent_kind == INTENT_KIND_HTTP_INVESTIGATE
-                        and not self._http_still_eligible(row, event, resume=resume_from_checkpoint)
+                        and not await self._http_still_eligible(
+                            session, row, event, resume=resume_from_checkpoint
+                        )
                     ):
                         await self._set_status_in_session(
                             row,

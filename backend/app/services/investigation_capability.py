@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+from typing import Literal
 
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.factory import adapter_view
 from app.core.auth import ROLE_ANALYST, Principal
@@ -13,9 +15,10 @@ from app.db.models import SecurityEvent
 from app.models.enums import EventStatus
 from app.services.action_approval_policy import APPROVAL_POLICY_VERSION
 from app.services.analysis_admission import model_issue, pipeline_issue, price_binding
-from app.services.event_evidence import current_reference
+from app.services.business_scope import may_read_event
+from app.services.event_evidence import current_reference, response_source
 from app.services.investigation_guidance import full_loop_available
-from app.services.investigation_progress import TaskResponse, may_read_event
+from app.services.investigation_progress import TaskResponse
 
 
 class InvestigationCapability(BaseModel):
@@ -28,6 +31,10 @@ class InvestigationCapability(BaseModel):
     can_analyze: bool
     can_review_evidence: bool
     can_propose_response: bool
+    evidence_mode: Literal["existing_only", "partial", "active", "simulated"]
+    available_queries: list[str]
+    required_queries: list[str]
+    missing_queries: list[str]
     analysis_mode: str
     model_state: str
     task_mode: TaskMode
@@ -40,14 +47,33 @@ class InvestigationCapability(BaseModel):
     active_task: TaskResponse | None = None
 
 
-def capability(
-    event: SecurityEvent, actor: Principal, settings: Settings
+async def published_capability(
+    session: AsyncSession,
+    event: SecurityEvent,
+    actor: Principal,
+    settings: Settings,
+    *,
+    lock: bool = False,
 ) -> InvestigationCapability:
+    """预览、受理与接单复核同一份发布。写路径已持事件锁，再锁来源及其关联。"""
+    confirmed = may_read_event(actor, settings, event) and (
+        await response_source(session, event, lock=lock) is not None
+    )
+    return capability(event, actor, settings, source_confirmed=confirmed)
+
+
+def capability(
+    event: SecurityEvent,
+    actor: Principal,
+    settings: Settings,
+    *,
+    source_confirmed: bool | None = None,
+) -> InvestigationCapability:
+    """事件快照的静态投影。请求与执行入口通过 published_capability 核验数据库。"""
     current = current_reference(event)
     ref = current or event.creation_source_ref or {}
     mode = settings.orchestration_mode.strip().lower()
-    tenant = ref.get("source_tenant_id")
-    in_scope = may_read_event(actor, settings, tenant)
+    in_scope = may_read_event(actor, settings, event)
     issue = model_issue(settings)
     runtime = pipeline_issue(settings)
     analyst = actor.has_any_role([ROLE_ANALYST]) and in_scope
@@ -60,15 +86,31 @@ def capability(
     )
     view = adapter_view(settings, ref)
     simulated = view.simulated
-    operations = (
-        view.operations()
-        if in_scope
+    published = (
+        in_scope
         and current is not None
         and not event.closed_at
+        and bool(event.evidence_digest)
+        and event.published_source_version is not None
+        and source_confirmed is not False
+        and (not simulated or source_confirmed is True)
+    )
+    operations = (
+        view.operations()
+        if published
         and actor.has_any_role(["analyst", "approver", "disposition_operator", "admin"])
         else []
     )
-    available = full_loop_available(mode) and bool(operations)
+    from app.agents.evidence_tools import EVIDENCE_QUERY_ORDER
+    from app.services.evidence_query_plan_service import order_tools, published_baseline
+    from app.tools.fixed_evidence import live_tools, use_demo_grants
+
+    required = published_baseline(event) if in_scope else frozenset()
+    demo = published and simulated and use_demo_grants(settings)
+    query_ref = current if published else None
+    queries = EVIDENCE_QUERY_ORDER if demo else live_tools(settings, query_ref)
+    missing = order_tools(required.difference(queries))
+    available = full_loop_available(mode) and bool(operations) and bool(queries) and not missing
     reasons = []
     if not analyst:
         reasons.append("无调查权限")
@@ -84,11 +126,17 @@ def capability(
         reasons.append("事件已进入调查或终态")
     if event.primary_conflict:
         reasons.append("主来源存在冲突，需人工核对")
+    elif in_scope and not event.closed_at and not published:
+        reasons.append("主来源与当前发布证据不一致，需重新核对")
     if not full_loop_available(mode):
         reasons.append("部署仅允许分析")
     elif not operations:
         reasons.append("此来源没有已验证的处置能力")
-    # 策略和证据分开校验。无关的运行状态变化不改变预览依据。
+    if in_scope and not queries:
+        reasons.append("仅使用已有证据，当前来源未提供可用的主动补证")
+    elif missing:
+        reasons.append("必查证据域不完整，仅允许分析")
+    # 证据版本由数据库时钟维护。源端单独撤回时，即使事件尚未重投影也须失效。
     policy = [
         APPROVAL_POLICY_VERSION,
         mode,
@@ -113,6 +161,8 @@ def capability(
         runtime,
         simulated,
         view.binding(settings, ref),
+        queries,
+        sorted(required),
         view.manifest.model_dump(mode="json"),
         analyst,
         actor.subject,
@@ -121,6 +171,8 @@ def capability(
         ref.get("source_product"),
         ref.get("connector_id"),
     ]
+    if not published:
+        policy.append("publication_unavailable")
     return InvestigationCapability(
         event_id=event.event_id,
         connector_id=ref.get("connector_id") if in_scope else None,
@@ -131,6 +183,16 @@ def capability(
         can_analyze=analyze,
         can_review_evidence=actor.has_read_access() and in_scope,
         can_propose_response=analyze and available,
+        evidence_mode="simulated"
+        if demo
+        else "existing_only"
+        if not queries
+        else "partial"
+        if missing
+        else "active",
+        available_queries=list(queries),
+        required_queries=order_tools(required),
+        missing_queries=missing,
         analysis_mode="full_loop" if available and analyst else "analysis_only",
         model_state=issue
         or ("simulated" if settings.llm_mode.strip().lower() == "mock" else "configured"),

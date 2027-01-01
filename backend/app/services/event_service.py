@@ -59,6 +59,7 @@ from app.models.source import SourceReference
 from app.models.tool_meta import TERMINAL_DISPOSITION_TOOL
 from app.models.workflow import TransitionContext, validate_verdict_status
 from app.services import parameter_view
+from app.services.business_scope import Scope, event_filter
 from app.services.classification import (
     CLASSIFICATION_OVERRIDE_KEY,
     TRIAGE_RESULT_KEY,
@@ -955,12 +956,24 @@ class EventService:
 
     async def get_evidence_query_scope(self, event_id: str) -> EvidenceQueryScope:
         """Derive the only permitted evidence tenant/connectors from trusted event state."""
-        event = await self.get_event(event_id)
-        if event is None:
-            raise EventNotFoundError(
-                f"security_event not found: {event_id}",
-                details={"event_id": event_id},
+        from app.services.event_evidence import response_source
+        from app.services.evidence_query_plan_service import published_baseline
+
+        # 从同一主来源解析产品、对象和连接。旧投影仍可查看，不能成为实时查询授权。
+        async with self._session_factory() as session:
+            row = await session.get(orm.SecurityEvent, event_id)
+            if row is None:
+                raise EventNotFoundError(
+                    f"security_event not found: {event_id}", details={"event_id": event_id}
+                )
+            event = _security_event_from_row(row)
+            source = await response_source(session, row)
+            publication = (
+                f"{row.current_primary_source_record_id}:{row.published_source_version}:{row.evidence_digest}"
+                if source is not None
+                else None
             )
+            required = tuple(sorted(published_baseline(row)))
         tenant_id = event.creation_source_ref.source_tenant_id
         references = [event.creation_source_ref, *event.source_reference_snapshots]
         products_by_connector: dict[str, str] = {}
@@ -1018,14 +1031,17 @@ class EventService:
                         "existing_source_tenant_id": metadata_tenant,
                     },
                 )
+        primary_ref = source or event.disposition_source_ref or event.creation_source_ref
         return EvidenceQueryScope(
             source_tenant_id=tenant_id,
             connector_ids=connector_ids,
-            source_object_id=(
-                event.disposition_source_ref or event.creation_source_ref
-            ).source_object_id.strip()
-            or None,
-            source_product=event.creation_source_ref.source_product,
+            source_object_id=primary_ref.source_object_id.strip() or None,
+            source_product=primary_ref.source_product,
+            source_connector_id=primary_ref.connector_id,
+            source_kind=primary_ref.source_kind,
+            event_id=event_id,
+            publication=publication,
+            required_queries=required,
         )
 
     # Whitelist of columns allowed for sort_by in list_events.
@@ -1053,17 +1069,13 @@ class EventService:
         page_size: int = 20,
         sort_by: str | None = None,
         sort_order: str | None = None,
-        source_scope: tuple[str, frozenset[str]] | None = None,
+        source_scope: Scope = None,
     ) -> EventListResult:
         page = max(1, page)
         page_size = min(max(1, page_size), 200)
         filters: list[Any] = []
         if source_scope is not None:
-            tenant, connectors = source_scope
-            ref = orm.SecurityEvent.creation_source_ref
-            filters.append(ref["source_tenant_id"].astext == tenant)
-            if connectors:
-                filters.append(ref["connector_id"].astext.in_(connectors))
+            filters.append(event_filter(source_scope))
         if status is not None:
             filters.append(
                 orm.SecurityEvent.status

@@ -12,10 +12,12 @@ from sqlalchemy import ColumnElement, Select, and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
+from app.api.v1.dashboard_scope import mark_scope
 from app.api.v1.deps import _get_session_factory
 from app.core.auth import ROLE_ANALYST, ROLE_APPROVER, Principal, require_roles
+from app.core.config import Settings, get_settings
 from app.db import models as orm
-from app.services import cross_context, cross_domain_case, investigation_queue
+from app.services import business_scope, cross_context, cross_domain_case, investigation_queue
 from app.services import incident_work as work
 from app.services.incident_publication import current_evidence
 
@@ -111,12 +113,38 @@ def _cross_risk_fields(row: orm.CrossDomainIncident) -> dict[str, Any]:
 
 
 def _scope(principal: Principal) -> tuple[str, frozenset[str]] | None:
-    _ = principal
+    scope = business_scope.scope_for(principal)
+    if scope and scope[1] is not None:
+        return scope[0], scope[1]
     return None
 
 
 def _check_scope(principal: Principal, expected: tuple[str, frozenset[str]] | None) -> None:
-    _ = principal, expected
+    if _scope(principal) != expected:
+        raise HTTPException(403, "设备授权已变更")
+
+
+def _device_grants(
+    principal: Principal, device: str | None, settings: Settings | None = None
+) -> frozenset[str] | None:
+    scope = business_scope.scope_for(principal, settings)
+    devices = scope[1] if scope else None
+    if devices is not None and device is not None and device not in devices:
+        raise HTTPException(404, "设备不可用")
+    return devices
+
+
+def _retired_permission(scope: tuple[str, frozenset[str]]) -> ColumnElement[bool]:
+    record = orm.IncidentRevision
+    tenant, devices = scope
+    return or_(
+        and_(record.family == "probe", record.scope_key.in_(devices)),
+        and_(
+            record.family == "cross",
+            cross_context.identity_readable(record.snapshot["identity_scope"], devices),
+            cross_context.readable(record.snapshot["observation_ids"], tenant, devices),
+        ),
+    )
 
 
 def _linked_events(tenant: str | None, devices: frozenset[str] | None) -> Select[tuple[str, str]]:
@@ -138,8 +166,8 @@ def _linked_events(tenant: str | None, devices: frozenset[str] | None) -> Select
         )
         .where(obs.source_tenant_id == tenant)
     )
-    if devices is not None:
-        query = query.where(obs.connector_id.in_(devices))
+    if tenant is not None:
+        query = query.where(business_scope.event_filter((tenant, devices)))
     return query
 
 
@@ -345,6 +373,7 @@ async def _detail(
     db: AsyncSession, table: type[orm.CrossDomainIncident], query: Select[Any], principal: Principal
 ) -> tuple[orm.CrossDomainIncident, dict[str, Any]] | None:
     investigate = work.grants(principal) if principal.has_any_role([ROLE_ANALYST]) else frozenset()
+    query = query.where(work.permission(table, principal.tenant_id, work.grants(principal)))
     query, *_ = work.projection(table, query, principal.tenant_id, investigate)
     result = (await db.execute(query)).first()
     if not result:
@@ -368,6 +397,8 @@ async def update_work(
 
 @router.get("/incidents/behavior-coverage")
 async def get_behavior_coverage(
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
     device: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
@@ -375,24 +406,39 @@ async def get_behavior_coverage(
     """按当前组织汇总账号、业务、上传、模型和影子规则状态。"""
     from app.services.behavior_coverage import snapshot
 
+    devices = _device_grants(principal, device, settings)
+    scope = (principal.tenant_id, devices) if principal.tenant_id else None
+    mark_scope(response, principal, scope)
     async with session_factory() as session:
         return await snapshot(
             session,
             tenant_id=principal.tenant_id,
+            devices=devices,
             device_id=device,
         )
 
 
 @router.get("/incidents/audit-health")
 async def get_audit_health(
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[Principal, require_roles(ROLE_ANALYST, ROLE_APPROVER)],
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(_get_session_factory)],
     device: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
 ) -> dict[str, Any]:
     from app.ingestion.trusted_audit import source_health
 
+    devices = _device_grants(principal, device, settings)
+    scope = (principal.tenant_id, devices) if principal.tenant_id else None
+    mark_scope(response, principal, scope)
     async with session_factory() as session:
-        return await source_health(session, None, device_id=device, tenant_id=principal.tenant_id)
+        return await source_health(
+            session,
+            None,
+            device_id=device,
+            tenant_id=principal.tenant_id,
+            devices=devices,
+        )
 
 
 @router.get("/cross-domain-incidents/{incident_id}/coverage")
@@ -407,6 +453,7 @@ async def get_case_coverage(
     from app.ingestion.trusted_audit import source_health
 
     tenant = principal.tenant_id
+    devices = _device_grants(principal, device)
     table = orm.CrossDomainIncident
     async with session_factory() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -415,6 +462,7 @@ async def get_case_coverage(
                 table.incident_id == incident_id,
                 table.source_tenant_id == tenant,
                 current_evidence(table.observation_ids),
+                work.permission(table, tenant, devices),
                 table.identity_scope["device_fingerprints"].contains(
                     [cross_context.fingerprint(device)]
                 ),
@@ -424,7 +472,9 @@ async def get_case_coverage(
             raise HTTPException(404, "案件或设备不可用")
         if version != publication_version:
             raise HTTPException(409, "案件版本已变更")
-        result = await source_health(session, None, device_id=device, tenant_id=tenant)
+        result = await source_health(
+            session, None, device_id=device, tenant_id=tenant, devices=devices
+        )
     return result
 
 
@@ -454,8 +504,6 @@ async def get_cross_domain_incident(
                 current_evidence(case.observation_ids),
             )
         )
-        if devices is not None:
-            query = query.where(work.permission(case, tenant, devices))
         result = await _detail(session, case, query, principal)
         if result is None:
             raise HTTPException(404, "案件不存在")
@@ -599,7 +647,12 @@ async def get_work_history(
         orm.IncidentRevision.incident_id == incident_id,
         orm.IncidentRevision.revision == version,
     )
+    scope = _scope(principal)
+    if scope is not None:
+        current = current.where(work.permission(table, tenant, scope[1]))
+        retired = retired.where(_retired_permission(scope))
     async with session_factory() as db:
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         if not await db.scalar(current) and not await db.scalar(retired):
             raise HTTPException(404, "案件版本不可访问")
         from types import SimpleNamespace
@@ -608,6 +661,7 @@ async def get_work_history(
             incident_id=incident_id, publication_version=version, source_tenant_id=tenant
         )
         rows = await work.history(db, row, before, limit + 1)
+    _check_scope(principal, scope)
     return {
         "history": rows[:limit],
         "before": rows[limit - 1]["revision"] if len(rows) > limit else None,
@@ -678,19 +732,7 @@ async def get_incident_revisions(
         .limit(limit + 1)
     )
     if scope:
-        stmt = stmt.where(
-            or_(
-                and_(record.family == "probe", record.scope_key.in_(scope[1])),
-                and_(
-                    record.family == "cross",
-                    cross_context.readable(
-                        record.snapshot["observation_ids"],
-                        scope[0],
-                        scope[1],
-                    ),
-                ),
-            )
-        )
+        stmt = stmt.where(_retired_permission(scope))
     if before is not None:
         stmt = stmt.where(record.revision < before)
     async with session_factory() as db:

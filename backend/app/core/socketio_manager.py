@@ -35,6 +35,7 @@ from app.core.socketio_events import (
     SOCKETIO_NAMESPACE,
     SocketIOSessionRegistry,
     _event_room,
+    authorized_sessions,
     disconnect_invalid_sessions,
     register_handlers,
 )
@@ -442,6 +443,8 @@ class SocketIOManager:
         safe_payload = sanitize_payload(raw_payload if isinstance(raw_payload, dict) else {})
         if not isinstance(safe_payload, dict):
             safe_payload = {}
+        if any(item.get("event_id", event_id) != event_id for item in (envelope, safe_payload)):
+            return
 
         bus_timestamp = envelope.get("timestamp")
         if isinstance(bus_timestamp, str):
@@ -494,10 +497,12 @@ class SocketIOManager:
             )
             return
 
+        allowed = await authorized_sessions(event_id, targets)
         recipients = [
             sid
             for sid, session in targets
-            if self._sessions.get(sid) is session
+            if sid in allowed
+            and self._sessions.get(sid) is session
             and (event_room in session.rooms or GLOBAL_ROOM in session.rooms)
         ]
         if not recipients:

@@ -11,6 +11,8 @@ import asyncio
 import logging
 import os
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 
@@ -157,6 +159,25 @@ def _has_source_enriched_entities(triage: TriageResult) -> bool:
             if entity.source_refs:
                 return True
     return False
+
+
+def _uncovered_entities(triage: TriageResult, tools: list[str]) -> list[str]:
+    """固定计划每域只发一次有预算的读取。首个实体的结果不能替其他目标背书。"""
+    entities = triage.entities
+    counts = {
+        "query_account_login": len({e.username for e in entities.accounts if e.username}),
+        "query_edr_process": len(
+            {(h.hostname, h.ip) for h in entities.hosts if h.hostname or h.ip}
+        ),
+        "query_network_flow": len({i.address for i in entities.ips if i.address}),
+        "query_dns": len({d.fqdn for d in entities.domains if d.fqdn}),
+        "query_threat_intel": len(
+            {s for s in triage.ioc_list if s} | {d.fqdn for d in entities.domains if d.fqdn}
+        ),
+    }
+    counts["query_asset_info"] = counts["query_edr_process"]
+    counts["query_file_access"] = counts["query_account_login"]
+    return [tool for tool in tools if counts[tool] > 1]
 
 
 def _should_skip_all_queries(triage: TriageResult) -> bool:
@@ -554,6 +575,15 @@ class SqlAlchemyEvidenceRepository:
             return result
 
 
+@dataclass(slots=True)
+class _CollectionRun:
+    timings: list[dict[str, Any]] = field(default_factory=list)
+    plan: EvidenceQueryPlan | None = None
+    persist_error: str | None = None
+    elapsed: float | None = None
+    cutoff: str = ""
+
+
 class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
     """EvidenceAgent with sequential/concurrent modes and conflict detection."""
 
@@ -612,22 +642,44 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         self.query_timeout_s = (
             SINGLE_SOURCE_TIMEOUT_S if query_timeout_s is None else query_timeout_s
         )
-        # Populated each run for agent_trace / acceptance checks.
-        self.last_query_timings: list[dict[str, Any]] = []
-        self.last_query_plan: EvidenceQueryPlan | None = None
-        self.last_persist_error: str | None = None
-        self.last_collection_elapsed_s: float | None = None
-        self.last_snapshot_cutoff: str = ""
+        # 同一实例服务多个并发事件，计划、缺口和归档状态只在本次调用内共享。
+        self._runs: ContextVar[_CollectionRun] = ContextVar("evidence_collection_run")
+
+    @property
+    def _collection(self) -> _CollectionRun:
+        try:
+            return self._runs.get()
+        except LookupError:
+            current = _CollectionRun()
+            self._runs.set(current)
+            return current
+
+    @property
+    def last_query_timings(self) -> list[dict[str, Any]]:
+        return self._collection.timings
+
+    @property
+    def last_query_plan(self) -> EvidenceQueryPlan | None:
+        return self._collection.plan
+
+    @property
+    def last_persist_error(self) -> str | None:
+        return self._collection.persist_error
+
+    @property
+    def last_snapshot_cutoff(self) -> str:
+        return self._collection.cutoff
+
+    @property
+    def last_collection_elapsed_s(self) -> float | None:
+        return self._collection.elapsed
 
     async def _run(self, input: EvidenceAgentInput) -> EvidenceOutput:
+        run = _CollectionRun()
+        self._runs.set(run)
         if self.tool_executor is None:
             raise RuntimeError("EvidenceAgent requires tool_executor")
 
-        self.last_query_timings = []
-        self.last_query_plan = None
-        self.last_persist_error = None
-        self.last_collection_elapsed_s = None
-        self.last_snapshot_cutoff = ""
         time_range = await self._resolve_time_range(input)
 
         scope = await self._resolve_scope(input.event_id)
@@ -641,15 +693,21 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         if execution_plan is None:
             execution_plan = await self._read_execution_plan(input.event_id)
         snapshot_cutoff = await self._resolve_snapshot_cutoff(input.event_id)
-        self.last_snapshot_cutoff = snapshot_cutoff
-        allowlisted = self._available_query_tools()
+        run.cutoff = snapshot_cutoff
+        from app.tools.fixed_evidence import LiveEvidenceQueries
+
+        live = isinstance(self.tool_executor, LiveEvidenceQueries)
+        allowlisted = (
+            self.tool_executor.available_for(scope) if live else self._available_query_tools()
+        )
         query_plan = resolve_evidence_query_plan(
             input.triage_result,
             planned_tools=list(input.required_tools),
             execution_plan=execution_plan,
             allowlisted=allowlisted,
+            published_required=frozenset(scope.required_queries) if live and scope else frozenset(),
         )
-        self.last_query_plan = query_plan
+        run.plan = query_plan
         query_tools = tuple(query_plan.tools)
 
         mode = self.evidence_mode
@@ -680,8 +738,44 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 query_tools=query_tools,
             )
 
-        evidence_list = self._dedup_and_sort(collected)
+        for tool in query_plan.unavailable_tools:
+            source = TOOL_SOURCE_MAP[tool]
+            mandatory = tool in query_plan.mandatory_tools
+            if mandatory and source.value not in failed_sources:
+                failed_sources.append(source.value)
+            gaps.append(
+                self._gap(
+                    event_id=input.event_id,
+                    source=source,
+                    reason="query_unavailable" if scope else "missing_scope",
+                    impact="source_unavailable",
+                    tool_name=tool,
+                    mandatory=mandatory,
+                    attempted=False,
+                    description=f"{tool} 未提供或当前不可用，未发起查询",
+                )
+            )
+        evidence_list = self._dedup_and_sort(collected, keep_records=live)
+        if live and evidence_list and scope != await self._resolve_scope(input.event_id):
+            for domain in sorted({e.source for e in evidence_list}):
+                gaps.append(
+                    self._gap(event_id=input.event_id, source=domain, reason="publication_changed")
+                )
+                if domain.value not in failed_sources:
+                    failed_sources.append(domain.value)
+            success_sources.clear()
+            evidence_list = []
         await self._persist_evidence(evidence_list)
+        if live and run.persist_error is not None:
+            # 整批事务已回滚，不让报告引用未入库的证据编号。
+            for domain in sorted({e.source for e in evidence_list}):
+                gaps.append(
+                    self._gap(event_id=input.event_id, source=domain, reason="archive_failed")
+                )
+                if domain.value not in failed_sources:
+                    failed_sources.append(domain.value)
+            success_sources.clear()
+            evidence_list = []
 
         conflicts: list[EvidenceConflict] = []
         try:
@@ -694,7 +788,31 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
             )
         await self._sync_conflict_updates(evidence_list, conflicts)
 
+        if live:
+            for tool in _uncovered_entities(input.triage_result, query_plan.tools):
+                source = TOOL_SOURCE_MAP[tool]
+                gaps.append(
+                    self._gap(
+                        event_id=input.event_id,
+                        source=source,
+                        reason="entity_coverage_incomplete",
+                        tool_name=tool,
+                    )
+                )
+                if tool in query_plan.mandatory_tools and source.value not in failed_sources:
+                    failed_sources.append(source.value)
         collection_status = self._collection_status(len(success_sources))
+        # 活跃查询仅在所有必查域取得可用记录且归档成功后才允许建议处置。
+        # 部分证据仍保留在只读报告，不能以其他域的成功数抵消缺口。
+        if live and (
+            run.persist_error is not None
+            or any(
+                TOOL_SOURCE_MAP[tool].value not in success_sources
+                or TOOL_SOURCE_MAP[tool].value in failed_sources
+                for tool in query_plan.mandatory_tools
+            )
+        ):
+            collection_status = CollectionStatus.FAILED
         overall_confidence = self._overall_confidence(evidence_list, collection_status)
 
         output = EvidenceOutput(
@@ -772,7 +890,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 gaps=gaps,
             )
 
-        self.last_collection_elapsed_s = time.perf_counter() - started
+        self._collection.elapsed = time.perf_counter() - started
         return collected, success_sources, failed_sources, gaps
 
     async def _collect_all_triage_degraded(
@@ -807,7 +925,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 gaps=gaps,
             )
 
-        self.last_collection_elapsed_s = time.perf_counter() - started
+        self._collection.elapsed = time.perf_counter() - started
         return collected, success_sources, failed_sources, gaps
 
     async def _collect_concurrent(
@@ -990,7 +1108,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                     gaps=gaps,
                 )
 
-        self.last_collection_elapsed_s = time.perf_counter() - started
+        self._collection.elapsed = time.perf_counter() - started
         return collected, success_sources, failed_sources, gaps
 
     def _skipped_entity_outcome(
@@ -1077,6 +1195,10 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
 
         if tool_result is None or tool_result.status not in _SUCCESS_STATUSES:
             gap_reason = "missing_scope" if call_error == _MISSING_SCOPE_ERROR else "tool_failed"
+            if call_error == "adapter_query_timeout" or (
+                tool_result is not None and tool_result.status is ToolResultStatus.TIMEOUT
+            ):
+                gap_reason = "query_timeout"
             return {
                 "tool_name": tool_name,
                 "source": source,
@@ -1154,13 +1276,28 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 "dedupe_key": dedupe_key,
             }
 
+        from app.tools.fixed_evidence import LiveEvidenceQueries
+
+        partial = isinstance(self.tool_executor, LiveEvidenceQueries) and (
+            tool_result.status is not ToolResultStatus.SUCCESS
+            or tool_result.data.get("degraded") is not False
+        )
         return {
             "tool_name": tool_name,
             "source": source,
             "parsed": parsed,
-            "gap": None,
-            "failed": False,
-            "success": True,
+            "gap": self._gap(
+                event_id=event_id,
+                source=source,
+                reason="query_incomplete",
+                impact="partial_evidence",
+                tool_name=tool_name,
+                reasons=tool_result.data.get("coverage", {}).get("reasons", []),
+            )
+            if partial
+            else None,
+            "failed": partial,
+            "success": not partial,
             "timing_ms": timing_ms,
             "status_text": status_text,
             "dedupe_key": dedupe_key,
@@ -1277,7 +1414,7 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
                 exc,
                 exc_info=True,
             )
-            self.last_persist_error = (
+            self._collection.persist_error = (
                 f"{self.last_persist_error}; conflict_sync:{exc}"
                 if self.last_persist_error
                 else f"conflict_sync:{exc}"
@@ -1363,9 +1500,9 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
             return
         try:
             await self.evidence_repository.upsert_batch(evidence_list)
-            self.last_persist_error = None
+            self._collection.persist_error = None
         except Exception as exc:
-            self.last_persist_error = str(exc)
+            self._collection.persist_error = str(exc)
             logger.error(
                 "evidence upsert failed; EventContext kept but evidence table may be incomplete",
                 exc_info=True,
@@ -1632,11 +1769,15 @@ class EvidenceAgent(BaseAgent[EvidenceAgentInput, EvidenceOutput]):
         return None
 
     @staticmethod
-    def _dedup_and_sort(items: list[Evidence]) -> list[Evidence]:
+    def _dedup_and_sort(items: list[Evidence], *, keep_records: bool = False) -> list[Evidence]:
         best: dict[tuple[Any, ...], Evidence] = {}
         for item in items:
             ts = truncate_timestamp_to_second(item.timestamp)
-            key = (item.source.value, item.evidence_type, ts)
+            # 不同来源记录可在同秒出现，按外部记录 ID 保留可供报告引用的事实。
+            identity = (
+                item.source_ref.source_object_id if keep_records and item.source_ref else None
+            )
+            key = (item.source.value, item.evidence_type, ts, identity)
             existing = best.get(key)
             if existing is None or item.confidence > existing.confidence:
                 if ts != item.timestamp:

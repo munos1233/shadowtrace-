@@ -150,7 +150,10 @@ async def _snapshot(
         or not principal.has_any_role([ROLE_ANALYST, ROLE_APPROVER])
     ):
         raise IncidentReviewConflict("not_found")
-    grant = work.grants(principal)
+    from app.services.business_scope import scope_for
+
+    scope = scope_for(principal, settings)
+    grant = scope[1] if scope else None
     query = (
         select(Case)
         .options(defer(Case.weak_context))
