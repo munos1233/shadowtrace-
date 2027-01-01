@@ -135,6 +135,8 @@ REQUIRED = {
     "backend/app/db/backfill_action_effects.py",
     "backend/app/db/backfill_correlation.py",
     "backend/tests/unit/test_correlation_release_b3.py",
+    "backend/app/tools/demo_evidence.py",
+    "backend/tests/test_tools/test_demo_evidence.py",
     "backend/tests/unit/test_correlation_history.py",
     "frontend/src/pages/IncidentHistory.test.tsx",
     "backend/tests/unit/test_sequence_metering.py",

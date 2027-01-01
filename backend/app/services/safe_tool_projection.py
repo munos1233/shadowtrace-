@@ -62,7 +62,18 @@ class SafeToolProjectionService:
         raw_data = dict(result.data or {})
         sanitized = sanitize_data(raw_data)
         bounded = self._bound_payload(sanitized)
-        schema_errors = self._schema_errors(meta, bounded)
+        # 取证工具声明的是完整 ToolResult，先替换为安全数据，再校验完整外层与内部字段。
+        schema = meta.output_schema
+        candidate = bounded
+        if (
+            schema
+            and schema.get("title") == "ToolResult"
+            and {"call_id", "tool_name", "status", "data", "confidence"}.issubset(
+                schema.get("required", [])
+            )
+        ):
+            candidate = {**result.model_dump(mode="json"), "data": bounded}
+        schema_errors = self._schema_errors(meta, candidate)
         taint_flags: list[str] = []
         trust_level = "verified"
         if schema_errors:

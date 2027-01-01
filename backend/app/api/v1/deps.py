@@ -985,14 +985,16 @@ async def _build_investigation_agents() -> dict[str, Any]:
         tool_executor.audit_service = _get_tool_call_log_service()
 
     from app.services.safe_tool_projection import SafeToolProjectionService
+    from app.tools.demo_evidence import DemoEvidenceQueries, use_demo_grants
     from app.tools.tool_call_runtime import (
         ReactToolExecutorFactory,
         build_evidence_query_executor,
     )
 
-    evidence_tool_executor = build_evidence_query_executor(
-        tool_executor,
-        settings=settings,
+    evidence_tool_executor = (
+        DemoEvidenceQueries(tool_executor, event_service, _get_tool_call_grant_service(), settings)
+        if use_demo_grants(settings)
+        else build_evidence_query_executor(tool_executor, settings=settings)
     )
     react_executor_factory = ReactToolExecutorFactory(
         inner_executor=tool_executor,
