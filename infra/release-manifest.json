@@ -1441,7 +1441,7 @@
   {"path":"infra/docker-compose.celery-sigkill.yml","sha256":"5d74e1356555920db3e298172b4c2653df77a60eb84f19ab80beaefbd1c02cce","mode":"0o644","group":"deployment"},
   {"path":"infra/docker-compose.production.yml","sha256":"07f3cfc8931b9a1732a3ade9b76a45d90a0c7bc8dc7e8d11542706f66b2a7a8c","mode":"0o644","group":"deployment"},
   {"path":"infra/docker-compose.worker.yml","sha256":"1c36abf26fa4fe54cf8fb38bb62c79b137f85df595441219f6783827aa1a1946","mode":"0o644","group":"deployment"},
-  {"path":"infra/docker-compose.yml","sha256":"c9e065efb4647ff17afd794d7442fbab0dec4f08905e26b812646a739a36e944","mode":"0o644","group":"deployment"},
+  {"path":"infra/docker-compose.yml","sha256":"0e6c3513dd797d355583ab3bd57553ff722c1b53e991502eef8cdfcfbd7e72da","mode":"0o644","group":"deployment"},
   {"path":"infra/nginx.core.production.conf.template","sha256":"4ce2b272ec786aa4f9337b0e178e44842b3ead3aebe970a63318d46c6440f8c4","mode":"0o644","group":"deployment"},
   {"path":"infra/postgres/init-vector.sql","sha256":"6560340ecc1b1cfbe9f900936ffc8cfb5f7bf0932a0200dedf7b57849d8ce539","mode":"0o644","group":"deployment"},
   {"path":"infra/production.md","sha256":"e173cff3ea1b8cdf34af07c5a5318b97c96c07688ed214078be39b6ec35f0835","mode":"0o644","group":"deployment"},
