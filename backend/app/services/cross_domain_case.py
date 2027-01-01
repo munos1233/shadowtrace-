@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from typing import Any
 
 from sqlalchemy import delete, func, literal, select, tuple_
@@ -53,6 +54,7 @@ from app.services.detection_rule_resolver import build_candidate_detection, comp
 
 _RELEASES = tuple(SEQUENCES.values())
 _BASELINE_LIMIT = 32
+_CANDIDATE_PAGE = 256
 _STATEMENTS = {
     "login": "登录",
     "anomalous_login": "异常登录",
@@ -1162,17 +1164,18 @@ async def _cases(
     if plan:
         candidate = orm.CandidateDetection
         stmt = insert(candidate)
-        await session.execute(
-            stmt.on_conflict_do_update(
-                index_elements=["idempotency_key"],
-                set_={
-                    "provenance": stmt.excluded.provenance,
-                    "content_hash": stmt.excluded.content_hash,
-                },
-                where=candidate.content_hash != stmt.excluded.content_hash,
-            ),
-            list(plan.values()),
+        upsert = stmt.on_conflict_do_update(
+            index_elements=["idempotency_key"],
+            set_={
+                "provenance": stmt.excluded.provenance,
+                "content_hash": stmt.excluded.content_hash,
+            },
+            where=candidate.content_hash != stmt.excluded.content_hash,
         )
+        # 在同一事务内分段编码证据。任何一页失败都撤回整案，不发布部分候选。
+        pending = iter(plan.values())
+        while page := list(islice(pending, _CANDIDATE_PAGE)):
+            await session.execute(upsert, page)
     await _retire_stale_cases(session, live, versions, session_keys)
     return created, updated
 
@@ -1207,18 +1210,26 @@ async def _retire_stale_cases(
             revision = row.publication_version + 1
             await publication.archive_cross(session, row, revision, "withdrawn")
             await session.delete(row)
-        candidates = await session.scalars(
-            select(candidate)
+        # 旧证据已冻结，回收仅需锁住本次范围内的主键，避免重新加载整案证据正文。
+        candidates = await session.stream_scalars(
+            select(candidate.candidate_detection_id)
             .where(
                 candidate.package_id == "cross-domain-shadow",
                 candidate.rule_id.in_([release.sequence_id for release in _RELEASES]),
                 tuple_(*candidate_scope).in_(scope),
             )
             .with_for_update()
+            .execution_options(yield_per=_CANDIDATE_PAGE)
         )
-        for item in candidates:
-            if item.candidate_detection_id not in referenced:
-                await session.delete(item)
+        try:
+            async for page in candidates.partitions(_CANDIDATE_PAGE):
+                stale = [key for key in page if key not in referenced]
+                if stale:
+                    await session.execute(
+                        delete(candidate).where(candidate.candidate_detection_id.in_(stale))
+                    )
+        finally:
+            await candidates.close()
     await session.flush()
 
 

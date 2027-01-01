@@ -290,6 +290,7 @@ url=$uri/release_test
 "${run[@]}" -e DATABASE_URL="$url" -e EDR_PROBE_TIMELINE_PG_URL="$url" \
   -e REDIS_URL=redis://127.0.0.1:6379/0 -e EDR_OBSERVATION_PG_URL="$url" \
   -e PYTHONPATH=/app/backend:/app:/qa/backend:/qa/backend/tests/unit:/devtools \
+  -v "$work/src/examples/sqlite_audit:/qa/examples/sqlite_audit:ro" \
   -v "$work/src/backend/pyproject.toml:/qa/backend/pyproject.toml:ro" \
   -v "$work/dev:/devtools:ro" -v "$work/src/backend/tests:/qa/backend/tests:ro" \
   -v "$work/src/.github:/qa/.github:ro" -v "$work/src/Makefile:/qa/Makefile:ro" \

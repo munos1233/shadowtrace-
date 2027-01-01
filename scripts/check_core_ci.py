@@ -90,6 +90,12 @@ def check_workflows(root: Path = ROOT) -> int:
             "test_business_audit_export.py",
             "test_correlation_release_b3.py",
             "test_correlation_history.py",
+            "test_correlation_fairness.py",
+            "test_correlation_disconnect.py",
+            "test_site_model_recovery.py",
+            "test_site_receipt_recovery.py",
+            "test_sqlite_audit_site.py",
+            "test_core_endurance.py",
             "test_sequence_metering.py",
             "test_sequence_selection.py",
         ),
@@ -108,7 +114,12 @@ def check_workflows(root: Path = ROOT) -> int:
             "pnpm build",
             "pnpm run verify:production-build",
         ),
-        "docker-build": ("bash scripts/check_release_image.sh --build", "--seed-dirty"),
+        "docker-build": (
+            "bash scripts/check_release_image.sh --build",
+            "--seed-dirty",
+            "backend/tests/soak/run.py --profile smoke",
+            "grep '^SOC_ENDURANCE_PASS '",
+        ),
         "frontend-e2e": ("playwright install", "pnpm test:e2e"),
     }
     for job_id, required in gates.items():

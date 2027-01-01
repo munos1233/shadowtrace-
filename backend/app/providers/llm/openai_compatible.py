@@ -23,6 +23,20 @@ _REASONING_PART_TYPES = frozenset({"reasoning", "thinking", "reason"})
 _ANSWER_PART_TYPES = frozenset({"text", "output_text", "json", "output_json"})
 
 
+def _check_usage(usage: Any) -> None:
+    # 付费研判只接受可核算的输入、输出。缺总数可相加，缺分项不能按零结算。
+    if isinstance(usage, dict):
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        if type(prompt) is int and type(completion) is int and prompt > 0 and completion >= 0:
+            total = usage.get("total_tokens", prompt + completion)
+            if type(total) is int and total == prompt + completion and total <= 2**31 - 1:
+                return
+    raise LLMProviderError(
+        "LLM usage unconfirmed", error_code="llm_usage_unconfirmed", retryable=False
+    )
+
+
 def _normalize_message_content(content: Any) -> str:
     """Normalize provider content to a string; null/parts become empty or joined text."""
 
@@ -126,6 +140,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         base_url: str,
         api_key: str,
         client: httpx.AsyncClient | None = None,
+        require_usage: bool = False,
         **kwargs: Any,
     ) -> None:
         if not base_url.strip():
@@ -135,6 +150,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         self._api_key = api_key
         self._client = client
         self._owns_client = client is None
+        self._require_usage = require_usage
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -227,6 +243,8 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             if finish_reason is not None and not isinstance(finish_reason, str):
                 finish_reason = str(finish_reason)
             usage = body.get("usage") or {}
+            if self._require_usage:
+                _check_usage(usage)
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
             completion_tokens = int(usage.get("completion_tokens") or 0)
             total_tokens = int(usage.get("total_tokens") or 0)

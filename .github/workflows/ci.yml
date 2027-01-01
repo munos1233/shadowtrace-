@@ -528,6 +528,9 @@ jobs:
             tests/unit/test_core_main_sync.py tests/unit/test_p1_4_case_workbench.py \
             tests/unit/test_cross_session_regression.py tests/unit/test_business_audit_export.py \
             tests/unit/test_correlation_release_b3.py tests/unit/test_correlation_history.py \
+            tests/unit/test_correlation_fairness.py tests/unit/test_correlation_disconnect.py \
+            tests/unit/test_site_model_recovery.py tests/unit/test_site_receipt_recovery.py \
+            tests/unit/test_sqlite_audit_site.py tests/unit/test_core_endurance.py \
             tests/unit/test_sequence_metering.py tests/unit/test_sequence_selection.py
 
   backend-evaluation:
@@ -773,6 +776,12 @@ jobs:
           grep '^SOC_IMAGE_PASS ' "$RUNNER_TEMP/core-release.log"
           grep '^SOC_RELEASE_RECORD ' "$RUNNER_TEMP/core-release.log" | cut -d' ' -f2- > "$RUNNER_TEMP/release-record.json"
 
+      - name: Exercise signed intake and in-flight worker and PostgreSQL recovery
+        run: |
+          set -euo pipefail
+          backend/.venv/bin/python -I -B backend/tests/soak/run.py --profile smoke | tee "$RUNNER_TEMP/endurance.log"
+          grep '^SOC_ENDURANCE_PASS ' "$RUNNER_TEMP/endurance.log" | cut -d' ' -f2- > "$RUNNER_TEMP/endurance.json"
+
       - name: Archive validated release identity
         uses: actions/upload-artifact@v4
         with:
@@ -780,6 +789,7 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ runner.temp }}/release-record.json
+            ${{ runner.temp }}/endurance.json
             infra/release-manifest.json
             infra/release-baseline.sha256
 

@@ -35,6 +35,7 @@ def get_llm_client(
     budget_service: BudgetMeterHook | None = None,
     message_budgeter: MessageBudgeterHook | None = None,
     custom_factory: CustomFactory | None = None,
+    require_usage: bool = False,
 ) -> BaseLLMClient:
     """Build the configured provider without any implicit Mock fallback."""
 
@@ -57,6 +58,7 @@ def get_llm_client(
         return OpenAICompatibleLLMClient(
             base_url=config.llm_api_base_url,
             api_key=config.llm_api_key,
+            require_usage=require_usage,
             primary_model=config.llm_primary_model,
             fallback_models=fallback_models,
             timeout_seconds=config.llm_timeout_seconds,

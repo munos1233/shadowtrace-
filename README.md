@@ -23,6 +23,7 @@ ShadowTrace 是为国产操作系统准备的开源可信 AI 审计系统。它�
 - [研判准入与版本管理](docs/SOC_CORE_CASE_REVIEW_BATCH_TWO.md)说明哪些事件可自动调查、怎样人工复核案件，以及如何配置站点模型价格。
 - [事件调查与关联队列](docs/SOC_CORE_INVESTIGATION_BATCH_THREE.md)说明后台和 Celery 的受理、重试、恢复及长会话压测。
 - [独立适配器和回放验收](docs/SOC_CORE_REPLAY_BATCH_FOUR.md)说明身份反证、审批绑定、重启派送与效果核验。
+- [持续负载与站点故障验收](docs/CORE_ENDURANCE.md)提供独立数据库、混合会话与事务中断回放，另有[只读 SQLite SDK 样例](examples/sqlite_audit/README.md)。
 - [调查交接、工作台与来源断点](docs/SOC_CORE_B7_B8_B9.md)说明值班名册、分页刷新与适配器增量保证。
 - [主动补证与统计授权](docs/SOC_CORE_B4_B5.md)说明可查数据域、证据不足时的行为及设备范围配置。
 - [生产适配与审批验收](docs/SOC_CORE_PRODUCTION_BATCH_FIVE.md)说明如何启用只读自动调查、核对审批轮次，并用隔离环境验证生产配置。

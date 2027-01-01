@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from typing import Any
 
 from sqlalchemy import String, delete, func, literal_column, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnClause
@@ -145,11 +146,86 @@ async def _refresh_previews(
 # 独立会话共用一页。不把同一会话截成两次不完整的发布。
 SESSION_PAGE_ROWS = 256
 LOOKAHEAD = BATCH * 8
+# 标记不确认队列，不触碰影子消费。只对参与当前完整组装的首版，最多记八段。
+COVERAGE_SEGMENTS = 8
 
 
 def _pair(row: Observation) -> tuple[Any, Any]:
     attrs = row.normalized_attributes
     return attrs.get("account_id"), attrs.get("session_id") or ""
+
+
+_Lane = tuple[str | None, str | None]
+
+
+def _fair_ids(ready: dict[str, str], lanes: dict[str, _Lane]) -> list[str]:
+    # 至少半批按最老就绪顺序前进。其余名额先在租户间轮转，再优先该租户
+    # 本批领取最少的会话（计入保底名额）。同一会话内始终先处理更早的记录。
+    selected: list[str] = []
+    waiting: dict[str, dict[_Lane, deque[str]]] = {}
+    served: Counter[tuple[str, _Lane]] = Counter()
+    for oid, tenant in ready.items():
+        lane = lanes.get(oid, (None, None))
+        if len(selected) < max(1, BATCH // 2):
+            selected.append(oid)
+            served[tenant, lane] += 1
+        else:
+            waiting.setdefault(tenant, {}).setdefault(lane, deque()).append(oid)
+    while waiting and len(selected) < BATCH:
+        for tenant in tuple(waiting):
+            streams = waiting[tenant]
+            lane = min(streams, key=lambda key: served[tenant, key])
+            selected.append(streams[lane].popleft())
+            served[tenant, lane] += 1
+            if not streams[lane]:
+                del streams[lane]
+            if not streams:
+                del waiting[tenant]
+            if len(selected) == BATCH:
+                break
+    return selected
+
+
+async def _claim(db: AsyncSession) -> list[Any]:
+    # 利用 ix_correlation_ready 正反向各读一小段，不在整个积压上排序或加锁。
+    # 队尾刚到的冷会话可越过热点积压，队中记录仍由队首保底推进。
+    due = Entry.ready_at <= func.now()
+    order = (Entry.ready_at, Entry.observation_id)
+    window = select(Entry.observation_id, Entry.source_tenant_id).where(due).limit(LOOKAHEAD)
+    head = (await db.execute(window.order_by(*order))).all()
+    if not head:
+        return []
+    locked = (
+        select(Entry.observation_id, Entry.attempts, Entry.source_tenant_id, Entry.queued_at)
+        .where(due)
+        .order_by(*order)
+        .with_for_update(skip_locked=True)
+    )
+    if len(head) <= BATCH:
+        return list(await db.execute(locked.limit(BATCH)))
+    ready = {oid: tenant for oid, tenant in head}
+    if len(head) == LOOKAHEAD:
+        tail = (await db.execute(window.order_by(*(col.desc() for col in order)))).all()
+        ready.update((oid, tenant) for oid, tenant in reversed(tail))
+    # 仅用作调度分组，不存储身份、不作为关联或授权依据。
+    lanes = {
+        oid: (account, sid)
+        for oid, account, sid in await db.execute(
+            select(Observation.observation_id, _ACCOUNT, _SESSION).where(
+                Observation.observation_id.in_(list(ready))
+            )
+        )
+    }
+    ids = _fair_ids(ready, lanes)
+    batch = list(await db.execute(locked.where(Entry.observation_id.in_(ids))))
+    if len(batch) < BATCH:
+        # 候选读取和领取之间可能发生清理或其他行锁。按原顺序跳过锁行补齐。
+        batch.extend(
+            await db.execute(
+                locked.where(Entry.observation_id.not_in(ids)).limit(BATCH - len(batch))
+            )
+        )
+    return batch
 
 
 async def _publish_sessions(
@@ -197,22 +273,9 @@ async def _publish_sessions(
         # 同一事务内下一页可能仍属于该账号。沿用原快照，仅计入自己刚保留的一次发布。
         for scope in current:
             expected[scope] = expected.get(scope, 0) + 1
-        for account, ids in covered.items():
-            await db.execute(
-                update(Entry)
-                .where(
-                    Entry.source_tenant_id == tenant,
-                    Entry.observation_id.in_(ids),
-                    Entry.ready_at <= func.now(),
-                    Entry.attempts == 0,
-                    Entry.rebuild.is_(False),
-                )
-                .values(covered_revision=expected[tenant, account])
-            )
         stats["session_rows"] += len(inputs)
         stats["session_pages"] += 1
         stats["peak_page_rows"] = max(stats["peak_page_rows"], len(inputs))
-        covered.clear()
         inputs.clear()
         keys.clear()
 
@@ -239,6 +302,26 @@ async def _publish_sessions(
     # 撤回最后一条观察后也必须发布空范围，回收旧案和旧候选。
     keys.update((tenant, account, session_id) for account, session_id in missing)
     await flush()
+    # 整个块原子提交。后页的同账号短会话也会推进范围时钟，若逐页写标记，
+    # 首页面刚组装过的长会话在重启后会立刻判为过期。仅标记有界前瞻内的首版。
+    for account, ids in covered.items():
+        for offset in range(0, len(ids), LOOKAHEAD):
+            markable = (
+                select(Entry.observation_id)
+                .where(
+                    Entry.source_tenant_id == tenant,
+                    Entry.observation_id.in_(ids[offset : offset + LOOKAHEAD]),
+                    Entry.ready_at <= func.now(),
+                    Entry.attempts == 0,
+                    Entry.rebuild.is_(False),
+                )
+                .with_for_update(skip_locked=True)
+            )
+            await db.execute(
+                update(Entry)
+                .where(Entry.observation_id.in_(markable))
+                .values(covered_revision=expected[tenant, account])
+            )
 
 
 async def _cross_batch(
@@ -296,7 +379,9 @@ async def _cross_batch(
         if r.source_product == "account_audit"
     }
     owners = await _owners(db, tenant, {x for x in sessions if isinstance(x, str)})
-    # 已覆盖仅针对原会话。共享会话的其他账号、历史读、进程绑定仍按原路径重新求值。
+    # 各账号的覆盖时钟互相独立。错峰组装过的两个账号即使均已覆盖，也可能
+    # 在先前发布后才出现归属冲突，必须重查各自的设备、签发域和会话实例。
+    owner_count = Counter(sid for _, _, sid in owners)
     changed_sessions = {
         _pair(r)[1]
         for r in audit
@@ -305,7 +390,7 @@ async def _cross_batch(
     pairs.update(
         (account, sid)
         for _, account, sid in owners
-        if (account, sid) not in seen_pairs or sid in changed_sessions
+        if owner_count[sid] > 1 or (account, sid) not in seen_pairs or sid in changed_sessions
     )
     devices = {cross._probe_device(r) for r in probes} - {""}
     # 无业务会话字符串的常规探针帧，也可由已签发的进程代次绑定唤醒。
@@ -382,15 +467,18 @@ async def _apply(db: AsyncSession, ids: list[str]) -> dict[str, dict[str, int]]:
     if len(ids) == BATCH and any(
         r.source_product in AUDIT_PRODUCTS and r.observation_id not in already for r in rows
     ):
-        upcoming.update(
-            await db.scalars(
-                select(Entry.observation_id)
-                .where(Entry.ready_at <= func.now())
-                .order_by(Entry.ready_at, Entry.observation_id)
-                .limit(LOOKAHEAD + BATCH)
-            )
+        queued = await db.scalars(
+            select(Entry.observation_id)
+            .where(Entry.ready_at <= func.now())
+            .order_by(Entry.ready_at, Entry.observation_id)
+            .limit(LOOKAHEAD * COVERAGE_SEGMENTS + BATCH)
         )
-        upcoming.difference_update(ids)
+        claimed = set(ids)
+        for oid in queued:
+            if oid not in claimed:
+                upcoming.add(oid)
+                if len(upcoming) >= LOOKAHEAD * COVERAGE_SEGMENTS:
+                    break
     stats: dict[str, dict[str, int]] = {}
     previous = {r.supersedes_observation_id for r in rows if r.supersedes_observation_id} - set(ids)
     if previous:
@@ -414,22 +502,33 @@ async def _apply(db: AsyncSession, ids: list[str]) -> dict[str, dict[str, int]]:
     return stats
 
 
+def _restart_transaction(exc: Exception) -> bool:
+    # 断链、数据库重启或事务冲突必须整体重试。原事务不能再二分定位或回写单条退避。
+    if isinstance(exc, (PendingRollbackError, ConnectionError)):
+        return True
+    if not isinstance(exc, DBAPIError):
+        return False
+    state = getattr(exc.orig, "sqlstate", None) or ""
+    return (
+        exc.connection_invalidated
+        or state.startswith("08")
+        or state
+        in {
+            "57P01",
+            "57P02",
+            "57P03",
+            "40001",
+            "40P01",
+        }
+    )
+
+
 async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = False) -> int:
     """多个网关实例通过事务锁选出一个消费者。重启只需再取未完成项。"""
     async with factory() as db, db.begin():
         if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(3599, 53)")):
             return 0
-        batch = (
-            await db.execute(
-                select(
-                    Entry.observation_id, Entry.attempts, Entry.source_tenant_id, Entry.queued_at
-                )
-                .where(Entry.ready_at <= func.now())
-                .order_by(Entry.ready_at, Entry.observation_id)
-                .limit(BATCH)
-                .with_for_update(skip_locked=True)
-            )
-        ).all()
+        batch = await _claim(db)
         if not batch and not tick:
             return 0
         retry = orm.ShadowRetry
@@ -452,7 +551,9 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                 )
                 if retries:
                     await db.execute(delete(retry).where(retry.observation_id.in_(pending)))
-        except Exception:
+        except Exception as exc:
+            if _restart_transaction(exc):
+                raise
             logger.exception("影子序列推进失败，保留游标和本批晚到引用")
             shadow_failed = True
             if batch:
@@ -491,7 +592,9 @@ async def drain_once(factory: async_sessionmaker[AsyncSession], *, tick: bool = 
                         # 并发重建已前移范围，撤销本次全部写入并重新读事实。
                         if attempt == 2:
                             raise
-            except Exception:
+            except Exception as exc:
+                if _restart_transaction(exc):
+                    raise
                 if len(items) > 1:
                     middle = len(items) // 2
                     await consume(items[:middle])

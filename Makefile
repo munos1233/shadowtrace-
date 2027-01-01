@@ -302,7 +302,13 @@ up-embedding-remote:
 	@echo "[embedding-remote] After up: make load-kb once (same model; EMBEDDING_RELEASE_ID != mock-v1)."
 	$(COMPOSE) -f "$(EMBEDDING_REMOTE_COMPOSE)" $(WORKER_COMPOSE) $(WORKER_PROFILE) up -d --no-deps backend worker
 
-.PHONY: check-core-ci check-release-image
+.PHONY: check-core-ci check-release-image core-endurance-smoke core-endurance-24h
+core-endurance-smoke:
+	backend/.venv/bin/python -I -B backend/tests/soak/run.py --profile smoke
+
+core-endurance-24h:
+	backend/.venv/bin/python -I -B backend/tests/soak/run.py --profile soak24
+
 check-core-ci:
 	cd backend && $(PYTHON) ../scripts/check_core_ci.py
 

@@ -160,6 +160,7 @@ async def build_client(
     )
     return get_llm_client(
         settings=settings,
+        require_usage=live,
         budget_service=budget,
         convergence_guard=ConvergenceGuard(),
         audit_recorder=SQLAlchemyLLMCallAuditRecorder(factory),
@@ -180,7 +181,8 @@ async def assess(incident_id: str, projection: dict[str, Any], client: Any) -> d
         temperature=0.1,
         max_tokens=2048,
         response_model=Assessment,
-        timeout=55,
+        # 案件复核的单次调用不能覆盖站点配置的更短时限。
+        timeout=min(55, getattr(client, "timeout_seconds", 55)),
     )
     parsed = Assessment.model_validate(response.parsed)
     guarded = await OutputGuard(mode="enforce").validate(AGENT, parsed, {"event_id": incident_id})

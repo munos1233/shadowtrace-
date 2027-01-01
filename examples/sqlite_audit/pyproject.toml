@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "_wheel"
+backend-path = ["."]
+
+[project]
+name = "shadowtrace-adapter-sqlite-audit"
+version = "1.0.0"
+description = "Read-only SQLite audit snapshots for ShadowTrace Core SDK v1"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.entry-points."shadowtrace.adapters.v1"]
+sqlite_audit = "st_sqlite_audit:register"

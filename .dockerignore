@@ -51,6 +51,7 @@ htmlcov/
 **/*.cover
 backend/tests/
 backend/tests/**
+examples/
 
 # --- Node / frontend artifacts (belt-and-suspenders when paths overlap) ---
 **/node_modules
