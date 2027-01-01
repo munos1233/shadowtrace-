@@ -219,7 +219,13 @@ async def _inspect(db: AsyncSession, tenant: str, pair: Pair, applying: bool) ->
     proofs = {}
     for key, row in old.items():
         frozen = await publication.frozen_candidates(db, row)
-        if set(frozen) != set(row.candidate_ids):
+        # 旧案自身的规则和摘要是独立的核对依据，两个空引用集不能证明归档完整。
+        if (
+            not frozen
+            or set(frozen) != set(row.candidate_ids)
+            or {proof["rule_id"] for proof in frozen.values()} != set(row.sequence_ids)
+            or {proof["sequence_hash"] for proof in frozen.values()} != set(row.sequence_hashes)
+        ):
             return {**output, "conflict": "missing_candidate_proof", "incidents": sorted(old)}
         proofs[key] = _digest(frozen)
     output["previous_proofs"] = proofs

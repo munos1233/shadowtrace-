@@ -321,3 +321,53 @@ async def test_multiple_signed_sources_share_only_one_realm_meter(audit_db, b3_e
         assert await db.scalar(select(func.count()).select_from(m.BehaviorObservation)) == 6
     await b3_exporter(withdraw(second), issuer="relay")
     assert (await published(audit_db)).risk_score == 85
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_same_endpoint_direct_and_fragment_proofs(audit_db, b3_exporter, assigned):
+    login, read, upload = events("same-endpoint")
+    login.update(anomalous=False, new_device=False)
+    read.update(classification="restricted", bulk=False, returned_rows=1500)
+    if assigned:
+        for event in (login, read, upload):
+            event["task_id"] = "same-task"
+    small = deepcopy(upload)
+    small.update(event_id="first", completed_at=_at(upload, -10))
+    for part, key, size in [(small, "a", 1), (upload, "b", 1048575)]:
+        part.update(volume_kind="delta", part_id=key, sent_bytes=size)
+        part["receipt"].update(volume_kind="delta", part_id=key, committed_bytes=size)
+    await b3_exporter(login, read, small, upload)
+    case = await published(audit_db)
+    assert case is not None
+    async with audit_db() as db:
+        candidates = list(
+            await db.scalars(
+                select(m.CandidateDetection).where(
+                    m.CandidateDetection.candidate_detection_id.in_(case.candidate_ids),
+                    m.CandidateDetection.rule_id == "untrusted-transfer-v1",
+                )
+            )
+        )
+        assert len(candidates) == 2
+        assert len({tuple(row.provenance["ordered_observation_ids"]) for row in candidates}) == 1
+        ends = [row.provenance["sequence_step_matches"][-1] for row in candidates]
+        assert sum("upload_window" in step for step in ends) == 1
+        window = next(step["upload_window"] for step in ends if "upload_window" in step)
+        assert len(window["refs"]) == 2 and window["estimated"] is not assigned
+        # 调查计量不授予模型准入。未分配任务只得 69 分，完整分片中的 1 B 仍属待核线索。
+        assert case.risk_score == (76 if assigned else 69)
+        assert await evidence_issue(db, case) == ("untrusted_evidence" if assigned else "low_risk")
+    tail = next(
+        step["evidence"] for step in case.timeline if step["source_id"] == ends[0]["observation_id"]
+    )
+    assert ("upload_window" in tail) == assigned
+    assert ("large_upload" in case.risk_reasons) == assigned
+    assert len(case.baseline_state["scored_observation_ids"]) == (4 if assigned else 3)
+    await b3_exporter(withdraw(small))
+    current = await published(audit_db)
+    assert "large_upload" not in current.risk_reasons
+    async with audit_db() as db:
+        archive = await db.scalar(
+            select(m.IncidentRevision).where(m.IncidentRevision.incident_id == case.incident_id)
+        )
+        assert set(archive.snapshot["candidate_evidence"]) == set(case.candidate_ids)

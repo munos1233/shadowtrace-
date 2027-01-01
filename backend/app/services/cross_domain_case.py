@@ -460,7 +460,7 @@ def _matches(observations: list[Any]) -> list[dict[str, Any]]:
 
 
 _CaseKey = tuple[str, str, str, tuple[str, ...]]
-_Plan = dict[tuple[Any, ...], dict[str, Any]]
+_Plan = dict[str, dict[str, Any]]
 
 
 def _episodes(grouped: dict[_CaseKey, list[Any]]) -> Iterator[tuple[_CaseKey, list[Any], str]]:
@@ -892,14 +892,9 @@ async def _candidates(session: AsyncSession, matches: list[dict[str, Any]]) -> _
             matched_value=float(len(match["observations"])),
             provenance=provenance,
         )
-        key = (
-            match["tenant"],
-            match["account"],
-            match["session"],
-            release.sequence_id,
-            tuple(item.observation_id for item in match["observations"]),
-        )
-        planned[key] = dict(
+        # 同一末步既可独立命中，也可属于分片累计。直接沿用含窗口引用和修订号的候选身份。
+        match["candidate_detection_id"] = candidate.candidate_detection_id
+        planned[candidate.candidate_detection_id] = dict(
             candidate_detection_id=candidate.candidate_detection_id,
             source_tenant_id=candidate.source_tenant_id,
             detection_scope_id=candidate.detection_scope_id,
@@ -968,7 +963,6 @@ async def case_drafts(
     probe_delta: list[Any] | None = None,
 ) -> AsyncIterator[CaseDraft]:
     # 试算与在线发布共用同一个只读投影。每次只持有一个案件的端侧上下文。
-    candidate_ids = {key: item["candidate_detection_id"] for key, item in plan.items()}
     grouped = defaultdict(list)
     for match in matches:
         grouped[_case_key(match)].append(match)
@@ -1006,8 +1000,9 @@ async def case_drafts(
             endpoint = [row_to_behavior_observation(row) for row in await session.scalars(strong)]
         first = min(o.observed_at for match in items for o in match["trigger"])
         prior = await case_risk.historical_reads(session, items[0], first)
+        scored_windows: dict[str, dict[str, Any]] = {}
         risk_score, risk_level, risk_reasons, baseline_state = case_risk.project(
-            items, prior=prior, bound=bool(endpoint)
+            items, prior=prior, bound=bool(endpoint), scored_windows=scored_windows
         )
         # 只补回实际计分的组合引用。枚举过的备选路径不能自行改变调查版本。
         selected = passive.intersection(baseline_state["scored_observation_ids"])
@@ -1017,6 +1012,13 @@ async def case_drafts(
             )
             passive.difference_update(selected)
         steps = [_step(item, "同一会话") for item in chosen]
+        # 候选保留全部路径，计分步骤的时间线只展示胜出路径实际使用的窗口。
+        for step in steps:
+            if step["source_id"] in scored_windows:
+                details = step["evidence"]
+                details.pop("read_window", None)
+                details.pop("upload_window", None)
+                details.update(scored_windows[step["source_id"]])
         if check := baseline_state.get("privilege_check"):
             # 同一授权可能先后对应多次读取，主时间线解释实际参与评分的那次。
             for step in steps:
@@ -1038,6 +1040,9 @@ async def case_drafts(
             step["source_id"] for step in steps
         }:
             raise _StaleSnapshot()
+        candidate_ids = {item["candidate_detection_id"] for item in items}
+        if not candidate_ids.issubset(plan):
+            raise _StaleSnapshot()
         body: dict[str, Any] = {
             "incident_id": "cdinc-" + identity[:16],
             "source_tenant_id": tenant,
@@ -1057,20 +1062,7 @@ async def case_drafts(
             "source_object_ids": sorted(
                 {step["source_object_id"] for step in steps if step.get("source_object_id")}
             ),
-            "candidate_ids": sorted(
-                {
-                    candidate_ids[
-                        (
-                            tenant,
-                            account,
-                            session_id,
-                            item["release"].sequence_id,
-                            tuple(obs.observation_id for obs in item["observations"]),
-                        )
-                    ]
-                    for item in items
-                }
-            ),
+            "candidate_ids": sorted(candidate_ids),
             "first_seen": min(moments),
             "last_seen": max(moments),
         }

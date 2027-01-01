@@ -243,3 +243,32 @@ async def test_unrelated_endpoint_delta_preserves_live_partition(audit_db, b3_ex
         )
     current = await published(audit_db)
     assert (current.incident_id, current.publication_version) == (before.incident_id, 1)
+
+
+async def test_preview_requires_complete_rule_proofs(audit_db, b3_exporter):
+    # 缺引用、仅一部分候选、规则摘要损坏都不能用新版规则猜出旧版解释。
+    login, read, upload = events("proof-set")
+    read.update(classification="restricted", bulk=False, returned_rows=1500)
+    await b3_exporter(login, read, upload)
+    initial = await published(audit_db)
+    assert len(initial.sequence_ids) > 1
+    preview = await job.correlation_page(audit_db, tenant="lab")
+    assert not preview["conflicts"]
+    for ids, hashes in [
+        ([], initial.sequence_hashes),
+        (initial.candidate_ids[:1], initial.sequence_hashes),
+        (initial.candidate_ids, ["0" * 64]),
+    ]:
+        async with audit_db() as db, db.begin():
+            row = await db.get(Case, initial.incident_id)
+            row.candidate_ids, row.sequence_hashes = ids, hashes
+        report = await job.correlation_page(audit_db, tenant="lab")
+        assert report["conflicts"] == 1
+        assert report["sessions"][0]["conflict"] == "missing_candidate_proof"
+        for stamp in [preview["plan_sha256"], report["plan_sha256"]]:
+            with pytest.raises(ValueError, match="冲突"):
+                await job.correlation_page(audit_db, tenant="lab", expected=stamp)
+        async with audit_db() as db:
+            assert not await db.scalar(select(m.IncidentRevision))
+            assert (await db.get(Case, initial.incident_id)).publication_version == 1
+            await _check_side_effects(db)

@@ -94,7 +94,11 @@ def _chains(matches: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any], Any
 
 
 def project(
-    matches: list[dict[str, Any]], *, prior: Sequence[int] = (), bound: bool = False
+    matches: list[dict[str, Any]],
+    *,
+    prior: Sequence[int] = (),
+    bound: bool = False,
+    scored_windows: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[int, str, list[str], dict[str, Any]]:
     def scored() -> Iterator[tuple[Any, Any, tuple[int, str, list[str], dict[str, Any]]]]:
         for item, steps in _chains(matches):
@@ -125,6 +129,8 @@ def project(
     refs = []
     for step in steps:
         proof = windows(expand(step))
+        if scored_windows is not None:
+            scored_windows[step.observation_id] = proof
         if proof:
             for window in proof.values():
                 refs.extend(window["refs"])
