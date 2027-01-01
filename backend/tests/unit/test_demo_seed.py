@@ -50,6 +50,13 @@ async def test_replay_never_resets_unrelated_watermarks(audit_db, seed):
         summary = await seed.replay(client, seed.DEMO_SCENARIOS, bootstrap=True)
         assert len(summary["event_ids"]) == 3 and "outside" not in summary["event_ids"]
         assert summary["accepted"] == 16 and not summary["degraded"], summary
+        details = summary["kind_summaries"]
+        assert sum(row["accepted"] for row in details.values()) == 16
+        assert all(row["object_kind"] == kind for kind, row in details.items())
+        assert all(
+            not {"kind_summaries", "telemetry", "budget_exhausted", "deferred_streams"} & row.keys()
+            for row in details.values()
+        )
         again = await seed.replay(client, seed.DEMO_SCENARIOS, bootstrap=True)
         assert again["demo_ids"] == summary["event_ids"] and not again["event_ids"]
         assert again["duplicate"] == 16

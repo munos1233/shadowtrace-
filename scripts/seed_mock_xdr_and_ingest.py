@@ -41,6 +41,7 @@ from app.ingestion.source_ingester import (
     IngestionKindSummary,
     IngestionSummary,
     SourceIngester,
+    StreamSummary,
 )
 from app.mock_xdr.models import MockXDRScenario
 from app.mock_xdr.state import MOCK_XDR_DEFAULT_READ_TOKEN, MOCK_XDR_DEFAULT_WRITE_TOKEN
@@ -261,8 +262,9 @@ async def replay(
         summary = IngestionSummary()
         for kind, items in objects.items():
             page, _ = await ingester.ingest_items(items, source_type=adapter.name)
+            # 只投影每条流共有的计量，轮询总预算和补充遥测不能混入单个对象类型。
             summary.kind_summaries[kind.value] = IngestionKindSummary(
-                object_kind=kind, **page.model_dump(exclude={"kind_summaries"})
+                object_kind=kind, **page.model_dump(include=set(StreamSummary.model_fields))
             )
             summary.accepted += page.accepted
             summary.duplicate += page.duplicate
