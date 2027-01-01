@@ -219,6 +219,9 @@ def export_adapter_contract(out_path: Path) -> None:
         for model in (
             sdk.AdapterScope,
             sdk.AdapterHealth,
+            sdk.EvidenceQueryRequest,
+            sdk.EvidenceRecord,
+            sdk.EvidencePage,
             sdk.SourcePage,
             sdk.SourceEvidencePage,
             sdk.PlatformIdentity,
