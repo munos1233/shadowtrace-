@@ -51,7 +51,13 @@ async def enforce_probe_scope(request: Request) -> None:
                 principal.has_any_role([ROLE_ADMIN])):
             return
         raise HTTPException(403, "需要全车队运维授权")
-    if method == "GET" and path in ("/events", "/connectors", "/approvals/pending", "/access"):
+    if method == "GET" and path in (
+        "/events",
+        "/connectors",
+        "/approvals/pending",
+        "/access",
+        "/stats",
+    ):
         return
     if method == "GET" and path in (
         "/events/alert-groups",

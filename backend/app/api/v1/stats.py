@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
-from fastapi import APIRouter
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, Response
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1 import schemas as s
+from app.api.v1.dashboard_scope import mark_scope
 from app.core.auth import ReadPrincipal
+from app.core.config import Settings, get_settings
 from app.core.errors import DependencyUnavailableError
 from app.db import models as orm
 from app.models.enums import (
@@ -26,6 +29,7 @@ from app.models.enums import (
     EventStatus,
     WritebackStatus,
 )
+from app.services.business_scope import Scope, action_filter, event_filter, scope_for
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +48,7 @@ _JUDGEABLE_ACTION_STATUSES = (
 # is still null so incomplete Verify does not inflate the rate to 100%.
 # Matches VerifyAgent phase-1: SYSTEM / VERIFICATION are self-verifying and
 # POST_VERIFY disposition is a writeback KPI, not an entity-effect stamp.
-_EFFECT_VERIFIED = "verified"
+_EFFECT_VERIFIED_STATUSES = ("verified", "readback_verified")
 _EFFECT_NEED_VERIFICATION_STATUSES = (
     ActionStatus.SUCCESS.value,
     ActionStatus.PARTIAL_SUCCESS.value,
@@ -77,12 +81,15 @@ def _rate(numerator: int, denominator: int) -> s.RateStat:
     )
 
 
-async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
+async def _aggregate_stats(session: AsyncSession, *, scope: Scope = None) -> s.StatsResponse:
     """Run aggregation queries (event dims + action rates + hourly trend)."""
     now = datetime.now(UTC)
     window_start = now - timedelta(hours=24)
 
-    # --- Event distributions (one grouped scan, then pivot in Python) ------
+    # 范围先于分组、分页和比率计算。所有事件指标共享同一条授权条件。
+    visible = event_filter(scope)
+    event = orm.SecurityEvent
+    closed = event.status == EventStatus.CLOSED.value
     event_rows = (
         await session.execute(
             select(
@@ -90,7 +97,14 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
                 orm.SecurityEvent.severity,
                 orm.SecurityEvent.event_type,
                 func.count().label("cnt"),
-            ).group_by(
+                func.count().filter(event.external_unsynced.is_(True)).label("unsynced"),
+                func.count(event.closed_at).filter(closed).label("timed"),
+                func.sum(func.extract("epoch", event.closed_at - event.created_at))
+                .filter(closed)
+                .label("seconds"),
+            )
+            .where(visible)
+            .group_by(
                 orm.SecurityEvent.status,
                 orm.SecurityEvent.severity,
                 orm.SecurityEvent.event_type,
@@ -102,7 +116,13 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
     by_severity: dict[str, int] = {}
     by_event_type: dict[str, int] = {}
     total_events = 0
-    for status, severity, event_type, cnt in event_rows:
+    external_unsynced_events = 0
+    timed_events = 0
+    total_seconds = 0.0
+    for status, severity, event_type, cnt, unsynced, timed, seconds in event_rows:
+        external_unsynced_events += int(unsynced)
+        timed_events += int(timed)
+        total_seconds += float(seconds or 0)
         n = int(cnt)
         total_events += n
         by_status[status] = by_status.get(status, 0) + n
@@ -112,51 +132,28 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
     closed_events = by_status.get(EventStatus.CLOSED.value, 0)
     open_events = total_events - closed_events
 
-    # Average investigation duration for closed events with closed_at set.
-    avg_row = (
+    # 只对有结束时间的已结事件取平均，不能对不同大小的分组平均数再取平均。
+    avg_investigation_seconds = total_seconds / timed_events if timed_events else None
+
+    # 待处理数量与三项比率共享授权后的动作集合，避免跨租户或跨设备动作计入。
+    applicable = (
+        orm.Action.writeback_required.is_(True),
+        orm.Action.writeback_applicable.is_(True),
+    )
+    needs_verification = (
+        orm.Action.status.in_(_EFFECT_NEED_VERIFICATION_STATUSES),
+        orm.Action.action_category.in_(_EFFECT_ENTITY_CATEGORIES),
+        orm.Action.execution_phase == _EFFECT_ENTITY_PHASE,
+    )
+    rate_row = (
         await session.execute(
             select(
-                func.avg(
-                    func.extract(
-                        "epoch",
-                        orm.SecurityEvent.closed_at - orm.SecurityEvent.created_at,
-                    )
-                )
-            ).where(
-                orm.SecurityEvent.closed_at.is_not(None),
-                orm.SecurityEvent.status == EventStatus.CLOSED.value,
-            )
-        )
-    ).scalar_one_or_none()
-    avg_investigation_seconds: float | None
-    if avg_row is None:
-        avg_investigation_seconds = None
-    else:
-        avg_investigation_seconds = float(avg_row)
-
-    # External unsynced + pending approvals / writebacks (legacy counters).
-    external_unsynced_events = int(
-        (
-            await session.execute(
-                select(func.count()).where(orm.SecurityEvent.external_unsynced.is_(True))
-            )
-        ).scalar_one()
-        or 0
-    )
-    pending_approvals = int(
-        (
-            await session.execute(
-                select(func.count()).where(orm.Action.status == ActionStatus.WAITING_APPROVAL.value)
-            )
-        ).scalar_one()
-        or 0
-    )
-    pending_writebacks = int(
-        (
-            await session.execute(
-                select(func.count()).where(
-                    orm.Action.writeback_required.is_(True),
-                    orm.Action.writeback_applicable.is_(True),
+                func.count()
+                .filter(orm.Action.status == ActionStatus.WAITING_APPROVAL.value)
+                .label("pending_approvals"),
+                func.count()
+                .filter(
+                    *applicable,
                     orm.Action.writeback_status.in_(
                         (
                             WritebackStatus.PENDING.value,
@@ -165,15 +162,7 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
                         )
                     ),
                 )
-            )
-        ).scalar_one()
-        or 0
-    )
-
-    # --- Three orthogonal rates from action table (single scan) -----------
-    rate_row = (
-        await session.execute(
-            select(
+                .label("pending_writebacks"),
                 func.count()
                 .filter(orm.Action.status == ActionStatus.SUCCESS.value)
                 .label("action_success_num"),
@@ -182,35 +171,24 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
                 .label("action_success_den"),
                 func.count()
                 .filter(
-                    orm.Action.effect_verification_status == _EFFECT_VERIFIED,
-                    orm.Action.action_category.in_(_EFFECT_ENTITY_CATEGORIES),
-                    orm.Action.execution_phase == _EFFECT_ENTITY_PHASE,
-                    orm.Action.status.in_(_EFFECT_NEED_VERIFICATION_STATUSES),
+                    *needs_verification,
+                    orm.Action.effect_verification_status.in_(_EFFECT_VERIFIED_STATUSES),
                 )
                 .label("effect_num"),
-                func.count()
-                .filter(
-                    orm.Action.status.in_(_EFFECT_NEED_VERIFICATION_STATUSES),
-                    orm.Action.action_category.in_(_EFFECT_ENTITY_CATEGORIES),
-                    orm.Action.execution_phase == _EFFECT_ENTITY_PHASE,
-                )
-                .label("effect_den"),
+                func.count().filter(*needs_verification).label("effect_den"),
                 # Closed-loop writeback KPI: only applicable required actions
                 # (§4.5) — REJECTED / never-approved SUPERSEDED stay out.
                 func.count()
                 .filter(
-                    orm.Action.writeback_required.is_(True),
-                    orm.Action.writeback_applicable.is_(True),
+                    *applicable,
                     orm.Action.writeback_status == WritebackStatus.CONFIRMED.value,
                 )
                 .label("wb_num"),
-                func.count()
-                .filter(
-                    orm.Action.writeback_required.is_(True),
-                    orm.Action.writeback_applicable.is_(True),
-                )
-                .label("wb_den"),
+                func.count().filter(*applicable).label("wb_den"),
             )
+            .select_from(orm.Action)
+            .join(event, event.event_id == orm.Action.event_id)
+            .where(visible, action_filter(scope))
         )
     ).one()
 
@@ -228,11 +206,11 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
     )
 
     # --- Hourly event counts for last 24h (trend chart) --------------------
-    hour_bucket = func.date_trunc("hour", orm.SecurityEvent.created_at)
+    hour_bucket = func.date_trunc("hour", event.created_at, "UTC")
     hourly_rows = (
         await session.execute(
             select(hour_bucket.label("hour"), func.count().label("cnt"))
-            .where(orm.SecurityEvent.created_at >= window_start)
+            .where(visible, event.created_at.between(window_start, now))
             .group_by(hour_bucket)
             .order_by(hour_bucket)
         )
@@ -270,16 +248,21 @@ async def _aggregate_stats(session: AsyncSession) -> s.StatsResponse:
         events_last_24h=events_last_24h,
         open_events=open_events,
         closed_events=closed_events,
-        pending_approvals=pending_approvals,
-        pending_writebacks=pending_writebacks,
+        pending_approvals=rate_row.pending_approvals,
+        pending_writebacks=rate_row.pending_writebacks,
         external_unsynced_events=external_unsynced_events,
     )
 
 
 @router.get("/stats", response_model=s.StatsResponse)
-async def get_stats(principal: ReadPrincipal) -> s.StatsResponse:
+async def get_stats(
+    principal: ReadPrincipal,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> s.StatsResponse:
     """Return SOC dashboard aggregations (ISSUE-085)."""
-    _ = principal  # auth gate only
+    scope = scope_for(principal, settings)
+    mark_scope(response, principal, scope)
     sf = _try_get_session_factory()
     if sf is None:
         raise DependencyUnavailableError(
@@ -287,8 +270,12 @@ async def get_stats(principal: ReadPrincipal) -> s.StatsResponse:
             details={"endpoint": "/api/v1/stats"},
         )
     try:
-        async with sf() as session:
-            return await _aggregate_stats(session)
+        async with sf() as session, session.begin():
+            # 三次聚合使用同一个只读快照。并发接入或更正不能令单次响应自相矛盾。
+            await session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            return await _aggregate_stats(session, scope=scope)
     except DependencyUnavailableError:
         raise
     except (SQLAlchemyError, OSError, TimeoutError, RuntimeError) as exc:

@@ -39,7 +39,7 @@ async def test_access_hides_global_pages_for_scoped_reader(monkeypatch, tmp_path
     assert pages["tools_audit"] is False
     assert pages["knowledge"] is False
     assert pages["governance"] is False
-    assert pages["dashboard"] is False
+    assert pages["dashboard"] is True
 
 
 @pytest.mark.asyncio

@@ -1421,6 +1421,8 @@ async def get_incident_revisions(
             record.snapshot["risk_level"].label("risk_level"),
             record.snapshot["risk_reasons"].label("risk_reasons"),
             record.snapshot["baseline_state"].label("baseline_state"),
+            record.snapshot["baseline_state"]["policy_version"].label("policy_version"),
+            record.snapshot["revision_causes"].label("revision_causes"),
             review.conclusion,
             select(
                 func.jsonb_build_object(
@@ -1475,6 +1477,8 @@ async def get_incident_revisions(
                         "risk_score": row.risk_score,
                         "risk_level": row.risk_level,
                         "risk_reasons": row.risk_reasons or [],
+                        "policy_version": row.policy_version,
+                        "revision_causes": row.revision_causes or [],
                         "baseline_state": row.baseline_state or {},
                         "candidate_evidence": row.candidate_evidence or {},
                         "unavailable_candidate_ids": [

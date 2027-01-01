@@ -38,7 +38,8 @@ def test_selector_against_exhaustive_paths(rule):
             choices = []
             for n in range(4):
                 t = rng.choice([0, 1, 5, 86400, 86401, 172801, rng.randrange(200000)])
-                row = sessions.point(f"{level}-{n}", t, step)
+                concrete = {**step, "action": rng.choice(step["action"].split("|"))}
+                row = sessions.point(f"{level}-{n}", t, concrete)
                 row.normalized_attributes = dict(
                     quantity=rng.choice([1, 500, 1000, 90000]),
                     object_class=rng.choice(["sensitive", "restricted"]),
@@ -164,7 +165,7 @@ async def state(factory, expected):
             assert both[0]["ordered_observation_ids"] == both[1]["ordered_observation_ids"]
             a, b = [p["sequence_step_matches"][0] for p in both]
             assert a["execution_policy"] == b["execution_policy"]
-            assert a["execution_policy"]["selection"] == "ordered-risk-frontier-v1"
+            assert a["execution_policy"]["selection"] == "task-risk-frontier-v2"
             assert a["trigger_refs"] == b["trigger_refs"]
             if rule == SEQ.sequence_id:
                 assert (

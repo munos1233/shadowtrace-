@@ -1,9 +1,25 @@
 """在线与影子共用的审计证据解释。"""
 
-from typing import Any
+from datetime import datetime
+from typing import Any, NamedTuple, TypeVar
+
+from app.models.behavior_observation import BehaviorObservation
 
 
-def current_evidence(observation: Any) -> Any:
+# 在线检测使用完整观察，影子分页只保留同构的最小引用。
+class StepRef(NamedTuple):
+    observation_id: str
+    observed_at: datetime
+    action: str | None
+    category: str | None
+    source_revision: int
+    normalized_attributes: dict[str, Any]
+
+
+Point = TypeVar("Point", BehaviorObservation, StepRef)
+
+
+def current_evidence(observation: BehaviorObservation) -> BehaviorObservation:
     # 历史投影允许缺结果的外发。重建使用当前证据口径，原观察与历史修订保持不可变。
     if observation.source_ref.source_product != "upload_audit" or observation.action != "egress":
         return observation

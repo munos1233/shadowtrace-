@@ -210,9 +210,12 @@ def adapt(event: Event) -> Record:
             destination_new=event.destination_new,
             upload_bytes=receipt.committed_bytes if receipt else None,
         )
-        if event.volume_kind or event.part_id:
+        # 单次接收凭据只能证明这笔传输已提交的量，不能当作独立增量。
+        # 用已有快照协议保留稳定身份，不导出原传输号或内容摘要。
+        # 单独给出 part_id 仍交由契约拒绝，避免把缺少声明的分片当作快照。
+        if event.volume_kind or event.part_id or outcome == "success":
             fields.update(
-                volume_kind=event.volume_kind,
+                volume_kind=event.volume_kind or "snapshot",
                 transfer_ref=object_digest("transfer", event.transfer_id),
                 part_id=object_digest("part", event.transfer_id, event.part_id)
                 if event.part_id

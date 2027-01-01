@@ -335,6 +335,38 @@ async def _refresh_previews(
             )
 
 
+async def _publish_sessions(
+    db: AsyncSession,
+    tenant: str,
+    block: list[tuple[str, str]],
+    *,
+    probes: list[Observation] | None = None,
+) -> None:
+    scopes = {(tenant, account) for account, _ in block}
+    expected = await publication.snapshot(db, "cross", scopes)
+    sid = literal_column("coalesce(normalized_attributes->>'session_id','')", type_=String())
+    query = cross._active_audit().where(
+        Observation.source_tenant_id == tenant,
+        tuple_(_ACCOUNT, sid).in_(block),
+    )
+    rows = await db.stream_scalars(query.execution_options(yield_per=256))
+    inputs = [row_to_behavior_observation(row) async for row in rows]
+    await interpret(db, inputs)
+    matches = cross._matches(inputs)
+    plan = await cross._candidates(db, matches)
+    await cross._cases(
+        db,
+        inputs,
+        matches,
+        plan,
+        scopes=scopes,
+        expected=expected,
+        incremental=True,
+        session_keys={(tenant, account, session_id) for account, session_id in block},
+        probe_delta=probes,
+    )
+
+
 async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]) -> None:
     audit = [r for r in changes if r.source_product in AUDIT_PRODUCTS]
     probes = [r for r in changes if r.source_product in PROBE_PRODUCTS]
@@ -420,29 +452,7 @@ async def _cross_batch(db: AsyncSession, tenant: str, changes: list[Observation]
     # 每个变更只重算相关会话。包括重签、撤回、账号切换及旧版观察所指向的会话。
     for start in range(0, len(selected), BATCH):
         block = selected[start : start + BATCH]
-        scopes = {(tenant, account) for account, _ in block}
-        expected = await publication.snapshot(db, "cross", scopes)
-        sid = literal_column("coalesce(normalized_attributes->>'session_id','')", type_=String())
-        query = cross._active_audit().where(
-            Observation.source_tenant_id == tenant,
-            tuple_(_ACCOUNT, sid).in_(block),
-        )
-        rows = await db.stream_scalars(query.execution_options(yield_per=256))
-        inputs = [row_to_behavior_observation(row) async for row in rows]
-        await interpret(db, inputs)
-        matches = cross._matches(inputs)
-        plan = await cross._candidates(db, matches)
-        await cross._cases(
-            db,
-            inputs,
-            matches,
-            plan,
-            scopes=scopes,
-            expected=expected,
-            incremental=True,
-            session_keys={(tenant, account, session_id) for account, session_id in block},
-            probe_delta=None if audit else probes,
-        )
+        await _publish_sessions(db, tenant, block, probes=None if audit else probes)
     if devices:
         await _refresh_previews(db, tenant, probes, devices)
 

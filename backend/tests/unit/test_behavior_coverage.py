@@ -395,6 +395,11 @@ async def test_metadata_upgrade_keeps_investigation_version(audit_db):
         ]
     await cross.assemble_cross_domain(audit_db)
     (result,) = await cases(audit_db)
-    assert result.publication_version == current.publication_version
+    # B3 策略升级（policy_version 2/3 -> 4）属于实质规则变更，必须递增发布版本并归档修订。
+    assert result.publication_version == current.publication_version + 1
     assert result.timeline == current.timeline
-    assert result.baseline_state["policy_version"] == 3
+    assert result.baseline_state["policy_version"] == 4
+    async with audit_db() as db:
+        archived = (await db.scalars(select(m.IncidentRevision))).one()
+    assert archived.revision == current.publication_version
+    assert "risk_policy" in archived.snapshot["revision_causes"]

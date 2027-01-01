@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any, NamedTuple, TypeVar
+from typing import Any
 
 from app.core.errors import ValidationError
 from app.detection.operators.base import (
@@ -15,6 +16,8 @@ from app.detection.operators.base import (
     should_process_observation,
     unique_user_subject,
 )
+from app.detection.sequences.evidence import Point as _Point
+from app.detection.sequences.evidence import StepRef as _StepRef
 from app.detection.sequences.evidence import current_evidence
 from app.detection.sequences.privileges import FIELDS, proof, resolve_grants
 from app.detection.sequences.releases import (
@@ -25,7 +28,9 @@ from app.detection.sequences.releases import (
     TRANSFER_RULES,
     SequenceRelease,
     eligible_rows,
+    eligible_step,
     execution_policy,
+    frozen_release,
     transfer_trust_matches,
 )
 from app.detection.sequences.selection import select_evidence
@@ -36,20 +41,16 @@ from app.models.detection_rule import DetectionRuleDefinition, RuleOperatorKind
 _KNOWN_SEQUENCE_RELEASES = SEQUENCES
 
 
-class _StepRef(NamedTuple):
-    observation_id: str
-    observed_at: datetime
-    action: str | None
-    category: str | None
-    source_revision: int
-    normalized_attributes: dict[str, Any]
-
-
-_Point = TypeVar("_Point", BehaviorObservation, _StepRef)
 _IndexKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 
 
 def _matches_step(row: BehaviorObservation | _StepRef, step: dict[str, object]) -> bool:
+    # 仅对已冻结的动作并集逐项匹配，不能跳过类别或其他条件。
+    actions = step.get("action")
+    if isinstance(actions, str) and "|" in actions:
+        if not row.action or row.action not in actions.split("|"):
+            return False
+        step = {**step, "action": row.action}
     if isinstance(row, _StepRef):
         # 冻结的影子规则只使用动作与类别。入索引前已对完整观察执行准入判断。
         return step == {"action": row.action, "category": row.category}
@@ -83,7 +84,7 @@ def _resolve_sequence_release(rule: DetectionRuleDefinition) -> tuple[SequenceRe
             "event_sequence requires sequence_id in match_criteria",
             details={"rule_id": rule.rule_id},
         )
-    release = _KNOWN_SEQUENCE_RELEASES.get(sequence_id)
+    release = frozen_release(sequence_id, criteria.get("sequence_hash"))
     if release is None:
         raise ValidationError(
             "unsupported sequence package",
@@ -221,7 +222,9 @@ def find_ordered_sequence_matches(
             level = 0
 
 
-def selected_sequences(observations, release, window_seconds=None):
+def selected_sequences(
+    observations: list[_Point], release: SequenceRelease, window_seconds: float | None = None
+) -> Iterator[tuple[list[_Point], list[_Point]]]:
     steps = list(release.sequence_steps)
     window = release.max_window_seconds if window_seconds is None else window_seconds
     if release in TRANSFER_RULES:
@@ -229,14 +232,20 @@ def selected_sequences(observations, release, window_seconds=None):
 
         metered_rows = metered(_dedupe_observations(observations))
         filtered_rows = [
-            r for r in metered_rows
-            if r.action != "egress" or transfer_trust_matches(release, r)
+            r for r in metered_rows if r.action != "egress" or transfer_trust_matches(release, r)
         ]
         yield from transfers(filtered_rows, release, window)
         return
     base_rows = _dedupe_observations(observations)
     if steps[-1]["action"] == "egress":
-        base_rows = metered(base_rows)
+        # 计量身份按整段分区核对，随后恢复各条规则精确的目的地准入条件。
+        base_rows = [
+            r
+            for r in metered(base_rows)
+            if r.action != "egress"
+            or not r.normalized_attributes.get("volume_kind")
+            or eligible_step(release, r)
+        ]
     rows = [o for o in base_rows if any(_matches_step(o, s) for s in steps)]
     if release in PRIVILEGE_RULES:
         rows = list(resolve_grants(rows))
@@ -260,7 +269,7 @@ def selected_sequences(observations, release, window_seconds=None):
         start = end
 
 
-def trigger_refs(trigger):
+def trigger_refs(trigger: list[_Point]) -> list[dict[str, Any]]:
     return [
         {
             "observation_id": o.observation_id,
@@ -287,15 +296,18 @@ def find_ordered_sequence_match(
     return matches[0] if matches else None
 
 
+WeakMember = tuple[str, str, datetime, str | None]
+
+
 def weak_host_contexts(
     observations: list[BehaviorObservation],
     steps: list[dict[str, object]],
-    members: list | None = None,
+    members: list[WeakMember] | None = None,
 ) -> list[dict[str, Any]]:
     """Same host without one user is context only, not a completed chain."""
     by_host: dict[str, list[BehaviorObservation]] = {}
     for observation in _dedupe_observations(observations):
-        if steps and not any(observation_matches_criteria(observation, step) for step in steps):
+        if steps and not any(_matches_step(observation, step) for step in steps):
             continue
         hosts = {
             ref.entity_id.strip()
@@ -307,10 +319,19 @@ def weak_host_contexts(
         for host in hosts:
             by_host.setdefault(host, []).append(observation)
             if members is not None:
-                users = {ref.entity_id.strip() for ref in observation.entity_refs
-                         if ref.entity_type == "user" and ref.entity_id and ref.entity_id.strip()}
-                members.append((host, observation.observation_id, observation.observed_at,
-                                next(iter(users)) if len(users) == 1 else None))
+                users = {
+                    ref.entity_id.strip()
+                    for ref in observation.entity_refs
+                    if ref.entity_type == "user" and ref.entity_id and ref.entity_id.strip()
+                }
+                members.append(
+                    (
+                        host,
+                        observation.observation_id,
+                        observation.observed_at,
+                        next(iter(users)) if len(users) == 1 else None,
+                    )
+                )
     notes: list[dict[str, Any]] = []
     for host, rows in by_host.items():
         if len(rows) < 2:
@@ -393,7 +414,7 @@ class EventSequenceOperator:
             for observation in eligible_rows(release, map(current_evidence, observations))
             if should_process_observation(rule, observation)
         ]
-        self.weak_members = []
+        self.weak_members: list[WeakMember] = []
         self.weak_contexts = weak_host_contexts(eligible, steps, self.weak_members)
         # 分页仅索引命中步骤的最小引用，跨页不复制正文，不按候选个数截断。
         for observation in eligible:
@@ -402,7 +423,7 @@ class EventSequenceOperator:
                 handle_missing_group_key(rule)
                 continue
             if release not in TRANSFER_RULES and not any(
-                observation_matches_criteria(observation, step) for step in steps
+                _matches_step(observation, step) for step in steps
             ):
                 continue
             partition = sequence_subject(observation)
@@ -427,6 +448,7 @@ class EventSequenceOperator:
                             "new_device",
                             "resource_alias",
                             "audit_issuer",
+                            "trusted_device_fingerprint",
                             "task_alias",
                             "session_instance",
                             "destination_alias",

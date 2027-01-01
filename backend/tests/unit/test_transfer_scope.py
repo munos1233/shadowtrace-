@@ -70,8 +70,9 @@ def fact(key, second, *, attest=False, **changes):
         occurred_at=signed.START + timedelta(seconds=second),
     )
     record = Record(**(fields | body | changes))
+    auth = SimpleNamespace(attest_authorization_use=attest)
     attrs = project_audit_source(
-        record.product, trusted_audit._normalized("main", record,SimpleNamespace(attest_authorization_use=attest)), verified=True
+        record.product, trusted_audit._normalized("main", record, auth), verified=True
     )
     return Observation(
         observation_id=key,
@@ -96,7 +97,14 @@ def verdict(*rows):
 @pytest.mark.parametrize("trust,expected", [("new", 74), ("unknown", 62), ("untrusted", 76)])
 def test_signed_volume_equivalence(n, trust, expected):
     uploads = [
-        fact(f"u{i}", 20 + i * 4, upload_bytes=MIB // n, destination_trust=trust) for i in range(n)
+        fact(
+            f"u{i}",
+            20 + i * 4,
+            upload_bytes=MIB // n,
+            destination_trust=trust,
+            **({"volume_kind": "delta", "transfer_ref": "tr", "part_id": f"p{i}"} if n > 1 else {}),
+        )
+        for i in range(n)
     ]
     login, read = fact("login", 0), fact("read", 10)
     result = verdict(login, read, *uploads)
@@ -104,6 +112,16 @@ def test_signed_volume_equivalence(n, trust, expected):
     assert result == verdict(*reversed(uploads), read, login)
     assert result[3]["unique_facts"] == n + 2
     assert verdict(login, read, *uploads, *uploads) == result
+    if n > 1:
+        undeclared = [
+            fact(f"u{i}", 20 + i * 4, upload_bytes=MIB // n, destination_trust=trust)
+            for i in range(n)
+        ]
+        unconfirmed = verdict(login, read, *undeclared)
+        if trust == "untrusted":
+            assert unconfirmed is None or unconfirmed[0] < expected
+        else:
+            assert unconfirmed is None
 
 
 def test_interleaving_against_exhaustive_windows():
@@ -150,7 +168,16 @@ def test_interleaving_against_exhaustive_windows():
             for i, (at, t, r, n) in enumerate(reads)
         )
         events.extend(
-            fact(f"u{i}", at, task_id=t, destination=d, upload_bytes=n)
+            fact(
+                f"u{i}",
+                at,
+                task_id=t,
+                destination=d,
+                upload_bytes=n,
+                volume_kind="delta",
+                transfer_ref=f"tr-{t}-{d}",
+                part_id=f"p{i}",
+            )
             for i, (at, t, d, n) in enumerate(uploads)
         )
         rng.shuffle(events)
@@ -174,10 +201,22 @@ def test_interleaving_against_exhaustive_windows():
 
 def test_one_byte_is_only_a_tail():
     login, read = fact("login", 0), fact("read", 10)
-    tiny = fact("u0", 20, upload_bytes=1)
+    tiny = fact("u0", 20, upload_bytes=1, volume_kind="delta", transfer_ref="tr", part_id="p0")
     assert verdict(login, read, tiny) is None
     for t in (19, 21):
-        result = verdict(login, read, fact("u1", t, upload_bytes=MIB - 1), tiny)
+        result = verdict(
+            login,
+            read,
+            fact(
+                "u1",
+                t,
+                upload_bytes=MIB - 1,
+                volume_kind="delta",
+                transfer_ref="tr",
+                part_id="p1",
+            ),
+            tiny,
+        )
         assert result and result[0] == 74
         assert result[3]["upload_window"]["reported_bytes"] == MIB
     assert tiny.action == "egress_review"
@@ -185,9 +224,11 @@ def test_one_byte_is_only_a_tail():
 
 def test_overlap_expiry_and_retries():
     login, read = fact("login", 0), fact("read", 10)
-    assert not verdict(login, read, fact("u0", 10), fact("u1", 11))
-    assert not verdict(login, read, fact("u0", 11), fact("u1", 1812))
-    assert verdict(login, read, fact("u0", 11), fact("u1", 1811))[0] == 74
+    part_a = dict(volume_kind="delta", transfer_ref="t0", part_id="a")
+    part_b = dict(volume_kind="delta", transfer_ref="t0", part_id="b")
+    assert not verdict(login, read, fact("u0", 10, **part_a), fact("u1", 11, **part_b))
+    assert not verdict(login, read, fact("u0", 11, **part_a), fact("u1", 1812, **part_b))
+    assert verdict(login, read, fact("u0", 11, **part_a), fact("u1", 1811, **part_b))[0] == 74
     meta = dict(transfer_ref="x", volume_kind="delta", part_id="a")
     first, duplicate = fact("u0", 11, **meta), fact("u1", 12, **meta)
     assert not verdict(login, read, first, duplicate)
@@ -207,7 +248,13 @@ def test_scope_conflict_and_stronger_alternative():
     login, read = fact("login", 0, action="anomalous_login", new_device=True), fact("read", 10)
     conflict = fact("u0", 12, task_id="other", upload_bytes=MIB)
     assert verdict(login, read, conflict)[3]["unique_facts"] == 2
-    result = verdict(login, read, conflict, fact("u1", 13), fact("u2", 14))
+    result = verdict(
+        login,
+        read,
+        conflict,
+        fact("u1", 13, volume_kind="delta", transfer_ref="tr", part_id="p1"),
+        fact("u2", 14, volume_kind="delta", transfer_ref="tr", part_id="p2"),
+    )
     assert result[0] == 90
     assert result[3]["scored_observation_ids"] == ["login", "read", "u1", "u2"]
 
@@ -219,7 +266,11 @@ def test_paged_shadow_uses_every_revision_and_same_proof_as_live():
     base = [fact("login", 0), fact("r1", 3, quantity=500), fact("r2", 7, quantity=500)]
 
     def compute(first):
-        rows = [*base, first, fact("u1", 15)]
+        rows = [
+            *base,
+            first,
+            fact("u1", 15, volume_kind="delta", transfer_ref="tr", part_id="p1"),
+        ]
         engine = EventSequenceOperator()
         for i in range(0, len(rows), 2):
             context = OperatorExecutionContext("lab", rows[-1].observed_at, rows[i : i + 2], [])
@@ -247,11 +298,12 @@ def test_paged_shadow_uses_every_revision_and_same_proof_as_live():
         )
         return candidate.candidate_detection_id
 
-    previous = compute(fact("u0", 11))
-    assert previous and previous == compute(fact("u0", 11))
-    assert previous != compute(fact("u0", 11, version=2))
-    assert not compute(fact("u0", 11, version=2, result="denied"))
-    assert not compute(fact("u0", 11, version=2, task_id="other"))
+    part0 = dict(volume_kind="delta", transfer_ref="tr", part_id="p0")
+    previous = compute(fact("u0", 11, **part0))
+    assert previous and previous == compute(fact("u0", 11, **part0))
+    assert previous != compute(fact("u0", 11, version=2, **part0))
+    assert not compute(fact("u0", 11, version=2, result="denied", **part0))
+    assert not compute(fact("u0", 11, version=2, task_id="other", **part0))
 
 
 def test_old_session_only_preserves_context_without_adding_resources():
@@ -272,10 +324,10 @@ def test_unrelated_task_is_background_and_cannot_replace_a_read():
     rows = [
         fact("login", 0),
         fact("r", 1, quantity=1000),
-        fact("u0", 3),
+        fact("u0", 3, volume_kind="delta", transfer_ref="tr", part_id="p0"),
         fact("r-other", 4, task_id="other"),
         fact("u-other", 5, task_id="other", upload_bytes=3),
-        fact("u1", 6),
+        fact("u1", 6, volume_kind="delta", transfer_ref="tr", part_id="p1"),
     ]
     matches = cross._matches(rows)
     assert case_risk.project(matches)[3]["scored_observation_ids"] == ["login", "r", "u0", "u1"]
@@ -351,17 +403,22 @@ def migrate(conn):
 async def test_fragmentation_and_reverse_delivery(audit_db, pieces, anomaly, score):
     await install(audit_db)
     for i in reversed(range(pieces)):
-        await upload(audit_db, i, MIB // pieces)
+        extra = (
+            {"volume_kind": "delta", "transfer_ref": "tr", "part_id": f"p{i}"}
+            if pieces > 1
+            else {}
+        )
+        await upload(audit_db, i, MIB // pieces, **extra)
         assert await cases(audit_db) == []
     await start(audit_db, anomaly=anomaly)
     (case,) = await cases(audit_db)
     assert case.risk_score == score
     assert case.baseline_state["unique_facts"] == pieces + 2
     assert set(case.baseline_state["scored_observation_ids"]) == set(case.observation_ids)
-    assert ("estimated_upload" in case.risk_reasons) == (pieces > 1)
+    assert "estimated_upload" not in case.risk_reasons
     if pieces > 1:
         proof = case.timeline[-1]["evidence"]["upload_window"]
-        assert proof["estimated"] and proof["reported_bytes"] == MIB
+        assert not proof["estimated"] and proof["reported_bytes"] == MIB
         assert len(proof["refs"]) == pieces
     if pieces == 8:
         async with audit_db() as db, db.begin():
@@ -466,7 +523,7 @@ async def test_anomaly_retains_short_signals_but_cannot_join_wrong_task(audit_db
     assert case.risk_score < 90
     assert set(case.sequence_ids) == {"account-exfil-v1", "geo-sensitive-v1"}
     assert case.baseline_state["unique_facts"] == 2
-    await upload(audit_db, 1, MIB // 2)
-    await upload(audit_db, 2, MIB // 2)
+    await upload(audit_db, 1, MIB // 2, volume_kind="delta", transfer_ref="tr", part_id="p1")
+    await upload(audit_db, 2, MIB // 2, volume_kind="delta", transfer_ref="tr", part_id="p2")
     (repaired,) = await cases(audit_db)
     assert repaired.risk_score == 90 and repaired.baseline_state["unique_facts"] == 4

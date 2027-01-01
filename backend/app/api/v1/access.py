@@ -40,6 +40,7 @@ async def get_access(principal: ReadPrincipal) -> dict[str, Any]:
         pages["incidents"] = bool(grants.read)
         pages["fleet"] = bool(grants.read)
         pages["commands"] = bool(grants.read)
+        pages["dashboard"] = bool(grants.read)
     return {
         "subject": principal.subject,
         "tenant_id": principal.tenant_id,

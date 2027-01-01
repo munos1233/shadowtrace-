@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
 import orjson
+
+from app.detection.sequences.evidence import StepRef
+from app.models.behavior_observation import BehaviorObservation
 
 IDENTITY_EXFIL_SEQUENCE_ID = "identity-exfil-v1"
 GEO_SENSITIVE_SEQUENCE_ID = "geo-sensitive-v1"
@@ -147,6 +151,15 @@ def _audit_sequence(
     )
 
 
+# 规则族 ID 稳定。旧步骤摘要仅供已签发的影子包精确匹配，在线按新步骤发布。
+GEO_SENSITIVE_SEQUENCE_V2 = _audit_sequence(
+    GEO_SENSITIVE_SEQUENCE_ID,
+    (
+        GEO_SENSITIVE_SEQUENCE_V1.sequence_steps[0],
+        {"action": "sensitive_access|bulk_read", "category": "data_access"},
+    ),
+    "异常登录后访问已确认的敏感或受限对象（包括批量读取）",
+)
 ACCOUNT_REVIEW_SEQUENCE_V1 = _audit_sequence(
     "account-transfer-review-v1",
     (
@@ -200,7 +213,7 @@ SENSITIVE_UPLOADS = (SENSITIVE_UPLOAD_SEQUENCE_V1, ANOMALOUS_BULK_V1)
 SEQUENCES = {
     r.sequence_id: r
     for r in (
-        GEO_SENSITIVE_SEQUENCE_V1,
+        GEO_SENSITIVE_SEQUENCE_V2,
         IDENTITY_EXFIL_SEQUENCE_V1,
         ACCOUNT_EXFIL_SEQUENCE_V1,
         ACCOUNT_REVIEW_SEQUENCE_V1,
@@ -254,7 +267,7 @@ TRANSFER_ACTIONS = {
 }
 
 
-def _transfer(key, description):
+def _transfer(key: str, description: str) -> SequenceRelease:
     return _audit_sequence(
         key,
         (
@@ -283,10 +296,19 @@ ALL_SEQUENCES = {
 }
 
 
+def frozen_release(sequence_id: str, digest: object) -> SequenceRelease | None:
+    if (
+        sequence_id == GEO_SENSITIVE_SEQUENCE_ID
+        and digest == GEO_SENSITIVE_SEQUENCE_V1.sequence_hash
+    ):
+        return GEO_SENSITIVE_SEQUENCE_V1
+    return ALL_SEQUENCES.get(sequence_id)
+
+
 def execution_policy(release: SequenceRelease) -> dict[str, Any]:
     policy = {
-        "version": 4,
-        "selection": "ordered-risk-frontier-v1",
+        "version": 7,
+        "selection": "task-risk-frontier-v2",
         "sequence_hash": release.sequence_hash,
         "order": "strict",
         "max_window_seconds": release.max_window_seconds,
@@ -296,7 +318,7 @@ def execution_policy(release: SequenceRelease) -> dict[str, Any]:
     }
     if any("egress" == step["action"] for step in release.sequence_steps):
         policy.update(
-            version=5,
+            estimates="non_additive",
             transfer_scope="task-resource-destination-v2",
             upload_seconds=READ_SECONDS,
             upload_threshold=LARGE_UPLOAD,
@@ -320,7 +342,7 @@ def execution_policy(release: SequenceRelease) -> dict[str, Any]:
         )
     if release in PRIVILEGE_RULES:
         policy.update(
-            version=6,
+            grant_policy=6,
             counterevidence=["reduce", "revoke"],
             signed_only=release != IDENTITY_EXFIL_SEQUENCE_V1,
             privilege_usage="signed-decision-grant-task-resource-v1",
@@ -329,7 +351,7 @@ def execution_policy(release: SequenceRelease) -> dict[str, Any]:
         )
     if release in TRANSFER_RULES:
         policy.update(
-            selection="signed-transfer-v2",
+            selection="signed-transfer-v3",
             signed=True,
             review_only=True,
             object_classes=["restricted"],
@@ -352,16 +374,18 @@ def execution_policy(release: SequenceRelease) -> dict[str, Any]:
             if release in (ORDINARY_TRANSFER, UNKNOWN_TRANSFER)
             else 0,
         )
+    if release.sequence_id == GEO_SENSITIVE_SEQUENCE_ID:
+        policy.update(object_classes=["sensitive", "restricted"], signed_read="confirmed")
     return {**policy, "policy_hash": _build_sequence_hash(policy)}
 
 
-def transfer_trust_matches(release: SequenceRelease, item: Any) -> bool:
+def transfer_trust_matches(release: SequenceRelease, item: BehaviorObservation | StepRef) -> bool:
     attrs = item.normalized_attributes
     trust = attrs.get("destination_trust", "unknown")
     new = trust == "new" or attrs.get("destination_new") is True
     # 先准入成功的分片，门槛由同范围上传窗口统一判定。
     if release == UNTRUSTED_TRANSFER:
-        return trust == "untrusted"
+        return bool(trust == "untrusted")
     if release == ORDINARY_TRANSFER:
         return new and trust in ("new", "unknown")
     if release == UNKNOWN_TRANSFER:
@@ -369,7 +393,9 @@ def transfer_trust_matches(release: SequenceRelease, item: Any) -> bool:
     return trust in ("new", "untrusted", "unknown")
 
 
-def eligible_rows(release, rows):
+def eligible_rows(
+    release: SequenceRelease, rows: Iterable[BehaviorObservation]
+) -> Iterator[BehaviorObservation]:
     # 成功的一字节尾片可补足上传总量。保留原始待核记录，单独一片绝不完成外传。
     upload = release.sequence_steps[-1]["action"] == "egress"
     for row in rows:
@@ -390,14 +416,26 @@ def eligible_rows(release, rows):
                     "normalized_attributes": {**a, "fragment_only": True},
                 }
             )
-        if eligible_step(release, row):
+        if eligible_step(release, row, defer_upload_trust=True):
             yield row
 
 
-def eligible_step(release: SequenceRelease, item: Any) -> bool:
+def eligible_step(
+    release: SequenceRelease,
+    item: BehaviorObservation | StepRef,
+    *,
+    defer_upload_trust: bool = False,
+) -> bool:
     attrs = item.normalized_attributes
     if attrs.get("audit_exception") or attrs.get("withdrawn"):
         return False
+    if release.sequence_id == GEO_SENSITIVE_SEQUENCE_ID and item.category == "data_access":
+        # 签发端的批量标记与对象密级正交。旧匿名源只承认原有的显式敏感动作。
+        if attrs.get("audit_issuer") or "object_class" in attrs:
+            return attrs.get("object_class") in ("sensitive", "restricted") and (
+                not attrs.get("audit_issuer") or attrs.get("result") == "success"
+            )
+        return item.action == "sensitive_access"
     if release in PRIVILEGE_RULES:
         if not attrs.get("audit_issuer"):
             return release == IDENTITY_EXFIL_SEQUENCE_V1
@@ -437,8 +475,12 @@ def eligible_step(release: SequenceRelease, item: Any) -> bool:
     if not attrs.get("audit_issuer") or not attrs.get("trusted_device_fingerprint"):
         return False
     if item.action == "egress":
+        # 先收齐同一传输的跨页版本。按目的地提前丢弃原凭据，会让一份改标的
+        # 重复快照冒充较晚的新上传，或掩盖同一分片的计量冲突。
+        if defer_upload_trust and attrs.get("volume_kind") in ("snapshot", "delta"):
+            return attrs.get("result") == "success"
         if release in ANOMALOUS_UNTRUSTED:
-            return (
+            return bool(
                 attrs.get("destination_trust") == "untrusted" and attrs.get("result") == "success"
             )
         return (

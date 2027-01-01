@@ -11,7 +11,17 @@ import socket
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Query, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Response,
+    status,
+)
 from sqlalchemy import exc as sa_exc
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1 import autonomy
 from app.api.v1 import schemas as s
+from app.api.v1.dashboard_scope import mark_scope
 from app.api.v1.deps import (
     RollbackServiceDep,
     _get_context_store,
@@ -682,6 +693,7 @@ def _board_scope(principal: Principal) -> board.Scope:
 @router.get("/events", response_model=s.EventListResponse)
 async def list_events(
     principal: ReadPrincipal,
+    response: Response,
     page: int = 1,
     page_size: int = 20,
     status: EventStatus | None = None,
@@ -695,7 +707,10 @@ async def list_events(
     sort_order: Literal["asc", "desc"] | None = None,
     event_service: EventService = Depends(get_event_service),
 ) -> s.EventListResponse:
+    from app.services.business_scope import scope_for
+
     scope = _board_scope(principal)
+    mark_scope(response, principal, scope_for(principal, get_settings()))
     scoped = {"probe_scope": scope} if scope is not None else {}
     result = await event_service.list_events(
         status=status,
