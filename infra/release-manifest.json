@@ -1396,7 +1396,7 @@
   {"path":"frontend/src/utils/verdictObservability.ts","sha256":"1ed7c08b5214b4b059faba04a44f1582b6c4f5056af5525cdf413f5b51089bc6","mode":"0o644","group":"source"},
   {"path":"frontend/src/vite-env.d.ts","sha256":"ae9a40f642cfdc867759e213ade170cb797d72e66d464032a1a26d2fe94eb969","mode":"0o644","group":"source"},
   {"path":"frontend/tests/components/ActionWritebackStatus.test.tsx","sha256":"3c8833041e92d6925027ef4892876e29c7ad3227c55e3fcf024b10704192f5c7","mode":"0o644","group":"tests"},
-  {"path":"frontend/tests/components/AdapterDraft.test.tsx","sha256":"b7bc8fcf35ba46b698eb24e9fc9fe647dd65881b5d53a1cfe8b8a6482e6305f9","mode":"0o644","group":"tests"},
+  {"path":"frontend/tests/components/AdapterDraft.test.tsx","sha256":"4a03b5da805625cd7f1fcb74947273785016e81d637a5f767e9e8f80fde225ff","mode":"0o644","group":"tests"},
   {"path":"frontend/tests/components/AgentActivityStrip.test.tsx","sha256":"92eea1a509ec677dee0bbe2cc9d499c790ad6a2f7a216b4aee2a5ee0b9c9d239","mode":"0o644","group":"tests"},
   {"path":"frontend/tests/components/AgentStatusPanel.test.tsx","sha256":"a3a1eab87138501cf6fa5e8013b58bf3f5509e7087cef5cf796511a5a8317bd6","mode":"0o644","group":"tests"},
   {"path":"frontend/tests/components/ApprovalActionModal.test.tsx","sha256":"fd59007584dd1cd98ad08484c3cdfae29049037a47d81260991595fb9ff8d560","mode":"0o644","group":"tests"},

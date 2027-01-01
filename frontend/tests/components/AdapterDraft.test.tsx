@@ -37,6 +37,11 @@ async function openPreview() {
   fireEvent.click(screen.getByRole("button", { name: "预览草案" }));
 }
 
+// 预览正文出现时，按钮的可访问名称可能仍包含加载图标。等待完整名称，再核验审批条件。
+async function confirmationButton() {
+  return screen.findByRole("button", { name: "确认提交审批" });
+}
+
 describe("逐事件操作目录", () => {
   afterEach(cleanup);
   beforeEach(() => {
@@ -57,7 +62,9 @@ describe("逐事件操作目录", () => {
       device_id: "external-A", operation_code: "suspend_session", target_type: "session",
       target: "sess", preview_only: true,
     });
-    fireEvent.click(screen.getByRole("button", { name: "确认提交审批" }));
+    const confirm = await confirmationButton();
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
     await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
     expect(api.draft).toHaveBeenLastCalledWith("e-1", {
       ...request, preview_only: false, preview_hash: "c".repeat(64),
@@ -74,11 +81,13 @@ describe("逐事件操作目录", () => {
     expect(await screen.findByText(/手填目标，尚无本案证据关联/)).toBeInTheDocument();
     expect(screen.getByText("证据版本 2")).toBeInTheDocument();
     expect(screen.getByText(/影响范围未知/)).toBeInTheDocument();
-    expect(screen.getByRole("button", {name: "确认提交审批"})).toBeDisabled();
+    expect(await confirmationButton()).toBeDisabled();
     fireEvent.change(screen.getByLabelText("依据"), {target: {value: "外部工单已核实"}});
     expect(screen.queryByText("确认提交审批")).toBeNull();
     fireEvent.click(screen.getByRole("button", {name: "预览草案"}));
-    fireEvent.click(await screen.findByRole("button", {name: "确认提交审批"}));
+    const confirm = await confirmationButton();
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
     await waitFor(() => expect(done).toHaveBeenCalledOnce());
     expect(api.draft.mock.calls[2][1].reason).toBe("外部工单已核实");
     expect(api.draft.mock.calls[2][1].request_id).toBe(api.draft.mock.calls[1][1].request_id);
