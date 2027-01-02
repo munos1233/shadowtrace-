@@ -208,6 +208,7 @@ class CorrelationEntry(Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     queued_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
     rebuild: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+    covered_revision: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class CorrelationProgress(Base):

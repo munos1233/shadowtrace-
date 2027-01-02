@@ -240,11 +240,12 @@ def _allow(authority, record):
     except (ValueError, OSError) as exc:
         raise HTTPException(503, "设备授权配置不可用") from exc
     if (
-        policy is None
-        or policy.tenant_id != record.tenant_id
+        (
+            policy is not None
+            and (policy.tenant_id != record.tenant_id or record.device not in policy.devices)
+        )
         or authority.tenant_id != record.tenant_id
         or record.product not in authority.products
-        or record.device not in policy.devices
         or record.device not in authority.devices
         or (record.binding and not authority.bind_sessions)
         or (record.exception and record.exception not in authority.exceptions)

@@ -50,7 +50,8 @@ services:
       - ./postgres/init-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
     networks: [data]
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "soc", "-d", "soc"]
+      # 初始化临时进程仅开放本地套接字，等待最终实例真正接受 TCP 连接。
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "soc", "-d", "soc"]
       interval: 5s
       timeout: 3s
       retries: 20

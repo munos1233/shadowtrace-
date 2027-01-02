@@ -16,7 +16,8 @@ services:
       - shadowtrace_pgdata:/var/lib/postgresql/data
       - ./postgres/init-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U shadowtrace -d shadowtrace"]
+      # 初始化临时进程仅开放本地套接字，等待最终实例真正接受 TCP 连接。
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shadowtrace", "-d", "shadowtrace"]
       interval: 5s
       timeout: 5s
       retries: 10

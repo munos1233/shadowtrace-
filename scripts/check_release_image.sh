@@ -232,6 +232,7 @@ url=$uri/release_test
   /qa/tests/unit/test_ohos_probe_{coverage,dual_calibration,fifth,observations}.py \
   /qa/tests/unit/test_{receipt_consensus,soc_operations,behavior_coverage,transfer_scope,privilege_evidence,business_audit_export,case_continuity,ordered_evidence,release_migration,p1_3_sequence_shadow,p1_4_case_workbench,p1_4_incidents,p2_cross_domain}.py \
   /qa/tests/unit/test_{asset_identity,shadow_coverage,file_activity_case}.py \
+  /qa/tests/unit/test_{orchestration_imports,session_coverage,correlation_fairness,correlation_disconnect,core_endurance}.py \
   ${frame_tests[@]+"${frame_tests[@]}"} /qa/tests/unit/test_ohos_file_audit.py \
   --deselect=tests/unit/test_ohos_probe_observations.py::test_inventory_host_restart_tls_api \
   --deselect=tests/unit/test_ohos_file_audit.py::test_file_audit_replay \

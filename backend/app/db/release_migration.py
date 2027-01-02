@@ -60,7 +60,7 @@ def verify_schema(connection: Connection, heads: tuple[str, ...], target: str) -
         ("last_success, weak_windows", "sequence_shadow_cursor"),
         ("reference_count, first_seen, last_seen", "sequence_weak_context"),
         ("cursor_id, note_id, observation_id, observed_at, user_key", "sequence_weak_member"),
-        ("observation_id, queued_at, rebuild", "correlation_entry"),
+        ("observation_id, queued_at, rebuild, covered_revision", "correlation_entry"),
         ("source_tenant_id, sampled_at, completed_at, stats", "correlation_progress"),
         ("observation_id, source_tenant_id, queued_at", "shadow_retry"),
         ("work_owner, work_due_at, work_floor, recheck_pending", "probe_incident"),

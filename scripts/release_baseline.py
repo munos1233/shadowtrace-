@@ -26,6 +26,7 @@ INPUTS = (
     "infra/docker-compose.openeuler.override.yml",
     "docs/RK3568_E2E_ACCEPTANCE.md",
     "docs/probe-autonomy.md",
+    "docs/CORE_ENDURANCE.md",
     "frontend",
     "infra/docker-compose.audit.yml",
     "infra/docker-compose.production.yml",
@@ -162,6 +163,19 @@ REQUIRED = {
     "backend/migrations/versions/0086_review_closure.py",
     "backend/migrations/versions/0087_audit_closure.py",
     "backend/migrations/versions/0088_probe_autonomy.py",
+    "backend/migrations/versions/0089_event_publication.py",
+    "backend/migrations/versions/0090_session_coverage.py",
+    "backend/tests/soak/__init__.py",
+    "backend/tests/soak/run.py",
+    "backend/tests/soak/workload.py",
+    "backend/tests/unit/test_orchestration_imports.py",
+    "backend/tests/unit/test_correlation_capacity.py",
+    "backend/tests/unit/test_session_coverage.py",
+    "backend/tests/unit/test_correlation_fairness.py",
+    "backend/tests/unit/test_correlation_disconnect.py",
+    "backend/tests/unit/test_site_model_recovery_b5.py",
+    "backend/tests/unit/test_core_endurance.py",
+    "docs/CORE_ENDURANCE.md",
     "backend/app/db/models/autonomy.py",
     "backend/app/api/v1/autonomy.py",
     "backend/app/services/fleet_circuit_breaker.py",
@@ -337,6 +351,11 @@ def main() -> None:
     parser.add_argument("--peer", type=Path, help="另一工作树的 soc 目录")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate", action="store_true", help="只显示候选摘要，供审核")
+    mode.add_argument(
+        "--verify-head",
+        action="store_true",
+        help="核对提交、暂存区和工作树并拒绝其他已跟踪改动",
+    )
     mode.add_argument("--stage", type=Path, help="校验通过后生成干净构建目录")
     args = parser.parse_args()
     from check_migration_revisions import check_revisions
@@ -353,6 +372,11 @@ def main() -> None:
         for root in roots:
             if (root / LOCK).read_text().strip() != value:
                 raise ValueError(f"源码与发行摘要不同 {root}，候选摘要 {value}")
+            if args.verify_head:
+                subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
+                subprocess.run(
+                    ["git", "diff", "--quiet", "--cached", "HEAD", "--"], cwd=root, check=True
+                )
     if args.stage:
         freeze(ROOT, files, args.stage.absolute())
     print(value)

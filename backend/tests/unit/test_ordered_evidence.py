@@ -182,7 +182,14 @@ async def history(factory, incident, device):
     with patch.object(incidents, "probe_access_policy", return_value=policy):
         return (
             await incidents.get_incident_revisions(
-                incident, SimpleNamespace(tenant_id="lab"), factory
+                incident,
+                SimpleNamespace(
+                    tenant_id="lab",
+                    subject="reader",
+                    roles=["analyst"],
+                    device_ids=frozenset([device]),
+                ),
+                factory,
             )
         )["history"]
 

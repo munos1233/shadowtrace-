@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 from sqlalchemy import (
     String,
@@ -49,6 +49,15 @@ from app.services.detection_rule_service import row_to_detection_rule_package
 SHADOW_PAGE = 256
 
 
+class ShadowStats(TypedDict, total=False):
+    processed: int
+    replayed: int
+    errors: int
+    scanned: int
+    limited_rules: int
+    first_unread: str
+
+
 def schedule_sequence_shadow(session_factory: async_sessionmaker[AsyncSession]) -> None:
     # 唤醒只作提示。工作项已随观察提交，重启和丢失通知均由数据库兜底。
     from app.services.correlation_worker import wake_worker
@@ -73,7 +82,7 @@ async def advance_shadow(
     session_factory: async_sessionmaker[AsyncSession],
     moment: datetime,
     pending: tuple[str, ...] = (),
-    progress: dict | None = None,
+    progress: dict[str, ShadowStats] | None = None,
 ) -> dict[str, int]:
     rows = list(
         await session.scalars(
@@ -136,7 +145,7 @@ async def _catch_rule(
     rule: DetectionRuleDefinition,
     now: datetime,
     pending: tuple[str, ...],
-    stats: dict | None = None,
+    stats: ShadowStats | None = None,
     *,
     replay_only=False,
 ) -> dict[str, int]:
@@ -515,7 +524,7 @@ async def _new_observations(
     rule: DetectionRuleDefinition,
     cursor: orm.SequenceShadowCursor,
     pending: tuple[str, ...],
-    stats: dict | None,
+    stats: ShadowStats | None,
 ) -> tuple[list[Any], list[Any]]:
     filters = [
         orm.BehaviorObservation.source_tenant_id == package.source_tenant_id,

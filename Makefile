@@ -739,3 +739,10 @@ ci-build:
 		"http://127.0.0.1:$(BACKEND_PORT)/api/v1/health" >/dev/null; \
 	curl --fail --show-error --silent \
 		"http://127.0.0.1:$(FRONTEND_PORT)/health" >/dev/null
+
+.PHONY: core-endurance-smoke core-endurance-24h
+core-endurance-smoke:
+	backend/.venv/bin/python -I -B backend/tests/soak/run.py --profile smoke
+
+core-endurance-24h:
+	backend/.venv/bin/python -I -B backend/tests/soak/run.py --profile soak24
