@@ -243,10 +243,12 @@ async def test_version_separation_and_restart(shadow_db, tmp_path, monkeypatch):
     restored = server.OhosProbeSessionManager(state_path=path)
     monkeypatch.setattr(server, "get_ohos_probe_session_manager", lambda: restored)
     from app.core.auth import Principal
+    from app.core.config import get_settings
 
+    roster = await connectors.list_connectors(Principal(subject="ops"), Response(), get_settings())
     item = next(
         r
-        for r in (await connectors.list_connectors(Principal(subject="ops"))).items
+        for r in roster.items
         if r.connector_id == device
     )
     assert (item.os_version, item.probe_build_version) == ("7.0.0.39", "release-9")

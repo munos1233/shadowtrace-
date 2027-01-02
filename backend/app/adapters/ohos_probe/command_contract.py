@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -25,6 +26,56 @@ STANDALONE = HOST_ISOLATION_OPERATIONS | ENDPOINT_RESPONSE_OPERATIONS | ARTIFACT
 MAX_RESULTS = 64
 # 仅收紧新模式的准入。每步保留一项回退，两项留给审计和台账持久化错误。
 SINGLE_PLANE_MAX_STEPS = (MAX_RESULTS - 2) // 2
+SPLIT_RESPONSE_STEPS = 1
+SPLIT_APP_OPS = frozenset({"ADD_APP_RUNNING_CONTROL_RULE", "DELETE_APP_RUNNING_CONTROL_RULE"})
+SPLIT_RESPONSE = SPLIT_APP_OPS | HOST_ISOLATION_OPERATIONS | ARTIFACT | {
+    "SET_DISABLE_POLICY", "COLLECT_EVIDENCE", "QUARANTINE_FILE", "RESTORE_QUARANTINED_FILE"
+}
+
+
+def split_target_denial(op: str, params: dict[str, Any]) -> str | None:
+    """对齐 3598 的 AppParams 与 CustodyParams，兼容版仍走原校验。"""
+    if op in SPLIT_APP_OPS:
+        bundle = params.get("bundleName") or params.get("bundle_name")
+        app = params.get("appId") or params.get("app_id")
+        message = params.get("controlMessage") or params.get("control_message")
+        token = params.get("tokenId")
+        if (
+            params.get("allowRunning", params.get("allow_running", False)) is not False
+            or type(token) is not int
+            or not 0 < token < 2**32
+            or not isinstance(bundle, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,256}", bundle)
+            or not _text(app, 2048)
+            or (message is not None and not _text(message, 256))
+        ):
+            return "probe_application_identity_mismatch"
+    elif op == "SET_DISABLE_POLICY":
+        if params.get("permissionName", params.get("permission_name")) not in (
+            "ohos.permission.CAMERA", "ohos.permission.MICROPHONE"
+        ):
+            return "probe_capability_unreported"
+        if type(params.get("isDisable", params.get("is_disable", True))) is not bool:
+            return "invalid_operation_params"
+    elif op == "RESTORE_QUARANTINED_FILE" and not params.get("stagingId"):
+        return "probe_capability_staging_proof_unavailable"
+    elif op == "COLLECT_EVIDENCE" and params.get("kind") == "realfile":
+        path = params.get("path")
+        if (
+            not isinstance(path, str)
+            or path.rpartition("/")[0] != "/data/service/el1/public/edr_evidence_source"
+        ):
+            return "probe_evidence_source_unsupported"
+    return None
+
+
+def _text(value: object, limit: int) -> bool:
+    if not isinstance(value, str) or not value or any(c in value for c in "\x00\r\n"):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
 
 
 def classify(operations: Any, ioc_update: Any) -> tuple[str, ...]:
@@ -57,6 +108,13 @@ def is_mixed(steps: tuple[str, ...]) -> bool:
 
 
 @dataclass(frozen=True)
+class SplitOwner:
+    epoch: int | None
+    ready: bool
+    collector_steps: int
+
+
+@dataclass(frozen=True)
 class CommandContract:
     mode: str = "compatible"
     revision: int = 0
@@ -64,6 +122,7 @@ class CommandContract:
     operations: frozenset[str] = ALL
     reason: str | None = None
     boot: str = ""
+    response_owner: SplitOwner | None = None
 
     def denial(self, op: str) -> str | None:
         if self.reason:
@@ -79,15 +138,23 @@ class CommandContract:
             raise ProbeCommandValidationError(self.reason)
         if self.mode != "compatible" and is_mixed(steps):
             raise ProbeCommandValidationError("mixed_command_owners")
-        if self.mode == "single_plane" and len(steps) > SINGLE_PLANE_MAX_STEPS:
-            raise ProbeCommandValidationError("invalid_step_count")
+        if self.mode == "single_plane":
+            limit = SINGLE_PLANE_MAX_STEPS
+            if self.response_owner:
+                limit = (
+                    self.response_owner.collector_steps
+                    if COLLECTOR.issuperset(steps)
+                    else SPLIT_RESPONSE_STEPS
+                )
+            if len(steps) > limit:
+                raise ProbeCommandValidationError("invalid_step_count")
         for op in steps:
             reason = self.denial(op)
             if reason:
                 raise ProbeCommandValidationError(reason)
 
     def summary(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "mode": self.mode,
             "revision": self.revision,
             "minimum_auth": self.minimum_auth,
@@ -97,6 +164,20 @@ class CommandContract:
             "negotiated": bool(self.boot and not self.reason),
             "operations": sorted(self.operations) if self.boot and not self.reason else [],
         }
+        # 旧端保持原摘要。分域用实际权属代次冻结审批，不纳入每次变化的采样年龄。
+        if owner := self.response_owner:
+            result["max_steps"] = (
+                owner.collector_steps if COLLECTOR.intersection(self.operations)
+                else SPLIT_RESPONSE_STEPS if self.operations else 0
+            )
+            result["max_steps_by_owner"] = {
+                "collector": owner.collector_steps,
+                "response": SPLIT_RESPONSE_STEPS,
+            }
+            result["response_owner"] = {
+                "sa": 3598, "approval": "device_grant", "epoch": owner.epoch, "ready": owner.ready
+            }
+        return result
 
 
 LEGACY = CommandContract()
@@ -158,6 +239,16 @@ def negotiate(did: str, device: Any, *, now: datetime | None = None) -> CommandC
     disposition = getattr(device, "disposition_json", None)
     caps = disposition.get("operationCapabilities") if isinstance(disposition, dict) else None
     declared = isinstance(caps, dict) and "commandRouting" in caps
+    coverage = getattr(device, "collection_coverage", None)
+    uplink = coverage.get("uplink") if isinstance(coverage, dict) else None
+    primary = uplink.get("primaryGateway") if isinstance(uplink, dict) else None
+    # 三域主网关缺少响应域声明，不能按旧版单进程设备签发。
+    if isinstance(primary, dict) and primary.get("observerLive") is True and (
+        not isinstance(caps, dict) or "responseOwner" not in caps
+    ):
+        return blocked("probe_command_contract_missing")
+    if isinstance(caps, dict) and "responseOwner" in caps and not declared:
+        return blocked("probe_command_contract_missing")
     if not declared and policy.mode != "single_plane":
         return policy
     heartbeat = getattr(device, "heartbeat_received_at", None)
@@ -189,8 +280,41 @@ def negotiate(did: str, device: Any, *, now: datetime | None = None) -> CommandC
         or len(set(supported)) != len(supported)
     ):
         return blocked("probe_command_contract_invalid")
+    operations = frozenset(supported)
+    split = None
+    if "responseOwner" in caps or "maxStepsByOwner" in routing:
+        owner = caps.get("responseOwner")
+        if (
+            not isinstance(owner, dict)
+            or type(owner.get("sa")) is not int
+            or owner["sa"] != 3598
+            or owner.get("approval") != "device_grant"
+            or type(owner.get("ready")) is not bool
+        ):
+            return blocked("probe_command_contract_invalid")
+        # 旧 3598 没有分域上限字段，仍只允许单步响应。新声明只能收紧本机上限。
+        epoch = owner.get("epoch")
+        collector_steps = SINGLE_PLANE_MAX_STEPS
+        if "epoch" in owner or "maxStepsByOwner" in routing:
+            if type(epoch) is not int or not 0 <= epoch < 2**63 or (owner["ready"] and not epoch):
+                return blocked("probe_command_contract_invalid")
+        if "maxStepsByOwner" in routing:
+            limits = routing["maxStepsByOwner"]
+            if (
+                not isinstance(limits, dict)
+                or set(limits) != {"collector", "response"}
+                or type(limits["collector"]) is not int
+                or not 1 <= limits["collector"] <= SINGLE_PLANE_MAX_STEPS
+                or type(limits["response"]) is not int
+                or limits["response"] != SPLIT_RESPONSE_STEPS
+            ):
+                return blocked("probe_command_contract_invalid")
+            collector_steps = limits["collector"]
+        split = SplitOwner(epoch, owner["ready"], collector_steps)
+        operations &= COLLECTOR | SPLIT_RESPONSE if split.ready else COLLECTOR
     return CommandContract(
-        policy.mode, policy.revision, policy.minimum_auth, frozenset(supported), boot=device.boot_id
+        policy.mode, policy.revision, policy.minimum_auth, operations,
+        boot=device.boot_id, response_owner=split,
     )
 
 
@@ -218,7 +342,10 @@ def preflight(did: str, device: Any, operations: Any, ioc_update: Any) -> Comman
         for item in operations or []:
             # 按实际将被签发的参数校验，避免外层参数与规范化目标不一致。
             name = item["op"].strip()
-            normalized = validate_and_normalize_operation(name, item.get("params", {}))
+            params = item.get("params", {})
+            if contract.response_owner and (reason := split_target_denial(name, params)):
+                raise ProbeCommandValidationError(reason)
+            normalized = validate_and_normalize_operation(name, params)
             reason = target_capability_denial(catalog, name, normalized["params"])
             if reason:
                 raise ProbeCommandValidationError(reason)

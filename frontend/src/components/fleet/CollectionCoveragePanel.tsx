@@ -583,7 +583,11 @@ export default function CollectionCoveragePanel({ view }: { view: CollectionCove
         <span>SOC 接收 {date(view.received_at_ms)}</span>
         {view.sampled_at_ms != null && <span>设备采样 {date(view.sampled_at_ms)}</span>}
       </Space>
-      {view.heartbeat_freshness === "stale" && (
+      {view.collector_unavailable ? (
+        <Alert type="warning" message={view.received_at_ms == null
+          ? "网关在线，尚未收到采集快照。"
+          : "网关在线，采集快照暂不可用。以下采集范围和状态来自上次快照。"} />
+      ) : view.heartbeat_freshness === "stale" && (
         <Alert type="warning" message="设备已离线或覆盖心跳超时。以下为上一份覆盖快照。" />
       )}
       {view.clock_untrusted && <Alert type="warning" message="设备时钟与 SOC 偏差过大，源数据年龄暂无法判定。" />}

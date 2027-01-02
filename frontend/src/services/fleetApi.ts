@@ -457,6 +457,7 @@ export interface CollectionCoverage extends DeliveryMetrics {
   sampled_at_ms: number | null;
   received_at_ms: number | null;
   heartbeat_freshness: string;
+  collector_unavailable?: boolean;
   clock_untrusted: boolean;
   sources_truncated: boolean;
   sources: SourceCoverage[];

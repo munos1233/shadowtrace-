@@ -767,6 +767,8 @@ def build_command_frame(
         raise ProbeCommandValidationError("invalid_command_id")
     if operations is not None and (not isinstance(operations, list) or len(operations) > 64):
         raise ProbeCommandValidationError("invalid_operations")
+    from .command_contract import LEGACY, classify, split_target_denial
+
     norm_ops: list[dict[str, Any]] = []
     for item in operations or []:
         if not isinstance(item, dict):
@@ -774,7 +776,12 @@ def build_command_frame(
         op_name = str(item.get("op") or "").strip()
         if op_name in HOST_ISOLATION_OPERATIONS and "params" in item and not isinstance(item["params"], dict):
             raise ProbeCommandValidationError(f"{op_name} requires empty object params")
-        op_params = item.get("params") if isinstance(item.get("params"), dict) else {}
+        raw_params = item.get("params")
+        op_params = raw_params if isinstance(raw_params, dict) else {}
+        # 旧模式允许缺省布尔值。分域在归一化之前核对原始目标，不能把非法值替换成写操作。
+        if contract and contract.response_owner:
+            if reason := split_target_denial(op_name, op_params):
+                raise ProbeCommandValidationError(reason)
         norm_ops.append(validate_and_normalize_operation(op_name, op_params))
 
     if any(item["op"] in HOST_ISOLATION_OPERATIONS for item in norm_ops) and (
@@ -798,9 +805,11 @@ def build_command_frame(
         raise ProbeCommandValidationError("COMMAND must contain non-empty operations or iocUpdate")
 
     # 协商只限制许可的组合，不改 v1 业务对象、步骤次序、签名材料或线上字段。
-    from .command_contract import LEGACY, classify
-
     (contract or LEGACY).check(classify(norm_ops, norm_ioc))
+    if contract and contract.response_owner:
+        for operation in norm_ops:
+            if reason := split_target_denial(operation["op"], operation["params"]):
+                raise ProbeCommandValidationError(reason)
     if contract and contract.mode == "single_plane" and not token:
         raise ProbeCommandValidationError("probe_command_contract_unverified")
     ts = timestamp_ms if isinstance(timestamp_ms, int) and timestamp_ms > 0 else int(time.time() * 1000)

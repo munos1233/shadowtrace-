@@ -10,7 +10,7 @@ from app.adapters.ohos_probe.command import (
     IOC_UPDATE_OPERATION,
 )
 
-from .command_contract import negotiate
+from .command_contract import negotiate, split_target_denial
 from .network_evidence import RECENT_SAMPLE_MS, network_snapshot
 
 OPERATIONS = ALLOWED_PROBE_OPERATIONS | {IOC_UPDATE_OPERATION}
@@ -138,6 +138,8 @@ def target_capability_denial(catalog: dict, op: str, parameters: Any) -> str | N
             )
         if sensor not in catalog["privacy_targets"]:
             return "probe_capability_unreported"
+    if mapping(catalog.get("command_contract")).get("response_owner"):
+        return split_target_denial(op, params)
     return None
 
 

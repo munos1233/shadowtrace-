@@ -19,13 +19,21 @@ from app.adapters.ohos_probe.command import (
 )
 from app.adapters.ohos_probe.command_contract import ALL, LEGACY, classify, negotiate, preflight
 from app.adapters.ohos_probe.evidence_transfer import EvidenceTransferError
-from app.adapters.ohos_probe.operation_catalog import operation_catalog
+from app.adapters.ohos_probe.operation_catalog import operation_catalog, target_capability_denial
 from app.adapters.ohos_probe.server import DeviceSessionRecord, OhosProbeSessionManager
 
 ENV = "OHOS_PROBE_COMMAND_POLICIES"
 BOOT = "11111111-2222-3333-4444-555555555555"
 MUTE = {"op": "SET_MUTE_POLICY", "params": {"callerType": "CAMERA", "isMute": True}}
 WATCH = {"op": "UPDATE_WATCH_DIRS", "params": {"mode": "ADD", "dirs": ["/data/local/tmp"]}}
+CAMERA, MIC = (
+    {
+        "op": "SET_DISABLE_POLICY",
+        "params": {"permissionName": "ohos.permission." + sensor, "isDisable": True},
+    }
+    for sensor in ("CAMERA", "MICROPHONE")
+)
+LIMITS = {"collector": 31, "response": 1}
 
 
 def configure(monkeypatch, mode="single_plane", revision=1, auth="v1_hmac"):
@@ -54,6 +62,161 @@ def record():
         ioc_version="builtin-2026.11",
         collection_coverage={"fileWatch": {"available": True}},
     )
+
+
+def split_record(*, legacy=False):
+    session = record()
+    session.disposition_json["live"].update(microphoneDisabled=False, privacyReadbackAgeMs=50)
+    caps = session.disposition_json["operationCapabilities"]
+    caps["responseOwner"] = {"sa": 3598, "approval": "device_grant", "ready": True}
+    if not legacy:
+        caps["responseOwner"]["epoch"] = 7
+        caps["commandRouting"]["maxStepsByOwner"] = dict(LIMITS)
+    return session
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_split_limits_preserve_collector_and_old_single_plane(monkeypatch, legacy):
+    configure(monkeypatch)
+    session = split_record(legacy=legacy)
+    contract = preflight(DEVICE, session, [CAMERA], None)
+    assert contract.summary()["max_steps_by_owner"] == LIMITS
+    assert preflight(DEVICE, session, [WATCH] * 30, {}) == contract
+    with pytest.raises(ProbeCommandValidationError, match="invalid_step_count"):
+        preflight(DEVICE, session, [CAMERA, MIC], None)
+    with pytest.raises(ProbeCommandValidationError, match="invalid_step_count"):
+        build_command_frame(
+            command_id="blocked", operations=[CAMERA, MIC], token=TOKEN, contract=contract
+        )
+    with pytest.raises(ProbeCommandValidationError, match="mixed_command_owners"):
+        preflight(DEVICE, session, [WATCH, CAMERA], None)
+    assert not contract.operations.intersection({"KILL_NATIVE_PROCESS", "SET_MUTE_POLICY"})
+    session.disposition_json["operationCapabilities"]["responseOwner"]["ready"] = False
+    assert preflight(DEVICE, session, [WATCH], {}).operations == {
+        "TRIGGER_BASELINE", "UPDATE_IOC_RULES", "UPDATE_WATCH_DIRS"
+    }
+    for op in ("READ_EVIDENCE_CHUNK", "RECLAIM_EVIDENCE", CAMERA["op"]):
+        assert negotiate(DEVICE, session).denial(op)
+    single = record()
+    single.disposition_json["live"]["microphoneDisabled"] = False
+    assert preflight(DEVICE, single, [CAMERA, MIC], None).summary()["max_steps"] == 31
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("maxStepsByOwner", None),
+        ("maxStepsByOwner", {**LIMITS, "collector": 0}),
+        ("maxStepsByOwner", {**LIMITS, "collector": 32}),
+        ("maxStepsByOwner", {**LIMITS, "response": 2}),
+        ("maxStepsByOwner", {**LIMITS, "response": True}),
+        ("maxStepsByOwner", {"response": 1}),
+        ("maxStepsByOwner", {**LIMITS, "extra": 1}),
+        ("epoch", True), ("epoch", 0), ("epoch", -1), ("epoch", 2**63),
+        ("sa", 3599), ("ready", 1), ("approval", "unknown"),
+    ],
+)
+def test_bad_split_declaration_fails_closed(monkeypatch, field, value):
+    configure(monkeypatch)
+    session = split_record()
+    caps = session.disposition_json["operationCapabilities"]
+    caps["commandRouting" if field == "maxStepsByOwner" else "responseOwner"][field] = value
+    assert negotiate(DEVICE, session).reason == "probe_command_contract_invalid"
+
+
+@pytest.mark.asyncio
+async def test_split_freeze_includes_epoch_and_limits(monkeypatch):
+    configure(monkeypatch)
+    session = split_record()
+    caps = session.disposition_json["operationCapabilities"]
+
+    async def freeze():
+        return await target_version(None, DEVICE, session, "GET_HOST_ISOLATION", {})
+
+    first = await freeze()
+    caps["responseOwner"]["ageMs"] = 15
+    assert first and await freeze() == first
+    caps["responseOwner"]["epoch"] += 1
+    second = await freeze()
+    assert second != first
+    caps["commandRouting"]["maxStepsByOwner"]["collector"] = 2
+    assert await freeze() != second
+    assert preflight(DEVICE, session, [WATCH], {}).summary()["max_steps_by_owner"]["collector"] == 2
+    with pytest.raises(ProbeCommandValidationError, match="invalid_step_count"):
+        preflight(DEVICE, session, [WATCH, WATCH], {})
+    del caps["responseOwner"]
+    assert negotiate(DEVICE, session).reason == "probe_command_contract_invalid"
+    caps["responseOwner"] = {"sa": 3598, "ready": True, "approval": "device_grant"}
+    assert negotiate(DEVICE, session).reason == "probe_command_contract_invalid"
+    del caps["commandRouting"]
+    monkeypatch.delenv(ENV)
+    assert negotiate(DEVICE, session).reason == "probe_command_contract_missing"
+
+
+def test_split_parameter_checks_preview_preflight_and_frame(monkeypatch):
+    configure(monkeypatch)
+    session = split_record()
+    caps = session.disposition_json["operationCapabilities"]
+    caps["endpointRecoveryPending"] = False
+    caps["endpoint"] = {
+        "checkedAtMs": time.time_ns() // 1_000_000, "inboxRestore": True, "stagingProofV1": True,
+        "evidenceStaging": True, "evidenceRead": True, "evidenceReclaim": True,
+    }
+    session.disposition_json["live"].update(
+        runningControls=[{"userId": 100, "appIds": []}], appTokenBinding=True
+    )
+    contract = negotiate(DEVICE, session)
+    catalog = operation_catalog(session)
+    app = {"appId": "app_signature", "tokenId": 15, "bundleName": "org.app", "userId": 100}
+    restore = {
+        "sha256": "a" * 64, "quarantineId": "b" * 64,
+        "path": "/data/service/el1/public/edr_probe_response/inbox/sample",
+    }
+    source = "/data/service/el1/public/edr_evidence_source/"
+    for op, params in (
+        ("ADD_APP_RUNNING_CONTROL_RULE", dict(app, allowRunning=True)),
+        ("ADD_APP_RUNNING_CONTROL_RULE", dict(app, allowRunning="false")),
+        ("SET_DISABLE_POLICY", dict(CAMERA["params"], isDisable=0)),
+        ("DELETE_APP_RUNNING_CONTROL_RULE", dict(app, bundleName="org.app.双")),
+        ("ADD_APP_RUNNING_CONTROL_RULE", dict(app, appId="a" * 2049)),
+        ("ADD_APP_RUNNING_CONTROL_RULE", dict(app, controlMessage="限" * 86)),
+        ("RESTORE_QUARANTINED_FILE", restore),
+        ("COLLECT_EVIDENCE", {"kind": "realfile", "path": "/data/local/tmp/test"}),
+        ("COLLECT_EVIDENCE", {"kind": "realfile", "path": source + "nested/test"}),
+    ):
+        reason = target_capability_denial(catalog, op, {"parameters": params})
+        assert reason, (op, params)
+        ops = [{"op": op, "params": params}]
+        with pytest.raises(ProbeCommandValidationError, match=reason):
+            preflight(DEVICE, session, ops, None)
+        with pytest.raises(ProbeCommandValidationError, match=reason):
+            build_command_frame(command_id="deny", operations=ops, token=TOKEN, contract=contract)
+        assert build_command_frame(command_id="legacy", operations=ops, token=TOKEN)
+    for op, params in (
+        ("ADD_APP_RUNNING_CONTROL_RULE", app),
+        ("DELETE_APP_RUNNING_CONTROL_RULE", dict(app, controlMessage="限" * 85)),
+        ("RESTORE_QUARANTINED_FILE", dict(restore, stagingId="c" * 64)),
+        ("COLLECT_EVIDENCE", {"kind": "realfile", "path": source + "test"}),
+        ("COLLECT_EVIDENCE", {"kind": "processes"}),
+    ):
+        assert not target_capability_denial(catalog, op, {"parameters": params})
+        ops = [{"op": op, "params": params}]
+        assert preflight(DEVICE, session, ops, None) == contract
+        assert build_command_frame(command_id="ok", operations=ops, token=TOKEN, contract=contract)
+
+
+def test_primary_cannot_fall_back_to_single_process(monkeypatch):
+    configure(monkeypatch)
+    session = split_record()
+    session.collection_coverage["uplink"] = {"primaryGateway": {"sa": 3597, "observerLive": True}}
+    caps = session.disposition_json["operationCapabilities"]
+    caps["commandRouting"]["operations"] = [CAMERA["op"]]
+    assert negotiate(DEVICE, session).summary()["max_steps"] == 1
+    del caps["responseOwner"], caps["commandRouting"]["maxStepsByOwner"]
+    assert negotiate(DEVICE, session).reason == "probe_command_contract_missing"
+    del caps["commandRouting"]
+    monkeypatch.delenv(ENV)
+    assert negotiate(DEVICE, session).reason == "probe_command_contract_missing"
 
 
 def test_rollout_and_no_implicit_downgrade(monkeypatch):

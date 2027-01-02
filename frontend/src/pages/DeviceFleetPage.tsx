@@ -380,6 +380,7 @@ function healthReason(reason: string) {
     case "historical_only": return "仅保留历史记录，时间为最近归档";
     case "no_contact_history": return "已注册，未找到接入记录";
     case "tcp_disconnected": return "TCP 连接已断开";
+    case "collector_unavailable": return "网关已上报心跳，采集快照暂不可用";
     case "heartbeat_stale": return "心跳已过期";
     case "heartbeat_not_reported": return "心跳未上报或时间未知";
     case "clock_untrusted": return "设备时钟异常";

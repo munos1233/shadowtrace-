@@ -247,6 +247,74 @@ def _counter(value: Any) -> int:
     return value if type(value) is int and 0 <= value < 2**63 else 0
 
 
+def _primary_gateway(coverage: dict[str, Any]) -> dict[str, Any]:
+    uplink = coverage.get("uplink")
+    gateway = uplink.get("primaryGateway") if isinstance(uplink, dict) else None
+    return gateway if isinstance(gateway, dict) else {}
+
+
+def _gateway_heartbeat_late(
+    session: DeviceSessionRecord, boot: str, observer: str, coverage: dict[str, Any]
+) -> bool:
+    # 第一个水位按内核启动实例排序，不依赖网关进程寿命。旧网关没有这个扩展。
+    same_boot = session.boot_id == boot
+    prior = _primary_gateway(session.collection_coverage)
+    floor = _counter(prior.get("sampledBootUs")) if same_boot else 0
+    if "primaryGateway" not in coverage.get("uplink", {}):
+        return bool(floor)
+    gateway = _primary_gateway(coverage)
+    live = gateway.get("observerLive")
+    if type(live) is not bool or (
+        "sa" in gateway and (type(gateway["sa"]) is not int or gateway["sa"] != 3597)
+    ):
+        return True
+    if live and not observer:
+        return True
+    if not floor and "sampledBootUs" not in gateway and "instance" not in gateway:
+        return False
+    instance = gateway.get("instance")
+    if (
+        gateway.get("sa") != 3597 or not isinstance(instance, str) or not 1 <= len(instance) <= 31
+        or _counter(gateway.get("sampledBootUs")) <= floor
+    ):
+        return True
+    return live and (
+        observer == instance
+        or not _counter(coverage.get("sourceHealth", {}).get("sampledSteadyMs"))
+    )
+
+
+def _transport_only(session: DeviceSessionRecord, boot: str, uplink: dict[str, Any]) -> None:
+    # 只有内核换代才能在缺少采集快照时作废旧启动。旧版降级帧顶层的观察者其实是网关。
+    if boot and boot != session.boot_id:
+        if session.boot_id:
+            session.retired_instances.append((session.boot_id, ""))
+            del session.retired_instances[:-_RETIRED_INSTANCES]
+        session.boot_id = boot
+        session.process_observer_id = ""
+        session.collection_coverage = {}
+        session.collection_coverage_received_at_ms = None
+        session.ioc_version = session.ioc_trust_state = session.last_inventory_scan_id = ""
+        session.inventory_queue_deadline_ms = 0
+        session.inventory_diagnostics = {}
+        session.stats_json = {}
+        session.event_bus_dropped_total = session.event_bus_dropped_increase = 0
+        session.disposition_json = {}
+    # 保留最后一次真实采样的时钟、来源和历史结果，不续期读回、不授予新执行资格。
+    session.collection_coverage = {**session.collection_coverage, "uplink": uplink}
+    session.heartbeat_received_at = None
+    session.routing_authenticated = False
+    previous = session.disposition_json
+    history = ("lastCommandId", "lastCommandMs", "lastAllSucceeded", "lastOperator")
+    session.disposition_json = {
+        **{k: previous[k] for k in history if k in previous},
+        "socConnected": True,
+        "operationCapabilities": {
+            "commandRouting": {"version": 1, "mode": "single_plane", "operations": []}
+        },
+    }
+
+
 def _heartbeat_is_late(
     session: DeviceSessionRecord, boot: str, observer: str, coverage: dict[str, Any], now_ms: int
 ) -> bool:
@@ -827,7 +895,9 @@ class OhosProbeSessionManager:
                 conn_token=conn_token,
                 peer_address=peer_address,
             )
-            if result.get("status") == "ok" and not result.get("stale"):
+            if result.get("status") == "ok" and not (
+                result.get("stale") or result.get("transport_only")
+            ):
                 await self._reconcile_ioc(str(result.get("device_id") or ""))
             return result
         if msg_type == "SECURITY_EVENT":
@@ -953,12 +1023,24 @@ class OhosProbeSessionManager:
         async with self._lock:
             session = self._sessions[device_id]
             # 注册连接已更新在线状态。旧包不能延长处置能力、复核和采集状态的有效期。
-            if self._conn_tokens.get(device_id) != conn_token or _heartbeat_is_late(
-                session, boot, observer, coverage, now_ms
+            transport_only = _primary_gateway(coverage).get("observerLive") is False
+            stale = {"status": "ok", "msg_type": "HEARTBEAT", "device_id": device_id, "stale": True}
+            if self._conn_tokens.get(device_id) != conn_token or _gateway_heartbeat_late(
+                session, boot, observer, coverage
             ):
+                return stale
+            if transport_only:
+                if (session.boot_id and not boot) or (boot, "") in session.retired_instances:
+                    return stale
+                _transport_only(session, boot, coverage["uplink"])
+                self._mark_state_dirty_locked()
+                self._maybe_persist_locked(now_ms)
                 return {
-                    "status": "ok", "msg_type": "HEARTBEAT", "device_id": device_id, "stale": True,
+                    "status": "ok", "msg_type": "HEARTBEAT", "device_id": device_id,
+                    "transport_only": True,
                 }
+            if _heartbeat_is_late(session, boot, observer, coverage, now_ms):
+                return stale
             same_instance = (session.boot_id, session.process_observer_id) == (boot, observer)
             if session.boot_id and not same_instance:
                 retired = "" if session.boot_id != boot else session.process_observer_id

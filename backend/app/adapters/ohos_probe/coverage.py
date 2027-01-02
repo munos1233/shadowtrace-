@@ -582,7 +582,14 @@ def _gap_storage(uplink: dict) -> dict | None:
     return stats
 
 
-def coverage_view(raw: dict, *, connected: bool, received_at_ms: int | None, now_ms: int) -> dict:
+def collector_unavailable(raw: dict[str, Any]) -> bool:
+    # 仅主网关明确报告的失联影响采集。对照网关、单域及旧版不参与判断。
+    return _object(_object(raw.get("uplink")).get("primaryGateway")).get("observerLive") is False
+
+
+def coverage_view(
+    raw: dict[str, Any], *, connected: bool, received_at_ms: int | None, now_ms: int
+) -> dict[str, Any]:
     """时间戳来自探针。判定心跳是否过期只使用 SOC 接收时间。"""
     source_health = _object(raw.get("sourceHealth"))
     reported = _object(source_health.get("sources"))
@@ -591,9 +598,12 @@ def coverage_view(raw: dict, *, connected: bool, received_at_ms: int | None, now
     audit = _audit_view(_object(raw.get("auditActivity")))
     sampled = epoch_ms(source_health.get("sampledAtMs"))
     heartbeat_age = max(0, now_ms - received_at_ms) if received_at_ms is not None else None
+    unavailable = connected and collector_unavailable(raw)
     if not raw:
         heartbeat = "not_reported"
-    elif not connected or (heartbeat_age is not None and heartbeat_age > HEARTBEAT_STALE_MS):
+    elif unavailable or not connected or (
+        heartbeat_age is not None and heartbeat_age > HEARTBEAT_STALE_MS
+    ):
         heartbeat = "stale"
     else:
         heartbeat = "fresh" if heartbeat_age is not None else "age_unknown"
@@ -674,6 +684,7 @@ def coverage_view(raw: dict, *, connected: bool, received_at_ms: int | None, now
         "received_at_ms": received_at_ms,
         "sampled_at_ms": sampled,
         "heartbeat_freshness": heartbeat,
+        "collector_unavailable": unavailable,
         "clock_offset_ms": skew,
         "clock_untrusted": clock_untrusted,
         "sources_truncated": source_health.get("truncated") is True or len(reported) > 48,
@@ -879,13 +890,17 @@ def online_status(view: dict[str, Any], *, connected: bool) -> dict[str, Any]:
         return {"status": "offline", "reasons": ["tcp_disconnected"]}
     reasons: list[str] = []
     heartbeat = view.get("heartbeat_freshness")
-    if heartbeat == "stale":
+    if view.get("collector_unavailable"):
+        # 原采集快照仍可查阅。只报一条失联，避免重复列出每个过期来源。
+        reasons.append("collector_unavailable")
+    elif heartbeat == "stale":
         reasons.append("heartbeat_stale")
     elif heartbeat in ("not_reported", "age_unknown"):
         reasons.append("heartbeat_not_reported")
     if view.get("clock_untrusted"):
         reasons.append("clock_untrusted")
-    for row in view.get("sources", []):
+    current_sources = [] if view.get("collector_unavailable") else view.get("sources", [])
+    for row in current_sources:
         if not isinstance(row, dict):
             continue
         if row.get("freshness") == "stale":

@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../src/services/apiClient";
+import CollectionCoveragePanel from "../../src/components/fleet/CollectionCoveragePanel";
 import DeviceFleetPage from "../../src/pages/DeviceFleetPage";
 import * as fleetApi from "../../src/services/fleetApi";
 import type { AuditScope, CollectionCoverage, InventoryDetail } from "../../src/services/fleetApi";
@@ -389,6 +390,38 @@ describe("DeviceFleetPage", () => {
     expect(degraded.getByText("设备时钟异常")).toBeVisible();
     expect(degraded.getByText(new Date(sampled).toLocaleString())).toBeVisible();
     expect(within(screen.getByText("离线").closest("tr")!).getByText("TCP 连接已断开")).toBeVisible();
+  });
+
+  it("区分主网关在线和采集未恢复，刷新后只显示当前状态", async () => {
+    vi.mocked(fleetApi.listConnectors).mockResolvedValueOnce([{
+      connector_id: "board-a", source_product: "ohos_probe", display_name: "Board A",
+      status: "degraded", health: "degraded", capabilities: {},
+      health_reasons: ["collector_unavailable"],
+    }]);
+    render(<DeviceFleetPage />);
+    expect(await screen.findByText("网关已上报心跳，采集快照暂不可用")).toBeVisible();
+    expect(screen.getByText(/异常设备 1 台/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /刷\s*新/ }));
+    expect(await screen.findByText("在线")).toBeVisible();
+    expect(screen.queryByText(/采集快照暂不可用/)).toBeNull();
+    expect(screen.getByText(/异常设备 0 台/)).toBeVisible();
+  });
+
+  it("覆盖详情分别展示首次等待、历史采集快照和恢复，不误报离线", () => {
+    const pending = { ...coverage, heartbeat_freshness: "stale", collector_unavailable: true };
+    const { rerender } = render(<CollectionCoveragePanel view={{
+      ...pending, received_at_ms: null, sampled_at_ms: null, sources: [],
+      file_watch: null, audit_activity: null,
+    }} />);
+    expect(screen.getByText("网关在线，尚未收到采集快照。")).toBeVisible();
+    rerender(<CollectionCoveragePanel view={pending} />);
+    expect(screen.getByText(/网关在线，采集快照暂不可用/)).toBeVisible();
+    expect(screen.queryByText(/设备已离线或覆盖心跳超时/)).toBeNull();
+    rerender(<CollectionCoveragePanel view={coverage} />);
+    expect(screen.getByText("覆盖快照 · 新鲜")).toBeVisible();
+    expect(screen.queryByText(/网关在线/)).toBeNull();
+    rerender(<CollectionCoveragePanel view={{ ...coverage, heartbeat_freshness: "stale" }} />);
+    expect(screen.getByText(/设备已离线或覆盖心跳超时/)).toBeVisible();
   });
 
   it("names the protected spool channel and does not call a confirmed gap a current outage", async () => {

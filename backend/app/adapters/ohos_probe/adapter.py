@@ -24,12 +24,14 @@ from app.adapters.ohos_probe.command import (
     validate_and_normalize_ioc_update,
     validate_and_normalize_operation,
 )
-from app.adapters.ohos_probe.translator import build_source_alert
+from app.adapters.ohos_probe.coverage import collector_unavailable
 from app.adapters.ohos_probe.operation_catalog import OPERATIONS, operation_catalog
 from app.adapters.ohos_probe.server import (
+    DeviceSessionRecord,
     OhosProbeSessionManager,
     get_ohos_probe_session_manager,
 )
+from app.adapters.ohos_probe.translator import build_source_alert
 from app.adapters.source.base import BaseSourceAdapter, SourceEvidencePage, SourcePage
 from app.db import models as orm
 from app.db.session import get_session_factory
@@ -113,6 +115,24 @@ def _command_body(
     if op_name not in ALLOWED_PROBE_OPERATIONS:
         raise ProbeCommandValidationError(f"unsupported probe operation: {op_name}")
     return [{"op": op_name, "params": flat}], None
+
+
+def _connector_status(device: DeviceSessionRecord) -> ConnectorStatus:
+    if not device.connected:
+        return ConnectorStatus.OFFLINE
+    if collector_unavailable(device.collection_coverage):
+        return ConnectorStatus.DEGRADED
+    return ConnectorStatus.ONLINE
+
+
+def _adapter_health(manager: OhosProbeSessionManager) -> ConnectorStatus:
+    status = ConnectorStatus.OFFLINE
+    for device in manager.list_sessions():
+        if device.connected:
+            status = _connector_status(device)
+            if status == ConnectorStatus.DEGRADED:
+                break
+    return status
 
 
 class OhosProbeSourceAdapter(BaseSourceAdapter):
@@ -207,7 +227,7 @@ class OhosProbeSourceAdapter(BaseSourceAdapter):
                     source_product="ohos_edr_probe",
                     display_name=f"OpenHarmony Probe ({sess.device_id})",
                     device_type="openharmony_standard_l2",
-                    status=ConnectorStatus.ONLINE if sess.connected else ConnectorStatus.OFFLINE,
+                    status=_connector_status(sess),
                     capabilities={
                         ConnectorCapability.LOG_INGESTION: CapabilityState.SUPPORTED,
                         ConnectorCapability.QUERY: CapabilityState.UNSUPPORTED,
@@ -225,10 +245,7 @@ class OhosProbeSourceAdapter(BaseSourceAdapter):
         return items
 
     async def health_check(self) -> ConnectorStatus:
-        sessions = self._sessions.list_sessions()
-        if any(session.connected for session in sessions):
-            return ConnectorStatus.ONLINE
-        return ConnectorStatus.OFFLINE
+        return _adapter_health(self._sessions)
 
     async def list_evidence_records(
         self,
@@ -390,10 +407,7 @@ class OhosProbeDispositionAdapter(BaseDispositionAdapter):
             return DispositionReceipt.model_validate(row, from_attributes=True) if row else None
 
     async def health_check(self) -> ConnectorStatus:
-        sessions = self._sessions.list_sessions()
-        if any(session.connected for session in sessions):
-            return ConnectorStatus.ONLINE
-        return ConnectorStatus.OFFLINE
+        return _adapter_health(self._sessions)
 
 
 __all__ = [

@@ -118,6 +118,40 @@ async def test_old_approval_after_policy_switch(dispatch_db, certificates, monke
 
 
 @pytest.mark.asyncio
+async def test_approved_response_cannot_cross_owner_epoch(dispatch_db, certificates, monkeypatch):
+    db, key = dispatch_db, "response-epoch"
+    manager = OhosProbeSessionManager()
+    monkeypatch.setattr(
+        "app.adapters.ohos_probe.server.get_ohos_probe_session_manager", lambda: manager
+    )
+    _policy(monkeypatch, 7)
+    heartbeat = _heartbeat()
+    caps = heartbeat["disposition"]["operationCapabilities"]
+    caps["commandRouting"]["maxStepsByOwner"] = {"collector": 31, "response": 1}
+    caps["responseOwner"] = {"sa": 3598, "approval": "device_grant", "ready": True, "epoch": 1}
+    async with _gateway(db, certificates, heartbeat=heartbeat, manager=manager) as (reader, writer):
+        await _connected(manager)
+        await _freeze(db, key)
+        session = manager.get_session(DEVICE)
+        assert negotiate(DEVICE, session).response_owner.epoch == 1
+        caps["responseOwner"]["epoch"] = 2
+        heartbeat.update(
+            msgType="HEARTBEAT", deviceId=DEVICE, bootId=session.boot_id,
+            processObserverId=session.process_observer_id,
+        )
+        writer.write(signed(heartbeat) + b"\n")
+        await writer.drain()
+        async with asyncio.timeout(5):
+            while negotiate(DEVICE, manager.get_session(DEVICE)).response_owner.epoch != 2:
+                await asyncio.sleep(0.01)
+        await _stage(db)
+        box = await _state(db, key, "settled")
+        assert box.last_error_code == "target_state_changed"
+        assert box.latest_writeback_status == "failed" and box.probe_claimed_at is None
+        await _silent(reader)
+
+
+@pytest.mark.asyncio
 async def test_single_plane_signed_command_and_receipt(dispatch_db, certificates, monkeypatch):
     db, key = dispatch_db, "contract-ok"
     manager = OhosProbeSessionManager()

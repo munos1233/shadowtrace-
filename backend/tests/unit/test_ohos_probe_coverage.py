@@ -4,8 +4,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import Response
 
 from app.adapters.ohos_probe import server
+from app.adapters.ohos_probe.adapter import OhosProbeDispositionAdapter, OhosProbeSourceAdapter
 from app.adapters.ohos_probe.coverage import (
     RETENTION_COLD_MS,
     RETENTION_HOT_MS,
@@ -17,6 +19,8 @@ from app.adapters.ohos_probe.coverage import (
 from app.adapters.ohos_probe.observations import retention_reduce
 from app.api.v1 import connectors
 from app.core.auth import Principal
+from app.core.config import get_settings
+from app.models.enums import ConnectorStatus
 
 SAMPLED = 1_780_000_000_000
 USER_ROOT = "/data/app/el2"
@@ -341,10 +345,12 @@ async def test_mock_xdr_is_development_only(tmp_path, monkeypatch, production):
     ] == "ok"
     monkeypatch.setattr(server, "get_ohos_probe_session_manager", lambda: manager)
     monkeypatch.setattr(connectors, "probe_access_policy", lambda: None)
-    monkeypatch.setattr(
-        connectors, "get_settings", lambda: SimpleNamespace(is_production=lambda: production)
+    settings = get_settings().model_copy(
+        update={"app_env": "production" if production else "development", "soc_device_grants": None}
     )
-    fleet = await connectors.list_connectors(Principal(subject="ops"))
+    fleet = await connectors.list_connectors(
+        Principal(subject="ops", tenant_id="ohos"), Response(), settings
+    )
     assert [item.connector_id for item in fleet.items] == (
         ["board"] if production else ["conn-mock-1", "board"]
     )
@@ -478,6 +484,73 @@ def _fresh_view(**uplink):
         },
     }
     return coverage_view(raw, connected=True, received_at_ms=SAMPLED, now_ms=SAMPLED)
+
+
+def test_transport_only_heartbeat_preserves_source_history_and_current_uplink():
+    view = _fresh_view(
+        primaryGateway={"sa": 3597, "observerLive": False},
+        lanes={"alert": {"diskPending": True}},
+    )
+    assert view["heartbeat_freshness"] == "stale"
+    assert all(row["freshness"] == "stale" for row in view["sources"])
+    audit = next(row for row in view["sources"] if row["source"] == "KERNEL_AUDIT")
+    assert audit["last_success_at_ms"] == SAMPLED
+    assert audit["last_gap"]["reason"] == "audit_group_full"
+    assert online_status(view, connected=True) == {
+        "status": "degraded",
+        "reasons": ["collector_unavailable", "uplink_backlog:alert"],
+    }
+    assert online_status(view, connected=False) == {
+        "status": "offline",
+        "reasons": ["tcp_disconnected"],
+    }
+    for normal in (
+        _fresh_view(),
+        _fresh_view(gatewayComparison={"observerLive": False}),
+        _fresh_view(primaryGateway={"sa": 3597, "observerLive": True}),
+    ):
+        assert normal["heartbeat_freshness"] == "fresh"
+        assert online_status(normal, connected=True) == {"status": "online", "reasons": []}
+
+
+@pytest.mark.asyncio
+async def test_primary_gateway_recovery_health_in_api_and_adapters(monkeypatch):
+    monkeypatch.delenv("OHOS_PROBE_TOKEN", raising=False)
+    monkeypatch.delenv("OHOS_PROBE_ACCESS_POLICY", raising=False)
+    manager = server.OhosProbeSessionManager(state_path="")
+    source = OhosProbeSourceAdapter(manager)
+    response = OhosProbeDispositionAdapter(manager)
+    principal = Principal(subject="ops", tenant_id="ohos")
+    monkeypatch.setattr(server, "get_ohos_probe_session_manager", lambda: manager)
+    settings = get_settings().model_copy(update={"soc_device_grants": None})
+    for tick, live in enumerate((False, True, False, True, False), start=1):
+        primary = {"sa": 3597, "observerLive": live, "instance": "G", "sampledBootUs": tick}
+        msg = {
+            "msgType": "HEARTBEAT", "deviceId": "board",
+            "bootId": "11111111-2222-3333-4444-555555555555",
+            "collectionCoverage": {"uplink": {"primaryGateway": primary}},
+        }
+        if live:
+            msg["processObserverId"] = "C"
+            msg["collectionCoverage"]["sourceHealth"] = {"sampledSteadyMs": tick}
+        result = await manager.handle_message(msg, conn_token="test")
+        assert result["status"] == "ok" and not result.get("stale")
+        detail = await connectors.probe_collection_coverage("board", principal)
+        assert detail["coverage_view"]["collector_unavailable"] is not live
+        assert detail["coverage_view"]["heartbeat_freshness"] == ("fresh" if live else "stale")
+        expected = ConnectorStatus.ONLINE if live else ConnectorStatus.DEGRADED
+        assert (await source.list_connectors())[0].status == expected
+        assert await source.health_check() == await response.health_check() == expected
+        fleet = await connectors.list_connectors(principal, Response(), settings)
+        item = next(item for item in fleet.items if item.connector_id == "board")
+        assert item.health == expected.value
+        assert item.health_reasons == ([] if live else ["collector_unavailable"])
+    await manager.mark_disconnected("board", conn_token="test")
+    assert (await source.list_connectors())[0].status == ConnectorStatus.OFFLINE
+    assert await source.health_check() == await response.health_check() == ConnectorStatus.OFFLINE
+    offline = (await connectors.probe_collection_coverage("board", principal))["coverage_view"]
+    assert not offline["collector_unavailable"]
+    assert offline["heartbeat_freshness"] == "stale"
 
 
 def test_historical_spool_loss_is_not_a_current_outage():
